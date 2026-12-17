@@ -1,23 +1,500 @@
-"""CE ruler (frozen interface; filled in Wave 1).
+"""CE ruler: held-out nats/byte ± SE, multi-domain (unified plan §7.1 ruler 1).
 
-Held-out nats/byte ±SE, >=3 slices x >=20k bytes, multi-domain. Always
-reported beside the per-domain order-8 n-gram and the previous checkpoint
-(unified plan §7.1 ruler 1).
+Held-out nats/byte ± SE over >= 3 slices x >= 20k bytes per domain,
+multi-domain (in-domain + shift + cross-domain), overlap guard enforced.
+Every result is reported beside the per-domain order-8 n-gram and, when
+supplied, the previous checkpoint: a CE without its SE is not a result.
+
+Model protocol
+--------------
+``model_or_ckpt`` is either a model object or a path to a checkpoint.
+
+A model object provides ONE of
+
+* ``logprobs(data: bytes) -> array (len(data), 256)``
+      row t = log P(data[t] | data[:t]); row 0 is ignored by the ruler;
+* ``next_byte_logprobs(prefix: bytes) -> array (256,)``
+      log P(next byte | prefix), called once per scored position;
+* ``__call__(prefix: bytes) -> array (256,)``  (same contract).
+
+A checkpoint path is loaded with :func:`load_checkpoint`: the ruler-local npz
+byte-table format defined there (the Phase-0 checkpoint-validation gate).  It
+is not the TMT engine; once the engine lands, a model object wrapping it is
+passed instead and the checkpoint route belongs to the checkpoint hub.
+
+Slices
+------
+``slices`` is either
+
+* a mapping ``domain -> bytes``: each blob is cut into ``n_slices`` disjoint
+  windows of ``slice_bytes`` bytes (the fork ``tools/eval.py:_slices``
+  protocol), or
+* a sequence of :class:`CESlice` (already-cut slices; each carries a domain
+  label and optional training bytes for the overlap guard).
+
+Aggregation
+-----------
+``per_domain[d]`` is the mean slice CE in domain d; ``nats_per_byte`` is the
+unweighted mean of the per-domain means (domains weigh equally, so a large
+in-domain corpus cannot drown the cross-domain number); ``se`` propagates the
+per-domain SEs of those means: ``se = sqrt(sum_d se_d^2) / n_domains``.
+
+Overlap guard
+-------------
+Held-out bytes that occur in the bytes the model trained on measure
+memorisation, not generalisation (fork tools/eval.py's hard guard).  Training
+bytes come from ``CESlice.train`` or the ``train_data`` argument (bytes, or a
+mapping domain -> bytes); an overlap raises :class:`OverlapError`.
 """
 
 from __future__ import annotations
 
+import hashlib
+import math
+import zipfile
 from dataclasses import dataclass, field
-from typing import Any
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+from .ngram import order8_nll
+
+#: the ruler's floor: >= 3 disjoint slices ...
+MIN_SLICES = 3
+#: ... of >= 20k scored bytes each (a slice is len(data)-1 scored positions)
+MIN_SLICE_BYTES = 20_000
+#: defaults used when a domain blob is cut internally
+DEFAULT_SLICES = 3
+DEFAULT_SLICE_BYTES = MIN_SLICE_BYTES
+#: byte vocabulary
+VOCAB = 256
+#: longest context a checkpoint table can address (the order-8 gram)
+MAX_CONTEXT = 8
+#: magic of the ruler-local checkpoint format
+CHECKPOINT_FORMAT = "tmt3.ce_checkpoint.v1"
 
 
+class CheckpointError(ValueError):
+    """A checkpoint is unreadable, malformed, tampered with or degenerate."""
+
+
+class OverlapError(ValueError):
+    """Held-out bytes are reachable from the bytes the model trained on."""
+
+
+# ---------------------------------------------------------------------------
+# result
+# ---------------------------------------------------------------------------
 @dataclass
 class CEResult:
+    """One CE measurement: the number, its SE, and what it must be read with.
+
+    ``nats_per_byte`` without ``se`` is not a result; ``ngram_baseline`` is the
+    per-domain order-8 n-gram floor every model number is quoted against;
+    ``previous`` is the previous checkpoint's per-domain CE when supplied.
+    ``per_domain_se``, ``n_slices`` and ``n_bytes`` are reported extensions
+    (the frozen field names above are unchanged).
+    """
+
     nats_per_byte: float
     se: float
     per_domain: dict[str, float] = field(default_factory=dict)
     ngram_baseline: dict[str, float] = field(default_factory=dict)
+    per_domain_se: dict[str, float] = field(default_factory=dict)
+    previous: dict[str, float] = field(default_factory=dict)
+    n_slices: int = 0
+    n_bytes: int = 0
+
+    def as_row(self) -> dict[str, Any]:
+        """Flat dict for a run_card / RESULTS.md row."""
+        row: dict[str, Any] = {
+            "ce_nats_per_byte": self.nats_per_byte,
+            "ce_se": self.se,
+            "ce_n_slices": self.n_slices,
+            "ce_n_bytes": self.n_bytes,
+        }
+        for dom, ce in self.per_domain.items():
+            row[f"ce[{dom}]"] = ce
+            row[f"ce_se[{dom}]"] = self.per_domain_se.get(dom)
+            row[f"ngram8[{dom}]"] = self.ngram_baseline.get(dom)
+            if dom in self.previous:
+                row[f"ce_prev[{dom}]"] = self.previous[dom]
+        return row
 
 
-def evaluate_ce(model_or_ckpt: Any, slices: Any) -> CEResult:
-    raise NotImplementedError
+@dataclass(frozen=True)
+class CESlice:
+    """One held-out slice: domain label, bytes, optional training bytes.
+
+    ``data`` must hold >= 20,001 bytes (20k scored positions).  ``train`` is
+    the bytes the model was trained on for this domain; it feeds both the
+    overlap guard and the n-gram baseline's frozen-table protocol.
+    """
+
+    domain: str
+    data: bytes
+    train: bytes | None = None
+
+
+def _as_bytes(data: Any) -> bytes:
+    if isinstance(data, np.ndarray):
+        return np.ascontiguousarray(data, dtype=np.uint8).tobytes()
+    return bytes(data)
+
+
+# ---------------------------------------------------------------------------
+# checkpoint format (ruler-local reference model; validated hard)
+# ---------------------------------------------------------------------------
+@dataclass
+class TableByteModel:
+    """Longest-matching-context byte table: a checkpoint's in-memory form.
+
+    ``contexts`` are uint64 left-aligned big-endian byte contexts (0 = empty,
+    required); ``table`` rows are normalized log-probability vectors (256).
+    Lookup backs off to shorter contexts and finally to row 0.
+    """
+
+    contexts: np.ndarray
+    table: np.ndarray
+
+    def logprobs(self, data: bytes) -> np.ndarray:
+        buf = np.frombuffer(_as_bytes(data), dtype=np.uint8)
+        n = len(buf)
+        if n == 0:
+            return np.zeros((0, VOCAB), dtype=np.float64)
+        out = np.repeat(self.table[0][None, :], n, axis=0)
+        filled = np.zeros(n, dtype=bool)
+        for j in range(min(MAX_CONTEXT, n), 0, -1):
+            if n <= j:
+                continue
+            keys = np.zeros(n, dtype=np.uint64)
+            for i in range(j):
+                keys[j:] |= (buf[i:n - j + i].astype(np.uint64)
+                             << np.uint64(8 * (7 - i)))
+            sel = ~filled[j:]
+            if not sel.any():
+                continue
+            probe = keys[j:][sel]
+            pos = np.searchsorted(self.contexts, probe)
+            posc = np.clip(pos, 0, len(self.contexts) - 1)
+            hit = self.contexts[posc] == probe
+            rows = np.flatnonzero(sel) + j
+            rows = rows[hit]
+            out[rows] = self.table[posc[hit]]
+            filled[rows] = True
+        return out
+
+
+def _canonical_table_bytes(contexts: np.ndarray, logprobs: np.ndarray) -> bytes:
+    return (np.ascontiguousarray(contexts, dtype="<u8").tobytes()
+            + np.ascontiguousarray(logprobs, dtype="<f8").tobytes())
+
+
+def checkpoint_digest(contexts: np.ndarray, logprobs: np.ndarray) -> str:
+    """sha256 of the canonical (little-endian u8/f8) table bytes."""
+    return hashlib.sha256(
+        _canonical_table_bytes(np.asarray(contexts), np.asarray(logprobs))
+    ).hexdigest()
+
+
+def _check_table(contexts: np.ndarray, logprobs: np.ndarray) -> None:
+    if contexts.ndim != 1 or contexts.size == 0:
+        raise CheckpointError("contexts must be a non-empty 1-D array")
+    if logprobs.ndim != 2 or logprobs.shape != (len(contexts), VOCAB):
+        raise CheckpointError(
+            f"logprobs must be ({len(contexts)}, {VOCAB}); got {logprobs.shape}")
+    if contexts[0] != 0:
+        raise CheckpointError(
+            "contexts[0] must be the empty context (0): it is the backoff row")
+    if len(contexts) > 1 and not np.all(contexts[1:] > contexts[:-1]):
+        raise CheckpointError("contexts must be strictly increasing")
+    if np.isnan(logprobs).any() or np.isposinf(logprobs).any():
+        raise CheckpointError("logprobs contain NaN or +inf")
+    mx = logprobs.max(axis=1)
+    if not np.isfinite(mx).all():
+        raise CheckpointError("every logprob row needs at least one finite entry")
+    lse = mx + np.log(np.exp(logprobs - mx[:, None]).sum(axis=1))
+    if not np.all(np.abs(lse) <= 1e-6):
+        bad = int(np.flatnonzero(np.abs(lse) > 1e-6)[0])
+        raise CheckpointError(
+            f"logprob row {bad} is not a normalized distribution "
+            f"(logsumexp = {lse[bad]:.6f}, must be 0)")
+
+
+def write_checkpoint(path: str | Path, contexts: Any, logprobs: Any) -> str:
+    """Write and validate a checkpoint; returns its sha256 digest.
+
+    The npz carries ``format``, ``contexts`` (uint64), ``logprobs``
+    (float64, normalized rows) and ``sha256`` of the canonical table bytes.
+    """
+    ctx = np.ascontiguousarray(contexts, dtype=np.uint64).ravel()
+    lp = np.ascontiguousarray(logprobs, dtype=np.float64)
+    _check_table(ctx, lp)
+    digest = checkpoint_digest(ctx, lp)
+    np.savez(path, format=np.array(CHECKPOINT_FORMAT), contexts=ctx,
+             logprobs=lp, sha256=np.array(digest))
+    return digest
+
+
+def load_checkpoint(path: str | Path) -> TableByteModel:
+    """Load and fully validate a checkpoint; any defect is a
+    :class:`CheckpointError`.
+
+    Checks: readable npz, all keys present, format magic, array shapes,
+    content hash, strictly increasing contexts starting at the empty context,
+    finite log-probs and normalized rows.
+    """
+    try:
+        with np.load(path, allow_pickle=False) as d:
+            keys = set(d.files)
+            missing = {"format", "contexts", "logprobs", "sha256"} - keys
+            if missing:
+                raise CheckpointError(
+                    f"checkpoint {path} is missing {sorted(missing)}")
+            fmt = np.asarray(d["format"]).item()
+            contexts = np.asarray(d["contexts"])
+            logprobs = np.asarray(d["logprobs"])
+            sha = np.asarray(d["sha256"]).item()
+    except CheckpointError:
+        raise
+    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
+        raise CheckpointError(f"cannot read checkpoint {path}: {exc}") from exc
+    if str(fmt) != CHECKPOINT_FORMAT:
+        raise CheckpointError(
+            f"checkpoint {path}: format {fmt!r} != {CHECKPOINT_FORMAT!r}")
+    if contexts.dtype.kind not in "ui" or logprobs.dtype.kind != "f":
+        raise CheckpointError(
+            f"checkpoint {path}: contexts must be integer and logprobs float; "
+            f"got {contexts.dtype} and {logprobs.dtype}")
+    contexts = np.ascontiguousarray(contexts, dtype=np.uint64).ravel()
+    logprobs = np.ascontiguousarray(logprobs, dtype=np.float64)
+    digest = checkpoint_digest(contexts, logprobs)
+    if str(sha) != digest:
+        raise CheckpointError(
+            f"checkpoint {path}: sha256 mismatch (manifest {str(sha)[:16]}..., "
+            f"content {digest[:16]}...) -- the file was corrupted or edited")
+    _check_table(contexts, logprobs)
+    return TableByteModel(contexts=contexts, table=logprobs)
+
+
+# ---------------------------------------------------------------------------
+# model protocol
+# ---------------------------------------------------------------------------
+def _resolve_model(model_or_ckpt: Any) -> Any:
+    if isinstance(model_or_ckpt, (str, Path)):
+        return load_checkpoint(model_or_ckpt)
+    return model_or_ckpt
+
+
+def _check_row(row: np.ndarray, where: str) -> np.ndarray:
+    row = np.asarray(row, dtype=np.float64).ravel()
+    if row.shape != (VOCAB,):
+        raise ValueError(f"{where}: expected a ({VOCAB},) log-prob vector; "
+                         f"got {row.shape}")
+    if np.isnan(row).any() or np.isposinf(row).any():
+        raise ValueError(f"{where}: log-probs contain NaN or +inf")
+    return row
+
+
+def _logprobs(model: Any, data: bytes) -> np.ndarray:
+    """(len(data), 256) log P(data[t] | data[:t]) from any supported protocol."""
+    n = len(data)
+    if hasattr(model, "logprobs"):
+        lp = np.asarray(model.logprobs(data), dtype=np.float64)
+        if lp.shape != (n, VOCAB):
+            raise ValueError(f"model.logprobs must return ({n}, {VOCAB}); "
+                             f"got {lp.shape}")
+        if np.isnan(lp).any() or np.isposinf(lp).any():
+            raise ValueError("model.logprobs returned NaN or +inf")
+        return lp
+    if hasattr(model, "next_byte_logprobs"):
+        fn = model.next_byte_logprobs
+    elif callable(model):
+        fn = model
+    else:
+        raise TypeError(
+            "model_or_ckpt must be a checkpoint path or a model with "
+            "logprobs / next_byte_logprobs / __call__")
+    out = np.full((n, VOCAB), np.nan)
+    for t in range(1, n):  # row 0 is never scored
+        out[t] = _check_row(fn(data[:t]), f"next_byte_logprobs at t={t}")
+    return out
+
+
+def _slice_ce(model: Any, domain: str, data: bytes) -> float:
+    lp = _logprobs(model, data)
+    target = np.frombuffer(data, dtype=np.uint8)[1:]
+    vals = lp[np.arange(1, len(data)), target]
+    bad = ~np.isfinite(vals)
+    if bad.any():
+        pos = int(np.flatnonzero(bad)[0]) + 1
+        raise ValueError(
+            f"slice {domain!r}: non-finite log P for the held-out byte at "
+            f"position {pos}: the CE is not a result")
+    return float(-vals.mean())
+
+
+# ---------------------------------------------------------------------------
+# slices, overlap guard, aggregation
+# ---------------------------------------------------------------------------
+def _split_slices(raw: bytes, n_slices: int, n_bytes: int) -> list[bytes]:
+    """n_slices disjoint windows spread across raw (fork eval.py:_slices)."""
+    n_slices, n_bytes = int(n_slices), int(n_bytes)
+    if n_slices < 1 or n_bytes < 1:
+        raise ValueError("n_slices and slice_bytes must be >= 1")
+    if len(raw) <= n_bytes + 1:
+        raise ValueError(
+            f"domain blob of {len(raw)} bytes is too small: {n_slices} "
+            f"slices of {n_bytes} scored bytes need at least "
+            f"{n_slices * (n_bytes + 1)} bytes")
+    stride = (len(raw) - n_bytes) // n_slices
+    if stride < 1:
+        raise ValueError(
+            f"domain blob of {len(raw)} bytes cannot hold {n_slices} "
+            f"disjoint {n_bytes}-byte windows")
+    return [raw[i * stride: i * stride + n_bytes + 1]
+            for i in range(n_slices)]
+
+
+def _expand_slices(slices: Any, n_slices: int, slice_bytes: int) -> list[CESlice]:
+    if isinstance(slices, CESlice):
+        return [slices]
+    if isinstance(slices, Mapping):
+        out: list[CESlice] = []
+        for domain, raw in slices.items():
+            for window in _split_slices(_as_bytes(raw), n_slices, slice_bytes):
+                out.append(CESlice(domain=str(domain), data=window))
+        return out
+    if isinstance(slices, Sequence) and not isinstance(slices, (str, bytes)):
+        out = []
+        for s in slices:
+            if not isinstance(s, CESlice):
+                raise TypeError(
+                    "a slice sequence must contain CESlice objects; "
+                    f"got {type(s).__name__}")
+            out.append(s)
+        return out
+    raise TypeError(
+        "slices must be a mapping domain -> bytes or a sequence of CESlice")
+
+
+def _validate_slices(sl: list[CESlice]) -> None:
+    if len(sl) < MIN_SLICES:
+        raise ValueError(
+            f"the CE ruler needs >= {MIN_SLICES} slices; got {len(sl)} "
+            "(a CE without its SE is not a result)")
+    per: dict[str, int] = {}
+    for s in sl:
+        n = len(_as_bytes(s.data))
+        if n < MIN_SLICE_BYTES + 1:
+            raise ValueError(
+                f"slice {s.domain!r} has {n} bytes; the ruler needs >= "
+                f"{MIN_SLICE_BYTES + 1} (>= {MIN_SLICE_BYTES} scored positions)")
+        per[s.domain] = per.get(s.domain, 0) + 1
+    for domain, count in per.items():
+        if count < MIN_SLICES:
+            raise ValueError(
+                f"domain {domain!r} has {count} slices; >= {MIN_SLICES} are "
+                "required for its SE (a CE without its SE is not a result)")
+
+
+def _effective_train(s: CESlice, train_data: Any) -> bytes | None:
+    if s.train is not None:
+        return _as_bytes(s.train)
+    if train_data is None:
+        return None
+    if isinstance(train_data, Mapping):
+        raw = train_data.get(s.domain)
+        return None if raw is None else _as_bytes(raw)
+    return _as_bytes(train_data)
+
+
+def _overlap_guard(sl: list[CESlice], train_data: Any) -> None:
+    seen: dict[bytes, str] = {}
+    for s in sl:
+        data = _as_bytes(s.data)
+        if data in seen:
+            raise OverlapError(
+                f"identical held-out slices in domains {seen[data]!r} and "
+                f"{s.domain!r}: overlapping slices make the SE dishonest")
+        seen[data] = s.domain
+        train = _effective_train(s, train_data)
+        if train is not None and data in train:
+            raise OverlapError(
+                f"slice {s.domain!r} is reachable from the training bytes: "
+                "reserving bytes you also train on measures memorization, "
+                "not generalization")
+
+
+def _mean_se(values: list[float]) -> tuple[float, float]:
+    arr = np.asarray(values, dtype=np.float64)
+    mean = float(arr.mean())
+    se = float(arr.std(ddof=1) / math.sqrt(len(arr)))
+    return mean, se
+
+
+def _aggregate(per_domain_ces: dict[str, list[float]]
+               ) -> tuple[float, float, dict[str, float], dict[str, float]]:
+    per_domain: dict[str, float] = {}
+    per_domain_se: dict[str, float] = {}
+    for domain, ces in per_domain_ces.items():
+        per_domain[domain], per_domain_se[domain] = _mean_se(ces)
+    n_dom = len(per_domain)
+    nats = float(np.mean(list(per_domain.values())))
+    se = float(math.sqrt(sum(v * v for v in per_domain_se.values())) / n_dom)
+    return nats, se, per_domain, per_domain_se
+
+
+# ---------------------------------------------------------------------------
+# the ruler
+# ---------------------------------------------------------------------------
+def evaluate_ce(model_or_ckpt: Any, slices: Any, *,
+                previous: Any = None, train_data: Any = None,
+                n_slices: int = DEFAULT_SLICES,
+                slice_bytes: int = DEFAULT_SLICE_BYTES) -> CEResult:
+    """Score one model on a multi-domain held-out slice set.
+
+    ``model_or_ckpt``: a model object or a checkpoint path (see module
+    docstring).  ``previous``: a previous :class:`CEResult`, a mapping
+    domain -> CE, or another model/checkpoint to score on the same slices.
+    ``train_data``: training bytes (or domain -> bytes) for the overlap guard
+    and the frozen n-gram tables.
+    """
+    model = _resolve_model(model_or_ckpt)
+    sl = _expand_slices(slices, n_slices=n_slices, slice_bytes=slice_bytes)
+    _validate_slices(sl)
+    _overlap_guard(sl, train_data)
+
+    per_domain_ces: dict[str, list[float]] = {}
+    per_domain_ng: dict[str, list[float]] = {}
+    n_bytes = 0
+    for s in sl:
+        data = _as_bytes(s.data)
+        per_domain_ces.setdefault(s.domain, []).append(
+            _slice_ce(model, s.domain, data))
+        per_domain_ng.setdefault(s.domain, []).append(
+            order8_nll(data, train=_effective_train(s, train_data)))
+        n_bytes += len(data) - 1
+
+    nats, se, per_domain, per_domain_se = _aggregate(per_domain_ces)
+    ngram_baseline = {d: float(np.mean(v)) for d, v in per_domain_ng.items()}
+
+    prev: dict[str, float] = {}
+    if previous is not None:
+        if isinstance(previous, CEResult):
+            prev = dict(previous.per_domain)
+        elif isinstance(previous, Mapping):
+            prev = {str(k): float(v) for k, v in previous.items()}
+        else:
+            prev_model = _resolve_model(previous)
+            prev_ces: dict[str, list[float]] = {}
+            for s in sl:
+                prev_ces.setdefault(s.domain, []).append(
+                    _slice_ce(prev_model, s.domain, _as_bytes(s.data)))
+            prev = {d: float(np.mean(v)) for d, v in prev_ces.items()}
+
+    return CEResult(
+        nats_per_byte=nats, se=se, per_domain=per_domain,
+        ngram_baseline=ngram_baseline, per_domain_se=per_domain_se,
+        previous=prev, n_slices=len(sl), n_bytes=n_bytes)
