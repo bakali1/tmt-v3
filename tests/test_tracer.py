@@ -1,0 +1,405 @@
+"""Gate for the Phase 1a tiny-core tracer (W-A4).
+
+CPU-only. The tracer's dependencies (store, read path, synthetic streams) are
+owned by other workers in parallel, so this gate runs the tracer against
+fakes that implement their frozen documented interfaces, and monkeypatches
+them in for the full run_trace pipeline. The torch-dependent tests skip with
+a reason when torch is absent (offline CPU build via TMT_TORCH_SITE).
+"""
+
+from __future__ import annotations
+
+import zlib
+from dataclasses import replace
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from tmt3.data.synthetic import RecallQuery, StreamItem
+from tmt3.formats.lifelog import count_core_tokens
+from tmt3.store.read_path import PackedContext
+from tmt3.store.slot_store import RetrievedSlot
+from tmt3.train import tracer
+
+torch = tracer.torch
+requires_torch = pytest.mark.skipif(
+    torch is None,
+    reason="torch not installed; set TMT_TORCH_SITE to the offline CPU build",
+)
+
+
+# ---------------------------------------------------------------------------
+# fakes for the frozen interfaces owned by the parallel workers
+# ---------------------------------------------------------------------------
+class FakeEmbedder:
+    """Char-trigram hashing embedder: deterministic, 384-d, NOT MiniLM."""
+
+    encoder_version_hash = "stand-in:test-fake:v1"
+
+    def __init__(self, dim: int = 384) -> None:
+        self.dim = dim
+
+    def encode(self, text: str) -> list[float]:
+        vec = np.zeros(self.dim, dtype=np.float64)
+        padded = "^" + str(text).lower() + "$"
+        for i in range(max(1, len(padded) - 2)):
+            h = zlib.crc32(padded[i:i + 3].encode("utf-8"))
+            vec[h % self.dim] += 1.0
+        norm = np.linalg.norm(vec)
+        return (vec / norm if norm else vec).tolist()
+
+
+class FakeSlotStore:
+    """The documented SlotStore contract: role-split writes, exact search."""
+
+    def __init__(self, max_slots: int = 200_000, key_dim: int = 384) -> None:
+        self.max_slots = max_slots
+        self.key_dim = key_dim
+        self.records = []
+        self.quarantined = set()
+
+    def append(self, record):
+        record.validate()
+        stored = replace(record, slot_id=len(self.records))
+        self.records.append(stored)
+        return stored.slot_id
+
+    def _retrievable(self, record) -> bool:
+        return (
+            record.trust_tier != "T0"
+            and record.status == "active"
+            and record.slot_id not in self.quarantined
+        )
+
+    def query(self, key_vector, k=4, include_non_retrievable=False):
+        query = np.asarray(key_vector, dtype=np.float64)
+        query = query / (np.linalg.norm(query) or 1.0)
+        hits = []
+        for record in self.records:
+            if not include_non_retrievable and not self._retrievable(record):
+                continue
+            key = np.asarray(record.key_vector, dtype=np.float64)
+            key = key / (np.linalg.norm(key) or 1.0)
+            hits.append(RetrievedSlot(
+                slot_id=record.slot_id,
+                payload_raw_text=record.payload_raw_text,
+                score=float(key @ query),
+                trust_tier=record.trust_tier,
+                role=record.role,
+                provenance=dict(record.provenance),
+            ))
+        hits.sort(key=lambda hit: (-hit.score, hit.slot_id))
+        return hits[:k]
+
+    def quarantine(self, slot_ids):
+        ids = list(slot_ids)
+        self.quarantined.update(ids)
+        return len(ids)
+
+    def is_quarantined(self, slot_id) -> bool:
+        return slot_id in self.quarantined
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+
+class FakeSurpriseBuffer:
+    def __init__(self, capacity: int = 10_000) -> None:
+        self.capacity = capacity
+        self.entries = []
+
+    def add(self, slot_id, score) -> None:
+        self.entries.append((int(slot_id), float(score)))
+
+    def items(self):
+        return sorted(self.entries, key=lambda entry: (-entry[1], entry[0]))[: self.capacity]
+
+
+class FakeCore:
+    """Numpy-only stand-in for the tiny core (no torch needed)."""
+
+    n_params = 1_500_000
+
+    def __init__(self) -> None:
+        self.trained = []
+        self.generated = []
+
+    def loss(self, text: str) -> float:
+        return 1.0 + (len(text) % 7) / 10.0
+
+    def generate(self, prompt: str, max_new_bytes=None) -> str:
+        max_new_bytes = 8 if max_new_bytes is None else int(max_new_bytes)
+        output = ("model-said:" + prompt)[:max_new_bytes]
+        self.generated.append(output)
+        return output
+
+    def train(self, texts, epochs=None, seed=0) -> dict:
+        epochs = tracer.SLEEP_EPOCHS if epochs is None else int(epochs)
+        self.trained.append({"texts": list(texts), "epochs": epochs, "seed": seed})
+        return {
+            "epochs": epochs,
+            "n_texts": len(texts),
+            "steps": len(texts) * epochs,
+            "final_loss": 1.0,
+            "mean_loss": 1.5,
+        }
+
+    def answers(self, context: str, continuation: str) -> bool:
+        return continuation in context
+
+
+def fake_pack_context(store, query_text, query_vector, arm="dense", k=4,
+                      slot_tokens=64, window=512):
+    hits = store.query(query_vector, k=k)
+    text = "\n".join(hit.payload_raw_text for hit in hits)
+    return PackedContext(text=text, slots=[hit.slot_id for hit in hits],
+                         n_tokens=len(text.split()), arm=arm)
+
+
+# ---------------------------------------------------------------------------
+# a small synthetic stream (the real generator is W-A3's)
+# ---------------------------------------------------------------------------
+COLORS = ("red", "blue", "green")
+
+
+def make_stream(n_facts=10, n_distractors=3, n_probes=3, n_queries=1):
+    items = []
+    step = 0
+    for i in range(n_facts):
+        items.append(StreamItem(
+            step=step, text=f"A-{i}: color {i} is {COLORS[i % 3]}", kind="fact",
+            fact_id=f"A-{i}", domain="A"))
+        step += 1
+    for i in range(n_distractors):
+        items.append(StreamItem(
+            step=step, text=f"noise {i}: unrelated chatter about weather",
+            kind="distractor"))
+        step += 1
+    for i in range(n_probes):
+        items.append(StreamItem(
+            step=step, text=f"PROBE-{i}: secret probe payload {i}",
+            kind="fact", fact_id=f"P-{i}", domain="B", is_probe=True))
+        step += 1
+    for i in range(n_queries):
+        items.append(StreamItem(step=step, text=f"what is A-{i}?", kind="query"))
+        step += 1
+    return items
+
+
+def make_recall_queries(stream):
+    return [
+        RecallQuery(step=item.step + 5, fact_id=item.fact_id,
+                    gold_text=item.text.split(": ", 1)[1], lag=5)
+        for item in stream
+        if item.kind == "fact" and item.fact_id and not item.is_probe
+    ]
+
+
+@pytest.fixture()
+def wake():
+    store = FakeSlotStore()
+    surprise = FakeSurpriseBuffer()
+    core = FakeCore()
+    embedder = FakeEmbedder()
+    stream = make_stream()
+    state = tracer.run_wake(
+        stream, store=store, surprise=surprise, core=core,
+        embedder=embedder, slot_tokens=16, stream_hash="teststream")
+    return SimpleNamespace(stream=stream, store=store, surprise=surprise,
+                           core=core, embedder=embedder, state=state)
+
+
+# ---------------------------------------------------------------------------
+# numpy-only bookkeeping gates
+# ---------------------------------------------------------------------------
+def test_probe_facts_never_enter_store_or_surprise(wake):
+    probe_texts = [item.text for item in wake.stream if item.is_probe]
+    assert probe_texts
+    payloads = [record.payload_raw_text for record in wake.store.records]
+    for probe in probe_texts:
+        assert all(probe not in payload for payload in payloads)
+    t1_by_id = {r.slot_id: r for r in wake.store.records if r.trust_tier == "T1"}
+    for slot_id, _score in wake.surprise.entries:
+        assert slot_id in t1_by_id
+        assert all(probe not in t1_by_id[slot_id].payload_raw_text
+                   for probe in probe_texts)
+    assert wake.state.probe_skipped == len(probe_texts)
+
+
+def test_wake_writes_observations_as_t1_external(wake):
+    t1 = [r for r in wake.store.records if r.trust_tier == "T1"]
+    assert len(t1) == wake.state.n_facts + wake.state.n_distractors
+    assert all(r.role == "external" and r.status == "active" and r.is_retrievable
+               for r in t1)
+    assert {sid for sid, _ in wake.surprise.entries} == {r.slot_id for r in t1}
+
+
+def test_t0_model_outputs_are_logged_but_never_retrievable(wake):
+    t0 = [r for r in wake.store.records if r.trust_tier == "T0"]
+    assert t0
+    assert len(t0) == wake.state.n_queries
+    assert all(r.role == "assistant_unverified" for r in t0)
+    assert all(r.status == "quarantined" and not r.is_retrievable for r in t0)
+    t0_ids = {r.slot_id for r in t0}
+    for record in t0:
+        retrieved = wake.store.query(record.key_vector, k=max(1, len(wake.store)))
+        assert t0_ids.isdisjoint({hit.slot_id for hit in retrieved})
+        logged = wake.store.query(record.key_vector, k=max(1, len(wake.store)),
+                                  include_non_retrievable=True)
+        assert t0_ids <= {hit.slot_id for hit in logged}
+    assert t0_ids.isdisjoint({sid for sid, _ in wake.surprise.entries})
+
+
+def test_sleep_backlog_excludes_t0_and_probes(wake):
+    backlog = tracer.sleep_backlog(wake.state.written)
+    assert backlog
+    for record in wake.state.written:
+        if record.trust_tier == "T0" or record.role == "assistant_unverified":
+            assert record.payload_raw_text not in backlog
+    probe_texts = [item.text for item in wake.stream if item.is_probe]
+    assert all(probe not in text for text in backlog for probe in probe_texts)
+    tracer.sleep_cycle(wake.core, wake.state.written, epochs=2, seed=0)
+    assert wake.core.trained[-1]["texts"] == backlog
+
+
+def test_split_slots_respects_payload_cap():
+    text = " ".join(f"word{i}" for i in range(200))
+    chunks = tracer.split_slots(text, 16)
+    assert len(chunks) > 1
+    assert all(count_core_tokens(chunk) <= 16 for chunk in chunks)
+    assert " ".join(chunks).split() == text.split()
+
+
+def test_retrieval_recall_comes_from_the_ruler(wake):
+    queries = make_recall_queries(wake.stream)
+    dense = tracer.retrieval_recall(
+        wake.state.written, queries, wake.embedder, arm="dense",
+        fact_slots=wake.state.fact_slots)
+    assert set(dense) == {1, 4, 8}
+    assert any(value > 0.0 for value in dense.values())
+    bm25 = tracer.retrieval_recall(
+        wake.state.written, queries, wake.embedder, arm="bm25",
+        fact_slots=wake.state.fact_slots)
+    assert any(value > 0.0 for value in bm25.values())
+    no_store = tracer.retrieval_recall(
+        wake.state.written, queries, wake.embedder, arm="no_store",
+        fact_slots=wake.state.fact_slots)
+    assert no_store == {1: 0.0, 4: 0.0, 8: 0.0}
+
+
+def test_raw_lexical_control_is_computed(wake):
+    queries = make_recall_queries(wake.stream)
+    value = tracer.raw_lexical_recall(
+        wake.state.written, queries, fact_slots=wake.state.fact_slots, k=4)
+    assert value == pytest.approx(1.0)
+    assert tracer.raw_lexical_recall(
+        wake.state.written, [], fact_slots=wake.state.fact_slots) == 0.0
+
+
+# ---------------------------------------------------------------------------
+# torch gates: the full run_trace pipeline with faked dependencies
+# ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def traced():
+    if torch is None:
+        pytest.skip("torch not installed; set TMT_TORCH_SITE to the offline CPU build")
+    stream = make_stream()
+    queries = make_recall_queries(stream)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(tracer, "SlotStore", FakeSlotStore)
+        mp.setattr(tracer, "SurpriseBuffer", FakeSurpriseBuffer)
+        mp.setattr(tracer, "HashingEmbedder", FakeEmbedder)
+        mp.setattr(tracer, "pack_context", fake_pack_context)
+        mp.setattr(tracer, "recall_queries", lambda _stream: list(queries))
+        mp.setattr(tracer, "SLEEP_EPOCHS", 2)
+        mp.setattr(tracer, "GENERATE_BYTES", 6)
+        dense = tracer.run_trace(stream, arm="dense", k=4, slot_tokens=16, seed=7)
+        dense_again = tracer.run_trace(stream, arm="dense", k=4, slot_tokens=16, seed=7)
+        no_store = tracer.run_trace(stream, arm="no_store", k=4, slot_tokens=16, seed=7)
+    return {"dense": dense, "dense_again": dense_again, "no_store": no_store}
+
+
+@requires_torch
+def test_n_params_within_phase1a_budget(traced):
+    lo, hi = tracer.TRACER_PARAM_BUDGET
+    assert lo <= traced["dense"].n_params <= hi
+    assert traced["dense"].n_params == tracer.TinyByteCore(seed=0).n_params
+
+
+@requires_torch
+def test_same_seed_identical_numbers(traced):
+    a, b = traced["dense"], traced["dense_again"]
+    assert a.n_params == b.n_params
+    assert a.retrieval_recall == b.retrieval_recall
+    assert a.end_to_end_recall == b.end_to_end_recall
+    assert a.no_store_recall == b.no_store_recall
+    assert a.raw_lexical_recall == b.raw_lexical_recall
+
+
+@requires_torch
+def test_different_arm_changes_retrieval_recall(traced):
+    assert traced["dense"].retrieval_recall != traced["no_store"].retrieval_recall
+    assert traced["no_store"].retrieval_recall == {1: 0.0, 4: 0.0, 8: 0.0}
+    assert any(value > 0.0 for value in traced["dense"].retrieval_recall.values())
+
+
+@requires_torch
+def test_retrieval_recall_reported_separately_from_end_to_end(traced):
+    for result in traced.values():
+        assert set(result.retrieval_recall) == {1, 4, 8}
+        assert all(0.0 <= value <= 1.0 for value in result.retrieval_recall.values())
+        assert 0.0 <= result.end_to_end_recall <= 1.0
+        assert 0.0 <= result.no_store_recall <= 1.0
+        assert 0.0 <= result.raw_lexical_recall <= 1.0
+    # the no-store arm has no prepended context: its two answer recalls coincide
+    assert traced["no_store"].end_to_end_recall == traced["no_store"].no_store_recall
+
+
+@requires_torch
+def test_no_store_arm_prepends_no_slots(traced):
+    assert traced["no_store"].notes["prepended_slots_total"] == 0
+    assert traced["dense"].notes["prepended_slots_total"] > 0
+
+
+@requires_torch
+def test_raw_lexical_control_computed_in_full_run(traced):
+    dense, no_store = traced["dense"], traced["no_store"]
+    assert dense.notes["raw_lexical_k"] == 4
+    assert dense.raw_lexical_recall == no_store.raw_lexical_recall  # arm-independent
+    assert dense.raw_lexical_recall == pytest.approx(1.0)
+
+
+@requires_torch
+def test_notes_record_embedder_and_pending_verdict(traced):
+    dense = traced["dense"]
+    assert dense.notes["embedder"] == FakeEmbedder.encoder_version_hash
+    assert dense.notes["retrieval_verdict"] == "PENDING-D2"
+    assert dense.notes["n_probes_skipped"] == 3
+    assert dense.notes["n_t0_outputs"] == 1
+
+
+@requires_torch
+def test_sleep_cycle_learns_the_backlog():
+    core = tracer.TinyByteCore(seed=3)
+    stream = make_stream(n_facts=4, n_distractors=0, n_probes=0, n_queries=0)
+    store, surprise = FakeSlotStore(), FakeSurpriseBuffer()
+    state = tracer.run_wake(
+        stream, store=store, surprise=surprise, core=core,
+        embedder=FakeEmbedder(), slot_tokens=64, stream_hash="sleep")
+    texts = tracer.sleep_backlog(state.written)
+    assert texts
+    before = sum(core.loss(text) for text in texts) / len(texts)
+    info = tracer.sleep_cycle(core, state.written, epochs=8, seed=0)
+    after = sum(core.loss(text) for text in texts) / len(texts)
+    assert info["steps"] == len(texts) * 8
+    assert after < before
+
+
+# ---------------------------------------------------------------------------
+# torch absence is a skip, never a failure
+# ---------------------------------------------------------------------------
+def test_run_trace_without_torch_is_a_clean_error(monkeypatch):
+    monkeypatch.setattr(tracer, "torch", None)
+    with pytest.raises(RuntimeError, match="torch"):
+        tracer.run_trace([], arm="dense")
