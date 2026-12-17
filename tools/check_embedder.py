@@ -419,6 +419,10 @@ def select_providers(requested_device, available_providers):
     ``requested_device`` is what the CLI asked for (cpu|mx150). A GPU label
     requires a CUDA provider: on the MX150 host without one the honest label is
     ``mx150-host-cpu`` (the laptop's CPU, not its GPU).
+
+    This only sees what the build advertises; the final label must be
+    reconciled with the session's initialized providers via
+    :func:`resolve_device_label`.
     """
     available = list(available_providers)
     if requested_device == "mx150" and "CUDAExecutionProvider" in available:
@@ -433,6 +437,41 @@ def select_providers(requested_device, available_providers):
             "note": "CUDAExecutionProvider unavailable: measures the MX150 host's CPU",
         }
     return {"providers": ["CPUExecutionProvider"], "device_label": "cpu"}
+
+
+def resolve_device_label(requested_device, initialized_providers, available_providers=()):
+    """Correct the requested-device label with what a session actually initialized.
+
+    ``get_available_providers()`` is optimistic: a CUDA provider can fail to
+    initialize and onnxruntime silently falls back to CPU, so the honest label
+    comes from ``InferenceSession.get_providers()``. A ``mx150-gpu`` label is
+    never kept without an initialized CUDA provider; the fallback is labelled
+    ``mx150-host-cpu`` and explained in ``warning``.
+    """
+    initialized = list(initialized_providers)
+    available = list(available_providers)
+    choice = select_providers(requested_device, available)
+    label = choice["device_label"]
+    warning = None
+    if (
+        requested_device == "mx150"
+        and label == "mx150-gpu"
+        and "CUDAExecutionProvider" not in initialized
+    ):
+        label = "mx150-host-cpu"
+        warning = (
+            "requested mx150-gpu but the session initialized only "
+            f"{initialized or ['<none>']}; CUDAExecutionProvider failed to "
+            "initialize and onnxruntime fell back - this latency is the MX150 "
+            "host's CPU, not its GPU"
+        )
+    return {
+        "device_label": label,
+        "providers": initialized,
+        "providers_requested": choice["providers"],
+        "providers_available": available,
+        "warning": warning,
+    }
 
 
 def _sample_text(length):
@@ -456,7 +495,8 @@ def measure_latency(model_dir, device="cpu", lengths=(32, 64, 128), repeats=20):
     """Forward latency through onnxruntime if an ONNX export + loader exist.
 
     ``device`` is the requested machine label; the result's ``device`` field
-    records what actually ran (see :func:`select_providers`).
+    records what actually ran, reconciled from the session's initialized
+    providers (see :func:`resolve_device_label`).
     """
     model_dir = Path(model_dir)
     onnx = _find_onnx(model_dir)
@@ -483,6 +523,11 @@ def measure_latency(model_dir, device="cpu", lengths=(32, 64, 128), repeats=20):
         available = ["CPUExecutionProvider"]
     choice = select_providers(device, available)
     session = ort.InferenceSession(str(onnx), providers=choice["providers"])
+    try:
+        initialized = list(session.get_providers())
+    except AttributeError:  # very old onnxruntime without get_providers
+        initialized = list(choice["providers"])
+    resolved = resolve_device_label(device, initialized, available)
     input_names = {i.name for i in session.get_inputs()}
     results = {}
     for length in lengths:
@@ -509,17 +554,20 @@ def measure_latency(model_dir, device="cpu", lengths=(32, 64, 128), repeats=20):
         }
     return {
         "status": "MEASURED",
-        "device": choice["device_label"],
+        "device": resolved["device_label"],
         "device_requested": device,
-        "providers": choice["providers"],
-        "loader": f"onnxruntime {ort.__version__} ({', '.join(choice['providers'])})",
+        "providers": resolved["providers"],
+        "providers_requested": resolved["providers_requested"],
+        "providers_available": resolved["providers_available"],
+        "loader": f"onnxruntime {ort.__version__} ({', '.join(resolved['providers'])})",
         "model_file": str(onnx),
         "encoder": encoder_version_hash(model_dir),
         "latency": results,
+        "warning": resolved["warning"],
         "note": (
-            "device is what actually ran (a GPU label requires a CUDA provider); "
-            f"onnx file {onnx.name!r}, quantized by name: "
-            f"{'quant' in onnx.name.lower()}"
+            "device is what actually ran (a GPU label requires an initialized CUDA "
+            f"provider, not merely an available one); onnx file {onnx.name!r}, "
+            f"quantized by name: {'quant' in onnx.name.lower()}"
         ),
     }
 

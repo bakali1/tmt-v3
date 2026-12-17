@@ -236,6 +236,82 @@ def test_select_providers_never_labels_cpu_as_mx150():
     assert sel["device_label"] == "cpu"
 
 
+def test_resolve_device_label_requires_initialized_cuda():
+    """Gate: an available-but-broken CUDA provider must not keep a GPU label."""
+    available = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    resolved = check_embedder.resolve_device_label(
+        "mx150", ["CPUExecutionProvider"], available
+    )
+    assert resolved["device_label"] == "mx150-host-cpu"
+    assert resolved["warning"], "the silent CUDA->CPU fallback must be explained"
+    assert resolved["providers"] == ["CPUExecutionProvider"]
+    assert resolved["providers_available"] == available
+
+    resolved = check_embedder.resolve_device_label("mx150", available, available)
+    assert resolved["device_label"] == "mx150-gpu"
+    assert resolved["warning"] is None
+
+    resolved = check_embedder.resolve_device_label(
+        "mx150", ["CPUExecutionProvider"], ["CPUExecutionProvider"]
+    )
+    assert resolved["device_label"] == "mx150-host-cpu"
+    assert resolved["warning"] is None, "no GPU was ever advertised - nothing to warn about"
+
+    assert check_embedder.resolve_device_label(
+        "cpu", ["CPUExecutionProvider"], available
+    )["device_label"] == "cpu"
+
+
+def test_measure_latency_labels_cpu_when_cuda_silently_falls_back(tmp_path, monkeypatch):
+    """Gate: onnxruntime claims CUDA is available but the session initializes CPU.
+
+    get_available_providers() only reports what the build was compiled with; a
+    CUDA provider that fails to initialize is dropped silently. The measured
+    result must be labelled mx150-host-cpu, not mx150-gpu.
+    """
+    import types
+
+    import numpy as np
+
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "model.onnx").write_bytes(b"not a real onnx")
+    (model / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\nthe\nquick\n")
+
+    class FakeSession:
+        def __init__(self, path, providers=None, **kwargs):
+            self.requested = list(providers or [])
+
+        def get_providers(self):  # what actually initialized
+            return ["CPUExecutionProvider"]
+
+        def get_inputs(self):
+            return [types.SimpleNamespace(name="input_ids")]
+
+        def run(self, output_names, feed):
+            return [np.zeros((1, 2), dtype=np.float32)]
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.__version__ = "9.9.9-fake"
+    fake_ort.get_available_providers = lambda: [
+        "CUDAExecutionProvider", "CPUExecutionProvider",
+    ]
+    fake_ort.InferenceSession = FakeSession
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    result = check_embedder.measure_latency(
+        model, device="mx150", lengths=(8,), repeats=1
+    )
+    assert result["status"] == "MEASURED"
+    assert result["device"] == "mx150-host-cpu", (
+        "a CUDA provider that failed to initialize must not yield an mx150-gpu label"
+    )
+    assert result["device_requested"] == "mx150"
+    assert result["providers"] == ["CPUExecutionProvider"]
+    assert "CUDAExecutionProvider" in result["providers_available"]
+    assert result["warning"], "the fallback must be recorded with a reason"
+
+
 def test_encoder_version_hash_covers_weights_and_tokenizer(tmp_path):
     model = tmp_path / "model"
     model.mkdir()
