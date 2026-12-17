@@ -18,7 +18,9 @@ Sequence
       consumes the whole budget.
     2 SCREENING - every arm at matched tokens/bytes, screening seed.
     3 DECISION - best bpb subject to MX150 >=15 tok/s (p99 <=200 ms) and parity
-      pass; tie -> faster arm. Applied here by code, never by prose.
+      pass; a bpb difference within the combined SE is noise, not a win, so it
+      falls through to the speed tie-break (tie -> faster arm). Applied here by
+      code, never by prose.
     4 WINNER RERUN - the winner is rerun on seed 2 and the result is confirmed
       against the screening number (or the decision is marked PROVISIONAL).
     5 ARTEFACT - results/bakeoff.json (gitignored) + a compact printed table.
@@ -33,7 +35,12 @@ Metric contract (what this runner reads from ``train_arm``'s returned dict)
                                     {"chunkwise_vs_sequential": 3e-5} (delta)
                                     {"trace_vs_bptt": {"within_layer": ..,
                                      "end_to_end": ..}} (TMT0)
-    parity_tol                      optional tolerance (scalar or per check)
+    parity_tol                      optional tolerance override (scalar or per
+                                    check); without one the tolerance is
+                                    dtype-aware: fp32 -> 1e-4, fp16/bfloat16 ->
+                                    1e-3 (§4.4; the dtype is read from the arm's
+                                    reported precision, else settings.dtype)
+    dtype / precision               the arm's numeric precision, when reported
     bytes_seen, checkpoint_tags     optional provenance
 Every field is recorded for every arm: a missing field is PENDING with a
 reason, never omitted (UNMEASURED != PASS).
@@ -80,17 +87,38 @@ PROBE_STEPS = 8
 MIN_INFERENCE_TOK_S = 15.0
 MAX_INFERENCE_P99_MS = 200.0
 
-#: Default parity tolerance (§4.4: rel-err <= 1e-4 vs the fp32 reference).
+#: Default parity tolerance (§4.4: rel-err <= 1e-4 against the fp32 reference).
 PARITY_TOL = 1e-4
+
+#: FP16/BF16 parity tolerance (same rationale as tools/bench_kernel.py: half
+#: precision carries ~3 decimal digits, so an FP16 kernel arm is judged at 1e-3).
+PARITY_TOL_FP16 = 1e-3
+
+#: Dtype-aware parity defaults (canonical dtype name -> tolerance).
+PARITY_TOL_BY_DTYPE = {
+    "float32": PARITY_TOL,
+    "float16": PARITY_TOL_FP16,
+    "bfloat16": PARITY_TOL_FP16,
+}
+
+#: dtype spellings a train_arm record (or the settings fallback) may use.
+DTYPE_ALIASES = {
+    "float32": "float32", "fp32": "float32", "float": "float32", "single": "float32",
+    "float16": "float16", "fp16": "float16", "fp16-amp": "float16", "half": "float16",
+    "bfloat16": "bfloat16", "bf16": "bfloat16",
+}
 
 #: Seed-2 confirmation tolerance when no SEs are available (nats/byte; the
 #: §7.1 NO-REGRESSION default is max(0.02, 2 x pilot SE)).
 SEED2_BPB_TOL = 0.02
 
-#: The decision rule, verbatim from §8 Phase 2 (applied by :func:`decide`).
+#: The decision rule, from §8 Phase 2 (applied by :func:`decide`). The bpb
+#: comparison is SE-aware: a difference within the combined SE is noise, not a
+#: win, so it falls through to the speed tie-break.
 DECISION_RULE = (
     "best bpb subject to MX150 >= 15 tok/s (p99 <= 200 ms) and parity pass; "
-    "tie -> faster arm"
+    "a bpb difference within the combined SE (sqrt(se_a^2 + se_b^2)) is not a "
+    "bpb win; tie -> faster arm"
 )
 
 #: Metric fields recorded for every arm (PENDING marked, never omitted).
@@ -111,7 +139,7 @@ MX150_FIELDS = ("inference_tok_s", "inference_p99_ms", "vram_mb")
 METRIC_ALIASES = {
     "bpb": ("bpb",),
     "bpb_se": ("bpb_se", "bpb_stderr", "se"),
-    "train_tok_s": ("train_tok_s", "tok_s"),
+    "train_tok_s": ("train_tok_s", "tok_s", "tok_per_s"),
     "inference_tok_s": ("inference_tok_s", "gen_tok_s"),
     "inference_p99_ms": ("inference_p99_ms", "p99_ms"),
     "vram_mb": ("vram_mb", "vram"),
@@ -156,7 +184,11 @@ class BakeoffSettings:
     cap_ratio: float = THROUGHPUT_CAP_RATIO
     min_inference_tok_s: float = MIN_INFERENCE_TOK_S
     max_inference_p99_ms: float = MAX_INFERENCE_P99_MS
-    parity_tol: float = PARITY_TOL
+    #: None -> dtype-aware defaults (fp32 1e-4, fp16/bf16 1e-3); an explicit
+    #: scalar or per-check dict overrides them and is recorded per check.
+    parity_tol: float | dict | None = None
+    #: Fallback precision when an arm does not report its dtype.
+    dtype: str = "float32"
     device: str = "cpu"
     run_dir: str = "runs/bakeoff"
     data: object = None  # opaque, passed through to train_arm unchanged
@@ -194,8 +226,24 @@ class BakeoffSettings:
             raise ValueError(
                 f"max_inference_p99_ms must be > 0, got {self.max_inference_p99_ms!r}"
             )
-        if self.parity_tol <= 0:
-            raise ValueError(f"parity_tol must be > 0, got {self.parity_tol!r}")
+        if self.parity_tol is not None:
+            if isinstance(self.parity_tol, dict):
+                bad = {
+                    name: value
+                    for name, value in self.parity_tol.items()
+                    if value is None or float(value) <= 0
+                }
+                if bad:
+                    raise ValueError(
+                        f"parity_tol entries must be > 0, got {bad!r}"
+                    )
+            elif self.parity_tol <= 0:
+                raise ValueError(f"parity_tol must be > 0, got {self.parity_tol!r}")
+        if str(self.dtype).lower() not in DTYPE_ALIASES:
+            raise ValueError(
+                f"unknown dtype {self.dtype!r}; expected one of "
+                f"{tuple(PARITY_TOL_BY_DTYPE)} (aliases {tuple(DTYPE_ALIASES)})"
+            )
         if self.screening_seed == self.winner_seed:
             raise ValueError(
                 "screening_seed and winner_seed must differ "
@@ -298,25 +346,87 @@ def _parity_values(raw_parity: dict | None) -> dict:
 
 
 def _check_tol(parity_tol, name: str, default: float) -> float:
+    value = _explicit_tol(parity_tol, name)
+    return float(default if value is None else value)
+
+
+def parity_tolerance(dtype: str = "float32") -> float:
+    """Dtype-aware parity default: fp32 -> 1e-4, fp16/bfloat16 -> 1e-3 (§4.4)."""
+    canonical = DTYPE_ALIASES.get(str(dtype).lower())
+    return PARITY_TOL_BY_DTYPE.get(canonical, PARITY_TOL)
+
+
+def arm_dtype(raw: dict, fallback: str = "float32") -> tuple[str, str]:
+    """(canonical dtype, where it came from) for one arm's metrics record.
+
+    train_arm reports ``precision`` ("fp32" | "fp16-amp"); ``dtype`` and
+    ``amp_dtype`` are accepted aliases. Without a reported dtype the settings
+    fallback is used.
+    """
+    raw = dict(raw or {})
+    for key in ("dtype", "precision", "amp_dtype"):
+        value = raw.get(key)
+        if value is None:
+            continue
+        canonical = DTYPE_ALIASES.get(str(value).lower())
+        if canonical is not None:
+            return canonical, f"train_arm.{key}={value!r}"
+        return (
+            DTYPE_ALIASES.get(str(fallback).lower(), "float32"),
+            f"unrecognised train_arm.{key}={value!r}; fell back to settings.dtype",
+        )
+    canonical = DTYPE_ALIASES.get(str(fallback).lower(), "float32")
+    return canonical, f"settings.dtype={fallback!r}"
+
+
+def _explicit_tol(parity_tol, name: str) -> float | None:
+    """The explicitly supplied tolerance for ``name`` (None when absent)."""
+    if parity_tol is None:
+        return None
     if isinstance(parity_tol, dict):
-        return float(parity_tol.get(name, default))
-    return float(default if parity_tol is None else parity_tol)
+        value = parity_tol.get(name)
+        return None if value is None else float(value)
+    return float(parity_tol)
+
+
+def _resolve_tol(parity_tol, name: str, settings_tol, dtype_default: float, dtype: str):
+    """(tol, source): arm override > settings override > dtype-aware default."""
+    value = _explicit_tol(parity_tol, name)
+    if value is not None:
+        return value, "arm override (train_arm.parity_tol)"
+    value = _explicit_tol(settings_tol, name)
+    if value is not None:
+        return value, "settings override (BakeoffSettings.parity_tol)"
+    return float(dtype_default), f"dtype-aware default ({dtype})"
 
 
 def normalize_parity(
-    raw: dict, arm: str, *, default_tol: float = PARITY_TOL
+    raw: dict,
+    arm: str,
+    *,
+    default_tol: float | dict | None = None,
+    dtype: str = "float32",
 ) -> dict:
     """§4.4 parity block for one arm: every contracted check, pass/fail/PENDING.
 
     Window attention has no §4.4 parity contract (NOT_APPLICABLE). A contracted
     check that train_arm did not report is PENDING - never a pass.
+
+    Tolerance precedence per check (recorded as ``tol_source``):
+    ``train_arm.parity_tol`` override > ``default_tol`` (the bake-off settings)
+    > dtype-aware default (fp32 1e-4, fp16/bfloat16 1e-3).
     """
     contract = PARITY_CONTRACTS.get(arm, ())
+    arm_dtype_name, dtype_source = arm_dtype(raw, fallback=dtype)
+    dtype_default = parity_tolerance(arm_dtype_name)
     if not contract:
         return {
             "status": "NOT_APPLICABLE",
             "pass": None,
             "reason": f"no §4.4 parity contract is listed for arm {arm!r}",
+            "dtype": arm_dtype_name,
+            "dtype_source": dtype_source,
+            "dtype_default_tol": dtype_default,
             "checks": {},
         }
     values = _parity_values(raw.get("parity"))
@@ -324,11 +434,14 @@ def normalize_parity(
     checks: dict[str, dict] = {}
     for name in contract:
         value = values.get(name)
-        tol = _check_tol(tol_raw, name, default_tol)
+        tol, tol_source = _resolve_tol(
+            tol_raw, name, default_tol, dtype_default, arm_dtype_name
+        )
         checks[name] = {
             "status": "MEASURED" if value is not None else "PENDING",
             "value": None if value is None else float(value),
             "tol": tol,
+            "tol_source": tol_source,
             "pass": None if value is None else bool(float(value) <= tol),
             "reason": None if value is not None else "train_arm did not report this parity check",
         }
@@ -338,14 +451,23 @@ def normalize_parity(
         status, passed = "MEASURED", True
     else:
         status, passed = "FAIL", False
-    return {"status": status, "pass": passed, "reason": None, "checks": checks}
+    return {
+        "status": status,
+        "pass": passed,
+        "reason": None,
+        "dtype": arm_dtype_name,
+        "dtype_source": dtype_source,
+        "dtype_default_tol": dtype_default,
+        "checks": checks,
+    }
 
 
 def normalize_metrics(
     raw: dict | None,
     arm: str,
     *,
-    tol: float = PARITY_TOL,
+    tol: float | dict | None = None,
+    dtype: str = "float32",
     error: str | None = None,
     steps: int | None = None,
     tokens: int | None = None,
@@ -392,7 +514,7 @@ def normalize_metrics(
         else:
             entry[name] = _metric(value, reason=None if value is not None else missing_reason)
 
-    entry["parity"] = normalize_parity(raw, arm, default_tol=tol)
+    entry["parity"] = normalize_parity(raw, arm, default_tol=tol, dtype=dtype)
     entry["parity_pass"] = entry["parity"]["pass"]
     return entry
 
@@ -603,6 +725,40 @@ def arm_eligibility(
     return {"eligible": not reasons, "reasons": reasons, "pending": pending}
 
 
+def _bpb_comparison(entry: dict, best_entry: dict) -> dict:
+    """SE-aware bpb comparison of one arm against the best-bpb arm.
+
+    A difference within the combined SE ``sqrt(se_a^2 + se_b^2)`` is noise,
+    not a bpb win. Without SEs it degrades to the exact-tie check.
+    """
+    bpb = float(entry["bpb"]["value"])
+    best = float(best_entry["bpb"]["value"])
+    diff = abs(bpb - best)
+    se = entry["bpb_se"]["value"]
+    best_se = best_entry["bpb_se"]["value"]
+    combined = (
+        None
+        if (se is None or best_se is None)
+        else math.hypot(float(se), float(best_se))
+    )
+    if combined is None:
+        within = math.isclose(bpb, best, rel_tol=1e-9, abs_tol=0.0)
+        rule = "exact bpb tie (SE unavailable)"
+    else:
+        within = diff <= combined or math.isclose(bpb, best, rel_tol=1e-9, abs_tol=0.0)
+        rule = "|bpb_a - bpb_b| <= sqrt(se_a^2 + se_b^2)"
+    return {
+        "bpb": bpb,
+        "bpb_se": None if se is None else float(se),
+        "best_bpb": best,
+        "best_bpb_se": None if best_se is None else float(best_se),
+        "bpb_diff": diff,
+        "combined_se": combined,
+        "within_combined_se": bool(within),
+        "rule": rule,
+    }
+
+
 def decide(
     arms: dict[str, dict],
     *,
@@ -611,8 +767,11 @@ def decide(
 ) -> dict:
     """Apply the locked decision rule to normalized arm entries.
 
-    best bpb subject to MX150 >= min tok/s (p99 <= max) and parity pass;
-    tie -> faster arm (train tok/s). Pure function: the gate exercises it.
+    best bpb subject to MX150 >= min tok/s (p99 <= max) and parity pass.
+    A bpb difference within the combined SE (sqrt(se_a^2 + se_b^2)) is not a
+    bpb win: those arms fall through to the speed tie-break (train tok/s),
+    and an equal-speed tie is reported as such. Pure function: the gate
+    exercises it.
     """
     order = [arm for arm in BAKEOFF_ARMS if arm in arms]
     order += sorted(arm for arm in arms if arm not in order)
@@ -631,25 +790,40 @@ def decide(
         return float(value) if value is not None else float("-inf")
 
     tied: list[str] = []
+    speed_tie: list[str] = []
+    comparisons: dict[str, dict] = {}
+    best_arm = None
+    best_bpb = None
     tie_broken = False
     if eligible:
-        best_bpb = min(arms[arm]["bpb"]["value"] for arm in eligible)
-        tied = [
-            arm
-            for arm in eligible
-            if math.isclose(
-                arms[arm]["bpb"]["value"], best_bpb, rel_tol=1e-9, abs_tol=0.0
-            )
-        ]
+        best_arm = min(
+            eligible, key=lambda arm: (arms[arm]["bpb"]["value"], order.index(arm))
+        )
+        best_bpb = arms[best_arm]["bpb"]["value"]
+        comparisons = {
+            arm: _bpb_comparison(arms[arm], arms[best_arm]) for arm in eligible
+        }
+        tied = [arm for arm in eligible if comparisons[arm]["within_combined_se"]]
+        fastest = max(speed(arm) for arm in tied)
+        speed_tie = [arm for arm in tied if speed(arm) == fastest] if len(tied) > 1 else []
         winner = max(tied, key=lambda arm: (speed(arm), -order.index(arm)))
         tie_broken = len(tied) > 1
         status = "DECIDED"
         reason = (
-            f"best bpb among eligible arms: {winner} "
-            f"(bpb {arms[winner]['bpb']['value']:.4f})"
+            f"best bpb among eligible arms: {best_arm} (bpb {best_bpb:.4f}); "
+            f"winner {winner} (bpb {arms[winner]['bpb']['value']:.4f})"
         )
         if tie_broken:
-            reason += f"; {len(tied)}-way bpb tie broken by train tok/s"
+            if len(speed_tie) > 1:
+                reason += (
+                    f"; {len(tied)}-way bpb tie within combined SE and equal "
+                    f"train tok/s ({speed(winner):g}) - winner by arm order"
+                )
+            else:
+                reason += (
+                    f"; {len(tied)}-way bpb tie within combined SE broken by "
+                    f"train tok/s"
+                )
     else:
         winner = None
         status = "PENDING" if any(rows[arm]["pending"] for arm in order) else "NO_ELIGIBLE_ARM"
@@ -661,9 +835,15 @@ def decide(
             continue
         if rows[arm]["eligible"]:
             if winner is not None and arm in tied:
-                why = (
-                    f"tied on bpb, slower ({speed(arm):g} vs {speed(winner):g} tok/s)"
-                )
+                if speed(arm) == speed(winner):
+                    why = (
+                        f"tied on bpb and train tok/s ({speed(arm):g} tok/s); "
+                        f"arm order picks {winner}"
+                    )
+                else:
+                    why = (
+                        f"tied on bpb, slower ({speed(arm):g} vs {speed(winner):g} tok/s)"
+                    )
             else:
                 why = (
                     f"higher bpb ({arms[arm]['bpb']['value']:.4f} vs "
@@ -691,6 +871,18 @@ def decide(
         "winner_label": ARM_LABELS.get(winner) if winner else None,
         "tie_broken_by_speed": tie_broken,
         "tied_on_bpb": tied,
+        "bpb_tie_break": {
+            "rule": (
+                "a bpb difference within the combined SE "
+                "(sqrt(se_a^2 + se_b^2)) is not a bpb win; it falls through to "
+                "the speed tie-break"
+            ),
+            "best_arm": best_arm,
+            "best_bpb": best_bpb,
+            "comparisons": comparisons,
+            "tied_within_combined_se": tied,
+            "speed_tie": speed_tie if len(speed_tie) > 1 else [],
+        },
         "eligible": eligible,
         "rejected": rejected,
     }
@@ -828,6 +1020,7 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
                 raw,
                 arm,
                 tol=settings.parity_tol,
+                dtype=settings.dtype,
                 error=error,
                 steps=steps,
                 tokens=steps * tokens_per_step,
@@ -851,6 +1044,7 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
                 raw,
                 winner,
                 tol=settings.parity_tol,
+                dtype=settings.dtype,
                 error=error,
                 steps=steps,
                 tokens=steps * tokens_per_step,
@@ -899,6 +1093,15 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
             },
             "arms": list(settings.arms),
             "labels": {arm: ARM_LABELS.get(arm, arm) for arm in settings.arms},
+        },
+        "parity_tolerances": {
+            "rule": (
+                "per check: train_arm.parity_tol override > "
+                "BakeoffSettings.parity_tol override > dtype-aware default"
+            ),
+            "settings_override": settings.parity_tol,
+            "settings_dtype": settings.dtype,
+            "dtype_defaults": dict(PARITY_TOL_BY_DTYPE),
         },
         "budget": {
             "requested_tokens": int(settings.tokens),

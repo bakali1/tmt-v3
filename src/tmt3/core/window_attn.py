@@ -22,6 +22,8 @@ import sys
 from dataclasses import dataclass
 from typing import Any
 
+from tmt3.core.rope import DEFAULT_ROPE_BASE, RoPE, apply_rope, rope_tables
+
 
 # ---------------------------------------------------------------------------
 # optional torch (same convention as train/tracer.py)
@@ -80,28 +82,20 @@ class WindowKVCache:
 
 
 def _apply_rope(x, cos, sin):
-    """Rotate interleaved (even, odd) pairs of ``x``.
+    """Rotate interleaved (even, odd) pairs of ``x`` via the shared convention.
 
     ``x`` is ``[B, H, T, D]``; ``cos``/``sin`` are ``[T, D // 2]`` in float32.
-    The arithmetic stays in float32 even under AMP (unified plan §5), then
-    casts back to the input dtype.
+    Delegates to :func:`tmt3.core.rope.apply_rope` (float32 arithmetic even
+    under AMP, then casts back to the input dtype).
     """
-    t = _require_torch()
-    orig_dtype = x.dtype
-    xf = x.float()
-    x1 = xf[..., 0::2]
-    x2 = xf[..., 1::2]
-    c = cos[None, None, :, :]
-    s = sin[None, None, :, :]
-    rotated = t.stack((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1).flatten(-2)
-    return rotated.to(orig_dtype)
+    return apply_rope(x, cos, sin)
 
 
 class WindowAttention:
     """Multi-head causal sliding-window attention with RoPE and bounded KV."""
 
     #: RoPE base frequency (kept here so the constructor signature stays frozen).
-    rope_base = 10000.0
+    rope_base = DEFAULT_ROPE_BASE
 
     def __init__(self, d_model: int = 640, n_heads: int = 8, window: int = 512) -> None:
         t = _require_torch()
@@ -119,6 +113,8 @@ class WindowAttention:
         self.n_heads = n_heads
         self.d_head = d_head
         self.window = window
+        #: The one shared RoPE convention (tmt3.core.rope): no local copy.
+        self.rope = RoPE(d_head, self.rope_base)
 
         self.qkv = t.nn.Linear(d_model, 3 * d_model)
         self.o = t.nn.Linear(d_model, d_model)
@@ -133,7 +129,6 @@ class WindowAttention:
     # -- internals ---------------------------------------------------------
     def _rope_tables(self, n_pos: int, device: Any = None):
         """``(cos, sin)`` of shape ``[n_pos, d_head // 2]``, float32."""
-        t = _require_torch()
         half = self.d_head // 2
         key = str(device)
         cached = self._rope_cache.get(key)
@@ -141,13 +136,7 @@ class WindowAttention:
             size = max(n_pos, 64)
             if cached is not None:
                 size = max(size, 2 * cached[0].shape[0])
-            inv_freq = 1.0 / (
-                self.rope_base
-                ** (t.arange(0, half, device=device, dtype=t.float32) / half)
-            )
-            pos = t.arange(size, device=device, dtype=t.float32)
-            angles = pos[:, None] * inv_freq[None, :]
-            cached = (angles.cos(), angles.sin())
+            cached = rope_tables(size, half, self.rope_base, device=device)
             self._rope_cache[key] = cached
         cos, sin = cached
         return cos[:n_pos], sin[:n_pos]

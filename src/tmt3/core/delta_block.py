@@ -43,6 +43,8 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
+from tmt3.core.rope import DEFAULT_ROPE_BASE, RoPE, apply_rope
+
 
 # ---------------------------------------------------------------------------
 # optional torch (same convention as train/tracer.py and core/window_attn.py)
@@ -96,15 +98,39 @@ _KEY_EPS = 1e-6
 
 @dataclass
 class DeltaState:
-    """Per-(batch, head) key->value matrix, FP32."""
+    """Per-(batch, head) key->value matrix, FP32, plus the absolute position.
+
+    ``pos`` is the number of tokens already consumed. When RoPE is enabled it
+    is the rotation offset, so a state carried across calls rotates exactly
+    like one full-sequence pass. Blocks without RoPE keep it at 0..T and it is
+    ignored by the recurrence.
+    """
 
     s: Any = None  # [B, H, K, V] float32
+    pos: int = 0
 
 
 class DeltaBlock:
-    """Gated delta-rule layer (chunkwise training form + recurrent inference)."""
+    """Gated delta-rule layer (chunkwise training form + recurrent inference).
 
-    def __init__(self, d_model: int = 640, n_heads: int = 8, chunk: int = 64) -> None:
+    ``use_rope`` (default off) rotates q/k with the shared RoPE convention
+    (:mod:`tmt3.core.rope`) before the delta recurrence - the same frozen
+    table every other block uses. Off by default: the delta state is already
+    order-sensitive and the plan puts RoPE in the attention reference, so the
+    original block behaviour is preserved unless an assembled stack asks for
+    positional rotation explicitly.
+    """
+
+    #: RoPE base frequency when positional rotation is enabled.
+    rope_base = DEFAULT_ROPE_BASE
+
+    def __init__(
+        self,
+        d_model: int = 640,
+        n_heads: int = 8,
+        chunk: int = 64,
+        use_rope: bool = False,
+    ) -> None:
         t = _require_torch()
         if n_heads < 1:
             raise ValueError(f"n_heads must be >= 1, got {n_heads}")
@@ -119,6 +145,11 @@ class DeltaBlock:
         self.n_heads = int(n_heads)
         self.head_dim = self.d_model // self.n_heads
         self.chunk = int(chunk)
+        self.use_rope = bool(use_rope)
+        if self.use_rope and self.head_dim % 2:
+            raise ValueError(f"head_dim must be even for RoPE, got {self.head_dim}")
+        #: The shared RoPE convention, or None when positional rotation is off.
+        self.rope = RoPE(self.head_dim, self.rope_base) if self.use_rope else None
 
         self.q_proj = t.nn.Linear(self.d_model, self.d_model, bias=False)
         self.k_proj = t.nn.Linear(self.d_model, self.d_model, bias=False)
@@ -209,6 +240,25 @@ class DeltaBlock:
         k = k / k.norm(dim=-1, keepdim=True).clamp_min(_KEY_EPS)
         return q, k, v, beta.float(), gate
 
+    # -- shared RoPE (opt-in) ------------------------------------------------
+    def _rope_tables(self, n_pos: int, device: Any = None):
+        """``(cos, sin)`` ``[n_pos, head_dim // 2]`` float32, shared convention."""
+        if self.rope is None:
+            raise RuntimeError(
+                "RoPE is disabled on this DeltaBlock (construct with use_rope=True)"
+            )
+        return self.rope.tables(n_pos, device=device)
+
+    def _rotate_qk(self, q, k, start: int):
+        """Apply the shared RoPE to q/k at absolute positions ``start..start+T``."""
+        if self.rope is None:
+            return q, k
+        cos, sin = self._rope_tables(start + q.shape[-2], device=q.device)
+        return (
+            apply_rope(q, cos[start:], sin[start:]),
+            apply_rope(k, cos[start:], sin[start:]),
+        )
+
     def _finish(self, out_bhtd, gate, x_dtype):
         """Gated output projection: [B, H, T, D] FP32 -> [B, T, d_model]."""
         b, h, seq, dh = out_bhtd.shape
@@ -222,9 +272,12 @@ class DeltaBlock:
 
         ``x`` is ``[B, T, d_model]``; the sequence is processed in chunks of
         ``self.chunk`` (the tail chunk is zero-padded and sliced back off).
+        ``state.pos`` (RoPE only) is the absolute offset of ``x[0]``.
         """
         t = _require_torch()
+        start = int(state.pos) if isinstance(state, DeltaState) else 0
         q, k, v, beta, gate = self._project(x)
+        q, k = self._rotate_qk(q, k, start)
         b, h, seq, dh = q.shape
         s = self._state_tensor(state, b, q.device)
 
@@ -262,12 +315,14 @@ class DeltaBlock:
 
             out = t.cat(outs, dim=2)[:, :, :seq]
 
-        return self._finish(out, gate, x.dtype), DeltaState(s=s)
+        return self._finish(out, gate, x.dtype), DeltaState(s=s, pos=start + seq)
 
     def recurrent(self, x, state: DeltaState | None = None):
         """Inference form (sequential recurrence). Returns (out, new_state)."""
         t = _require_torch()
+        start = int(state.pos) if isinstance(state, DeltaState) else 0
         q, k, v, beta, gate = self._project(x)
+        q, k = self._rotate_qk(q, k, start)
         b, _, seq, _ = q.shape
         s = self._state_tensor(state, b, q.device)
 
@@ -280,7 +335,7 @@ class DeltaBlock:
                 outs.append(t.einsum("bhk,bhkv->bhv", qi, s))
             out = t.stack(outs, dim=2)
 
-        return self._finish(out, gate, x.dtype), DeltaState(s=s)
+        return self._finish(out, gate, x.dtype), DeltaState(s=s, pos=start + seq)
 
     def parameters(self):
         """Trainable tensors, in a stable order: q, k, v, o, beta, gate."""
