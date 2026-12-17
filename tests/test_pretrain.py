@@ -1,0 +1,395 @@
+"""Gate for the Phase 2 front-end, parameter roles and pretrain trainer (W-C4).
+
+CPU-only, tiny dims, fast. The block modules are owned by parallel workers, so
+the trainer runs against fakes implementing their frozen interfaces. The
+torch-dependent tests skip cleanly with a reason when torch is absent (offline
+CPU build via TMT_TORCH_SITE).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+
+import numpy as np
+import pytest
+
+from tmt3 import checkpoint_hub as hub
+from tmt3.consolidate import sync
+from tmt3.core import frontend, param_roles
+from tmt3.train import pretrain
+
+torch = pretrain.torch
+requires_torch = pytest.mark.skipif(
+    torch is None,
+    reason="torch not installed; set TMT_TORCH_SITE to the offline CPU build",
+)
+
+#: Synthetic byte stream: every byte value, repeated.
+DATA = bytes(range(64)) * 4
+
+
+# ---------------------------------------------------------------------------
+# front-end
+# ---------------------------------------------------------------------------
+
+
+def test_byte_encode_round_trips():
+    for text in ("", "hello", "héllo\n\x00", "🙂 byte-level", "a" * 1000):
+        ids = frontend.byte_encode(text)
+        assert all(0 <= i < 256 for i in ids)
+        assert bytes(ids).decode("utf-8") == text
+        assert frontend.byte_decode(ids) == text
+
+
+def test_vocab_sizes_are_the_frozen_contract():
+    assert frontend.VOCAB_SIZES == {"byte": 256, "bpe8k": 8000}
+
+
+@requires_torch
+def test_frontend_ties_embedding_and_head():
+    fe = frontend.FrontEnd("byte", d_model=16)
+    assert fe.vocab_size() == 256
+    # one Parameter, one storage: the tie is real, not a copy
+    assert fe.embedding.weight is fe.head.weight
+    assert fe.embedding.weight.data_ptr() == fe.head.weight.data_ptr()
+
+    ids = torch.tensor([[65, 66, 67]])
+    embedded = fe.embed(ids)
+    assert embedded.shape == (1, 3, 16)
+    logits = fe.logits(embedded)
+    assert logits.shape == (1, 3, 256)
+
+    # a write through the embedding is immediately visible from the head
+    with torch.no_grad():
+        fe.embedding.weight[65].fill_(1.0)
+    assert torch.equal(fe.head.weight[65], fe.embedding.weight[65])
+    assert fe.encode("AB") == [65, 66]
+    assert fe.decode([65, 66]) == "AB"
+
+
+@requires_torch
+def test_bpe8k_seam_needs_and_uses_a_tokenizer():
+    fe = frontend.FrontEnd("bpe8k", d_model=8)
+    assert fe.vocab_size() == 8000
+    with pytest.raises(RuntimeError, match="tokenizer"):
+        fe.encode("hello")
+    with pytest.raises(RuntimeError, match="tokenizer"):
+        fe.decode([1, 2])
+
+    class Tokenizer:
+        def encode(self, text):
+            return [ord(char) for char in text]
+
+        def decode(self, ids):
+            return "".join(chr(i) for i in ids)
+
+    seam = frontend.FrontEnd("bpe8k", d_model=8, tokenizer=Tokenizer())
+    assert seam.encode("hi") == [ord("h"), ord("i")]
+    assert seam.decode(seam.encode("hi")) == "hi"
+
+
+@requires_torch
+def test_frontend_rejects_unknown_kind():
+    with pytest.raises(ValueError, match="kind"):
+        frontend.FrontEnd("wordpiece", d_model=8)
+
+
+# ---------------------------------------------------------------------------
+# parameter roles + optimizer groups
+# ---------------------------------------------------------------------------
+
+
+def _tagged_module(roles=param_roles.ROLES):
+    class Tagged(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            for role in roles:
+                param = torch.nn.Parameter(torch.ones(2))
+                param.param_role = role
+                setattr(self, f"{role}_param", param)
+
+    return Tagged()
+
+
+@requires_torch
+def test_optimizer_roles_are_wd_exempt_and_have_their_own_lr_group():
+    tagged = _tagged_module()
+    params_by_role = param_roles.tag_parameters(tagged)
+    for role in param_roles.ROLES:
+        assert len(params_by_role[role]) == 1
+
+    optimizer = param_roles.build_optimizer(params_by_role, lr=1e-3, wd=0.5)
+    groups = {group["role"]: group for group in optimizer.param_groups}
+    assert set(groups) == set(param_roles.ROLES)
+    # weight is the only decayed role
+    assert groups["weight"]["weight_decay"] == 0.5
+    for role in ("decay", "gate", "memory", "router"):
+        assert groups[role]["weight_decay"] == 0.0
+        assert groups[role]["params"] == [params_by_role[role][0]]
+
+    scaled = param_roles.build_optimizer(
+        params_by_role, lr=1e-3, wd=0.5, role_lr_mult={"decay": 0.1, "router": 2.0}
+    )
+    scaled_groups = {group["role"]: group for group in scaled.param_groups}
+    assert scaled_groups["decay"]["lr"] == pytest.approx(1e-4)
+    assert scaled_groups["router"]["lr"] == pytest.approx(2e-3)
+    assert scaled_groups["weight"]["lr"] == pytest.approx(1e-3)
+    assert scaled_groups["gate"]["lr"] == pytest.approx(1e-3)  # default multiplier 1
+
+
+@requires_torch
+def test_untagged_parameter_raises():
+    class Mixed(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.tagged = torch.nn.Parameter(torch.ones(2))
+            self.tagged.param_role = "weight"
+            self.forgotten = torch.nn.Parameter(torch.ones(2))
+
+    with pytest.raises(ValueError, match="untagged"):
+        param_roles.tag_parameters(Mixed())
+
+
+@requires_torch
+def test_module_role_is_inherited_and_tied_params_reported_once():
+    class Tied(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.memory = torch.nn.Linear(4, 4)
+            self.memory.param_role = "memory"
+            self.tied_a = torch.nn.Linear(4, 4, bias=False)
+            self.tied_b = torch.nn.Linear(4, 4, bias=False)
+            self.tied_a.param_role = "router"
+            self.tied_b.param_role = "router"
+            self.tied_b.weight = self.tied_a.weight  # one Parameter reachable twice
+
+    tagged = param_roles.tag_parameters(Tied())
+    assert len(tagged["memory"]) == 2  # weight + bias inherit the module role
+    assert len(tagged["router"]) == 1  # tied: reported once
+
+
+@requires_torch
+def test_role_conflicts_and_unknown_roles_raise():
+    class Conflict:
+        def __init__(self):
+            self.param = torch.nn.Parameter(torch.ones(1))
+
+        def parameters(self):
+            return {"weight": [self.param], "decay": [self.param]}
+
+    with pytest.raises(ValueError, match="shared across roles"):
+        param_roles.tag_parameters(Conflict())
+
+    class BadRole(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.param = torch.nn.Parameter(torch.ones(1))
+            self.param.param_role = "momentum"
+
+    with pytest.raises(ValueError, match="unknown parameter role"):
+        param_roles.tag_parameters(BadRole())
+
+
+@requires_torch
+def test_build_optimizer_rejects_unknown_and_empty_roles():
+    with pytest.raises(ValueError, match="unknown parameter role"):
+        param_roles.build_optimizer({"decays": [torch.nn.Parameter(torch.ones(1))]})
+    with pytest.raises(ValueError, match="no parameters"):
+        param_roles.build_optimizer({})
+
+
+# ---------------------------------------------------------------------------
+# trainer: fakes for the blocks owned by the parallel workers
+# ---------------------------------------------------------------------------
+
+
+class FakeBlock:
+    """Frozen block interface fake: role-tagged parameters, (out, state) returns."""
+
+    def __init__(self, kind, d_model):
+        self.kind = kind
+        self.proj = torch.nn.Linear(d_model, d_model, bias=False)
+        self.scale = torch.nn.Parameter(torch.zeros(d_model))
+        self.calls = 0
+
+    def parameters(self):
+        return {"weight": [self.proj.weight], "decay": [self.scale]}
+
+    def chunkwise(self, x, state=None):
+        self.calls += 1
+        return self.proj(x), None
+
+    def forward(self, x, state=None):
+        self.calls += 1
+        return self.proj(x), None
+
+    def recurrent(self, x, state=None):
+        return self.forward(x, state)
+
+
+@pytest.fixture()
+def fakes(monkeypatch):
+    def make_delta(**kwargs):
+        return FakeBlock("delta", kwargs.get("d_model", 640))
+
+    def make_window(**kwargs):
+        return FakeBlock("window", kwargs.get("d_model", 640))
+
+    def make_tmt0(**kwargs):
+        return FakeBlock("tmt0", kwargs.get("d_model", 640))
+
+    monkeypatch.setattr(pretrain, "DeltaBlock", make_delta)
+    monkeypatch.setattr(pretrain, "WindowAttention", make_window)
+    monkeypatch.setattr(pretrain, "TMT0Block", make_tmt0)
+
+
+@pytest.fixture()
+def hub_dir(tmp_path, monkeypatch):
+    root = tmp_path / "hub"
+    monkeypatch.setenv(hub.HUB_DIR_ENV, str(root))
+    return root
+
+
+def tiny_cfg(tmp_path, **overrides):
+    values = dict(
+        arm="hybrid",
+        d_model=16,
+        n_layers=4,
+        d_ff=24,
+        window=8,
+        chunk=4,
+        seq_len=8,
+        batch_size=2,
+        lr=1e-2,
+        steps=3,
+        seed=0,
+        precision="fp32",
+        out_dir=str(tmp_path / "run"),
+        extras={"n_heads": 2, "promote_every": 2},
+    )
+    values.update(overrides)
+    return pretrain.PretrainConfig(**values)
+
+
+def test_layer_patterns_match_the_arms():
+    assert pretrain._layer_kinds("window", 12) == ["window"] * 12
+    assert pretrain._layer_kinds("tmt0", 12) == ["tmt0"] * 12
+    hybrid = pretrain._layer_kinds("hybrid", 12)
+    assert hybrid == ["delta", "delta", "delta", "window"] * 3
+    assert hybrid.count("delta") == 9 and hybrid.count("window") == 3
+    assert pretrain._layer_kinds("hybrid", 4) == ["delta", "delta", "delta", "window"]
+    with pytest.raises(ValueError, match="unknown arm"):
+        pretrain._layer_kinds("mamba", 4)
+
+
+@requires_torch
+def test_three_step_smoke_train_writes_checkpoint_and_manifest(
+    tmp_path, hub_dir, fakes
+):
+    cfg = tiny_cfg(tmp_path)
+    metrics = pretrain.train_arm(cfg, DATA)
+
+    assert metrics["arm"] == "hybrid"
+    assert metrics["steps"] == 3
+    assert len(metrics["loss_tail"]) == 3
+    assert all(math.isfinite(loss) for loss in metrics["loss_tail"])
+    assert metrics["tok_per_s"] > 0
+    # byte vocab: bpb is exactly the eval CE in bits
+    assert metrics["bpb"] == pytest.approx(metrics["val_loss"] / math.log(2))
+    assert metrics["bpb_se"] >= 0
+    # fake blocks declare a decay role: it survives into the optimizer report
+    assert set(metrics["parameter_roles"]) == {"weight", "decay"}
+
+    # promotions at step 2 and at session end, each a manifest in the hub
+    assert metrics["checkpoints"] == ["hybrid-step000002", "hybrid-final-step000003"]
+    for tag in metrics["checkpoints"]:
+        manifest = hub.load_manifest(tag)
+        assert manifest.tag == tag
+        assert hub.verify(hub.pull(manifest), manifest)
+
+    final = hub.load_checkpoint(hub.pull(hub.load_manifest(metrics["checkpoints"][-1])))
+    assert final.step == 3
+    assert final.stream_pos == metrics["tokens"]
+    assert final.params  # weights
+    assert final.optimizer  # resumability: optimizer state is in the checkpoint
+    assert any(name.endswith(".exp_avg") for name in final.optimizer)
+
+    saved = json.loads((tmp_path / "run" / "metrics.json").read_text())
+    assert saved["bpb"] == metrics["bpb"]
+
+
+@requires_torch
+def test_sync_hook_enqueues_at_promotion_and_drains_at_exit(
+    tmp_path, hub_dir, fakes
+):
+    class FakeSyncHook:
+        def __init__(self):
+            self.enqueued = []
+            self.drains = 0
+
+        def enqueue(self, manifest, **decision):
+            self.enqueued.append((manifest, decision))
+
+        def drain_at_exit(self, *args, **kwargs):
+            self.drains += 1
+
+    hook = FakeSyncHook()
+    cfg = tiny_cfg(tmp_path, sync=True)
+    metrics = pretrain.train_arm(cfg, DATA, sync_hook=hook)
+
+    assert len(hook.enqueued) == len(metrics["checkpoints"]) == 2
+    final_manifest, final_decision = hook.enqueued[-1]
+    assert final_manifest.tag == "hybrid-final-step000003"
+    assert final_decision["final"] is True
+    assert final_decision["retain"] is None  # UNMEASURED is never a pass
+    assert hook.drains == 1
+
+
+@requires_torch
+def test_failed_drain_raises_and_stops_the_run(tmp_path, hub_dir, fakes):
+    class FailingSyncHook:
+        def __init__(self):
+            self.enqueued = []
+            self.drains = 0
+
+        def enqueue(self, manifest, **decision):
+            self.enqueued.append((manifest, decision))
+
+        def drain_at_exit(self, *args, **kwargs):
+            self.drains += 1
+            raise sync.SyncFailedError("simulated failed drain")
+
+    hook = FailingSyncHook()
+    cfg = tiny_cfg(tmp_path, sync=True)
+    with pytest.raises(sync.SyncFailedError):
+        pretrain.train_arm(cfg, DATA, sync_hook=hook)
+    assert hook.enqueued  # the promotion happened before the failure
+    assert hook.drains == 1
+
+
+@requires_torch
+def test_same_seed_gives_identical_loss(tmp_path, hub_dir, fakes):
+    first = pretrain.train_arm(tiny_cfg(tmp_path, out_dir=str(tmp_path / "a")), DATA)
+    second = pretrain.train_arm(tiny_cfg(tmp_path, out_dir=str(tmp_path / "b")), DATA)
+    assert first["loss_tail"] == second["loss_tail"]
+    assert first["bpb"] == second["bpb"]
+    assert first["checkpoints"] == second["checkpoints"]
+
+    other = pretrain.train_arm(
+        tiny_cfg(tmp_path, seed=1, out_dir=str(tmp_path / "c")), DATA
+    )
+    assert other["loss_tail"] != first["loss_tail"]
+
+
+@requires_torch
+def test_fp16_amp_on_cpu_is_an_error_not_a_silent_downgrade(tmp_path, hub_dir, fakes):
+    cfg = tiny_cfg(tmp_path, precision="fp16-amp")
+    with pytest.raises(ValueError, match="CUDA"):
+        pretrain.train_arm(cfg, DATA)
+
+
+@requires_torch
+def test_unknown_arm_is_rejected(tmp_path, hub_dir, fakes):
+    with pytest.raises(ValueError, match="unknown arm"):
+        pretrain.train_arm(tiny_cfg(tmp_path, arm="mamba"), DATA)
