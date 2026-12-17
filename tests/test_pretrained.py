@@ -4,9 +4,9 @@ CPU-only and fast. torch is not a repo dependency: torch-dependent tests run
 when torch is importable (or ``$TMT_TORCH_SITE`` points at the offline CPU
 build) and skip with a reason otherwise. Nothing here downloads anything: the
 offline model search is exercised on synthetic config trees, the loader on a
-tiny locally-written checkpoint, and the real-checkpoint load test skips when
-no 100-150M pretrained LM exists on the machine (the SmolLM2-135M fallback is
-UNVERIFIED-OFFLINE - see the module docstring).
+tiny locally-written checkpoint, and the real-checkpoint test loads the
+verified SmolLM2-135M core at ~/models/SmolLM2-135M when it is present (it is
+on this machine - see the module docstring).
 """
 
 from __future__ import annotations
@@ -84,15 +84,15 @@ def _write_checkpoint(
 # ---------------------------------------------------------------------------
 # offline model search + parameter estimate (no torch needed)
 # ---------------------------------------------------------------------------
-def test_smollm2_fallback_config_is_in_band_but_unverified_offline():
-    """The documented fallback: ~134.5M by hand arithmetic, still UNVERIFIED-OFFLINE."""
+def test_smollm2_config_is_in_band_and_verified_offline():
+    """The verified fallback: ~134.5M by hand arithmetic, checked on disk."""
     params = pretrained.estimate_params(pretrained.SMOLLM2_135M_CONFIG)
     # 30 layers x (q 331,776 + k/v 2x110,592 + o 331,776 + mlp 2,654,208)
     # = 30 x 3,538,944 = 106,168,320, plus the tied 49,152 x 576 embedding
     # = 28,311,552 -> 134,479,872.
     assert params == 134_479_872
     assert pretrained.in_band(params)
-    assert pretrained.SMOLLM2_135M_VERIFIED_OFFLINE is False
+    assert pretrained.SMOLLM2_135M_VERIFIED_OFFLINE is True
 
 
 def test_estimate_params_returns_none_for_other_architectures():
@@ -327,8 +327,16 @@ def test_gradients_reach_only_lora_parameters():
 
 
 # ---------------------------------------------------------------------------
-# real offline checkpoint: load gate (skips until one exists)
+# real offline checkpoint: SmolLM2-135M, verified on disk 2026-12-17
 # ---------------------------------------------------------------------------
+#: The verified Track-4M core (W-M1b); absent on other machines.
+VERIFIED_CORE_DIR = Path("~/models/SmolLM2-135M").expanduser()
+#: Exact state-dict parameter count of the verified SmolLM2-135M checkpoint
+#: (272 tensors; the tied lm_head is omitted from the file).
+VERIFIED_CORE_PARAMS = 134_515_008
+#: Rank-16 LoRA on down_proj + o_proj: 30 layers x ((1536 + 576) + 2 x 576) x 16.
+VERIFIED_CORE_LORA_PARAMS = 1_566_720
+
 _OFFLINE_MODELS = None
 
 
@@ -339,18 +347,45 @@ def _offline_models():
     return _OFFLINE_MODELS
 
 
+def _verified_core() -> Path | None:
+    return VERIFIED_CORE_DIR if (VERIFIED_CORE_DIR / "config.json").is_file() else None
+
+
+def test_real_smollm2_config_matches_the_documented_constants():
+    directory = _verified_core()
+    if directory is None:
+        pytest.skip(f"verified SmolLM2-135M checkpoint not present at {VERIFIED_CORE_DIR}")
+    assert pretrained.SMOLLM2_135M_VERIFIED_OFFLINE is True
+    raw = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+    for key, documented in pretrained.SMOLLM2_135M_CONFIG.items():
+        assert raw[key] == documented, key
+    assert pretrained.in_band(pretrained.estimate_params(raw))
+
+
 @requires_torch
 def test_offline_100_150m_model_loads_if_present():
-    found = _offline_models()
-    if not found:
-        pytest.skip(
-            "no 100-150M pretrained LM offline; the HuggingFaceTB/SmolLM2-135M "
-            "fallback is UNVERIFIED-OFFLINE and nothing is downloaded"
-        )
-    core = pretrained.PretrainedCore.from_pretrained(found[0].path)
+    directory = _verified_core()
+    if directory is None:
+        found = _offline_models()
+        if not found:
+            pytest.skip(
+                "no 100-150M pretrained LM offline and the SmolLM2-135M "
+                "checkpoint is not present; nothing is downloaded"
+            )
+        directory = found[0].path
+    core = pretrained.PretrainedCore.from_pretrained(directory)
     logits = core.logits(torch.zeros((1, 4), dtype=torch.long))
     assert logits.shape[-1] == core.config.vocab_size
     core.assert_base_frozen()
+    if directory == VERIFIED_CORE_DIR:
+        # the verified checkpoint: exact counts, not estimates
+        assert core.config.vocab_size == 49152
+        assert core.num_parameters() == VERIFIED_CORE_PARAMS
+        assert core.lm_head.weight is core.model.embed_tokens.weight
+        pretrained.attach_lora(core)
+        assert pretrained.count_trainable_parameters(core) == VERIFIED_CORE_LORA_PARAMS
+        assert pretrained.expected_lora_params(core.config) == VERIFIED_CORE_LORA_PARAMS
+        core.assert_base_frozen()
 
 
 # ---------------------------------------------------------------------------

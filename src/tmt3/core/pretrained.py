@@ -34,19 +34,23 @@ caches on the machine. Every ``config.json`` found, classified:
 
 Result: **no 100-150M pretrained causal LM exists offline on this machine.**
 
-Fallback (documented, NOT downloaded): ``HuggingFaceTB/SmolLM2-135M`` - a
-llama-style model (30 layers, hidden 576, 9 heads / 3 KV heads, FFN 1536, vocab
-49152, tied embeddings, ~134.5M params; see :data:`SMOLLM2_135M_CONFIG`). Its
-config is not present offline, so it is **UNVERIFIED-OFFLINE** and the load gate
-skips with that reason. Nothing in this module or its tests downloads anything.
+Fallback, now VERIFIED on disk (2026-12-17, W-M1b): ``HuggingFaceTB/SmolLM2-135M``
+- a llama-style model (30 layers, hidden 576, 9 heads / 3 KV heads, FFN 1536,
+vocab 49152, max positions 8192, rope theta 100k, tied embeddings; see
+:data:`SMOLLM2_135M_CONFIG`) downloaded to ``~/models/SmolLM2-135M``. Its real
+``config.json`` matches every documented constant, and the state dict holds
+**134,515,008** parameters across 272 tensors (the config-only estimate
+:func:`estimate_params` gives 134,479,872 because it ignores norms). Nothing in
+this module or its tests downloads anything.
 
-Headroom gate numbers: **PENDING** (no offline checkpoint). Exact commands once
-one exists (``domains.json`` maps name -> {"train": [ids], "eval": [ids]})::
+Headroom gate numbers: **PENDING** (no life run has been trained yet). The
+harness runs on the verified core; ``domains.json`` maps name ->
+{"train": [ids], "eval": [ids]}::
 
     TMT_TORCH_SITE=<offline torch site-packages> .venv/bin/python -m tmt3.core.pretrained scan
     TMT_TORCH_SITE=<offline torch site-packages> PYTHONPATH=src \\
         .venv/bin/python -m tmt3.core.pretrained headroom \\
-        --model-dir <offline-100-150M-ckpt> --domains domains.json
+        --model-dir ~/models/SmolLM2-135M --domains domains.json
 
 torch is not a repo dependency: it is imported from the environment or from the
 site-packages directory named by ``$TMT_TORCH_SITE`` when set. Everything except
@@ -113,9 +117,8 @@ DEFAULT_SEARCH_DIRS = (
 #: Directory names never worth descending into during the scan.
 SCAN_PRUNE = ("node_modules", ".git", "__pycache__")
 
-#: The documented fallback: SmolLM2-135M. NOT available offline on this
-#: machine - the dict is reconstructed from the published model card and is
-#: UNVERIFIED-OFFLINE until a real config.json is compared against it.
+#: The Track-4M fallback core: SmolLM2-135M. Every value was checked against
+#: the real config.json of the checkpoint at ~/models/SmolLM2-135M (2026-12-17).
 SMOLLM2_135M_CONFIG = {
     "model_type": "llama",
     "architectures": ["LlamaForCausalLM"],
@@ -131,8 +134,9 @@ SMOLLM2_135M_CONFIG = {
     "max_position_embeddings": 8192,
 }
 
-#: False until SMOLLM2_135M_CONFIG has been checked against a real offline config.
-SMOLLM2_135M_VERIFIED_OFFLINE = False
+#: True: SMOLLM2_135M_CONFIG was checked against the real offline config on
+#: 2026-12-17 (W-M1b); the state dict holds 134,515,008 parameters.
+SMOLLM2_135M_VERIFIED_OFFLINE = True
 
 
 def search_roots(extra: list[str | os.PathLike] | None = None) -> list[Path]:
@@ -904,9 +908,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{candidate.path}  [{candidate.model_type}]  {candidate.reason}")
             if not usable:
                 print(
-                    "PENDING: no 100-150M pretrained LM offline. Fallback "
-                    "HuggingFaceTB/SmolLM2-135M is UNVERIFIED-OFFLINE; nothing "
-                    "was downloaded."
+                    "PENDING: no 100-150M pretrained LM offline. The verified "
+                    "Track-4M core is HuggingFaceTB/SmolLM2-135M (see "
+                    "SMOLLM2_135M_CONFIG); this scan never downloads anything."
                 )
                 print(
                     "Next: fetch the fallback outside this tool, then run "
