@@ -173,3 +173,65 @@ def test_hardware_profile_pins_exactly_one_mx150_profile():
     assert profile["precision_profiles"]["t4"]["precision"] == "fp16-amp"
     assert profile["precision_profiles"]["t4"]["status"] == "PENDING(T4)"
     assert profile["precision_profiles"]["cpu"]["precision"] == "fp32"
+
+
+# ---------------------------------------------------------------------------
+# SM75 verdict path: fixes found by the first real T4 run
+# ---------------------------------------------------------------------------
+
+
+@requires_torch
+def test_fla_arm_passes_unit_scale(monkeypatch):
+    """The FLA kernel defaults to 1/sqrt(d) score scaling; the bench reference is
+    unscaled, so the arm must pass scale=1.0 (T4: 0.888 -> 5.1e-4 parity error)."""
+    import types
+
+    calls = []
+
+    def fake_chunk_delta_rule(q, k, v, beta, **kw):
+        calls.append(kw)
+        return q.clone(), None
+
+    fla_mod = types.ModuleType("fla")
+    ops = types.ModuleType("fla.ops")
+    dr = types.ModuleType("fla.ops.delta_rule")
+    dr.chunk_delta_rule = fake_chunk_delta_rule
+    ops.delta_rule = dr
+    fla_mod.ops = ops
+    monkeypatch.setitem(sys.modules, "fla", fla_mod)
+    monkeypatch.setitem(sys.modules, "fla.ops", ops)
+    monkeypatch.setitem(sys.modules, "fla.ops.delta_rule", dr)
+
+    inputs = bench_kernel.make_inputs(bench_kernel.SMALL_SHAPE, seed=0)
+    arm = bench_kernel._fla_arm(bench_kernel.SMALL_SHAPE, inputs)
+    assert calls, f"FLA arm never called the kernel: {arm.get('reason')}"
+    assert calls[0].get("scale") == 1.0, (
+        "FLA arm must pass scale=1.0: the bench reference is unscaled while FLA "
+        "defaults to 1/sqrt(d)"
+    )
+
+
+def test_flip_verdict_on_sm75_decides():
+    """When sm75 is available the flip rule must actually decide, not stay PENDING."""
+
+    def mk(window, fla_status, fla_speed):
+        return {
+            "hardware": {"sm75_available": True},
+            "arms": {
+                "chunkwise_delta_fla_triton": {
+                    "status": fla_status, "tok_per_s": fla_speed, "reason": None,
+                },
+                "sdpa_sliding_window": {"tok_per_s": window},
+                bench_kernel.PROXY_ARM: {"tok_per_s": fla_speed or 1.0},
+            },
+        }
+
+    flip = bench_kernel.flip_verdict(mk(1_100_000.0, "MEASURED", 330_000.0))
+    assert flip["final_verdict"].startswith("FLIP")
+    assert flip["sm75_window_over_chunkwise_slowdown_factor"] > bench_kernel.FLIP_SLOWDOWN
+
+    flip = bench_kernel.flip_verdict(mk(500_000.0, "MEASURED", 330_000.0))
+    assert flip["final_verdict"].startswith("KEEP")
+
+    flip = bench_kernel.flip_verdict(mk(500_000.0, "PENDING", None))
+    assert flip["final_verdict"].startswith("FLIP")

@@ -8,6 +8,11 @@ results/*.json
 *.pt
 *.ckpt
 *.safetensors
+*.bin
+*.npy
+*.onnx
+*.gguf
+*.jsonl
 
 # Secrets (tokens via env / secret files only)
 .env

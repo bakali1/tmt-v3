@@ -177,3 +177,28 @@ $ git ls-files data/ | wc -l
   is not - UNMEASURED, not PASS.
 - The T4 kernel verdict is the only open question that can change a canonical
   default (D1) in Phase 0.
+
+## Addendum (2026-12-17, appended by the orchestrator after W9): T4 gate executed, reviewer verdict in
+
+This supersedes the T4-PENDING rows above; the original text is left visible.
+
+- A real T4 (Tesla T4, SM75, driver 580.82.07) was reached via the Colab CLI. The
+  §8 flip rule executed on hardware: the window arm runs 3.4x faster than the
+  FLA chunkwise delta kernel (330,638.0 vs 1,124,200.6 tok/s, FP16, reference
+  shape) -> **D1 flips to windowed transformer; delta becomes a sequential-only
+  arm** (ADR-0019 T4 addendum; artefact `results/kernel_bench_t4.json`). The
+  Colab session was stopped afterwards, releasing the GPU.
+- The FLA arm's parity wiring was fixed on the way (FLA's default 1/sqrt(d)
+  score scaling vs the bench's unscaled reference: T4 parity 0.888 -> 5.61e-04)
+  and the sm75 verdict path now actually decides when SM75 is available; two
+  new gating tests fail on the pre-fix code and pass after.
+- Reviewer verdict (read-only audit): **PASS-WITH-NOTES** - committed as a
+  RESULTS row. Notes: two minor ownership deviations (W6 edited `.gitignore`
+  after requesting it in its report; W8 added `tools/check_adr_index.py`), no
+  collisions; `/data/` anchoring means nested `*/data/` is no longer ignored
+  (tracked as a follow-up, `.gitignore` extended with weight/corpus extensions).
+- Checklist rows superseded by this addendum: "Kernel bench JSON recorded with
+  parity; ADR states the dream-core default after the flip rule" = **PASS
+  (executed on T4)**; "Reviewer verdict committed" = **PASS**.
+- Still open: the embedder lock (no offline all-MiniLM copy on either machine;
+  license/`max_seq_length` UNVERIFIED-OFFLINE, latency unmeasured).

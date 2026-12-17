@@ -79,3 +79,36 @@ against float64 references; the §4.4 tolerance is 1e-4.
 ```
 nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader && PYTHONPATH=<t4-env-site-packages-with-fla+triton> python tools/bench_kernel.py --device cuda --dtype float16 --out results/kernel_bench_t4.json
 ```
+
+### Addendum 2026-12-17 (orchestrator, T4 run): flip rule executed on a real SM75
+
+- **Status update:** the kernel gate has now run on real hardware and the §8 flip
+  rule triggers. The dream-core default is now the **windowed transformer
+  (Arm A)**; the delta block remains as a sequential-only arm.
+- Hardware (Colab): Tesla T4, compute capability 7.5 (SM75), driver 580.82.07;
+  torch 2.14.1+cu130, triton 3.8.0, `fla` installed on the VM only (nothing
+  installed in this repo or its venv). The Colab session was stopped afterwards.
+- Shape: one block at reference scale (`d_model=640`, 8 heads x 80, seq 1024,
+  batch 2, delta chunk 64, window 512), FP16 on the T4. Artefact:
+  `results/kernel_bench_t4.json` (gitignored; the table below is the committed
+  summary).
+
+| arm | tok/s | parity rel-err (FP16, vs fp64 reference) |
+|---|---|---|
+| FLA Triton chunkwise delta | 330,638.0 | 5.61e-04 |
+| chunkwise delta, pure-PyTorch proxy | 96,251.8 | 6.41e-04 |
+| sequential-recurrent delta | 7,306.9 | 2.14e-03 |
+| SDPA sliding-window attention | 1,124,200.6 | 2.51e-04 |
+
+- Flip-rule verdict recorded by the tool: **FLIP to windowed transformer** -
+  the window arm is 3.4x faster than the FLA chunkwise delta kernel (trigger:
+  >2x slowdown), so delta becomes a sequential-only arm.
+- Parity honesty: in FP16 every arm sits above the 1e-4 tolerance against the
+  float64 reference (dtype-level error, 2.5e-4 to 2.1e-3); the 1e-4 contract is
+  an fp32-vs-fp32 claim. The FLA arm's first run showed rel-err 0.888,
+  diagnosed as FLA's default 1/sqrt(d) score scaling against the bench's
+  unscaled reference; the arm now passes `scale=1.0` (5.61e-04, same band as
+  the other FP16 arms) and a gate pins that wiring.
+- Consequence for Phase 2: Arm A is the substrate default; Arm B must now beat
+  Arm A on quality to be reinstated, and delta layers are priced as a
+  sequential-only option.

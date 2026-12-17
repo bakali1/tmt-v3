@@ -316,7 +316,11 @@ def _fla_arm(shape, inputs):
         kf = k.transpose(1, 2).contiguous()
         vf = v.transpose(1, 2).contiguous()
         bf = beta.transpose(1, 2).contiguous()
-        out, _ = chunk_delta_rule(qf, kf, vf, bf)
+        # FLA scales attention scores by 1/sqrt(D) by default; the bench's
+        # delta-rule reference is unscaled (o_t = S^T q_t), so pass scale=1.0.
+        # Measured on T4: default scale gives rel err 0.888 (~ 1 - 1/sqrt(80)),
+        # scale=1.0 gives 5.1e-4 (FP16-level parity).
+        out, _ = chunk_delta_rule(qf, kf, vf, bf, scale=1.0)
         entry["_out"] = out.transpose(1, 2)
         entry["reason"] = None
     except Exception as exc:
@@ -457,30 +461,61 @@ def run_bench(shape=None, repeats=5, include_fla=True, seed=0, dtype="float32",
         },
     }
     bench["flip_rule"] = flip_verdict(bench)
+    if bench["hardware"]["sm75_available"]:
+        bench["t4_fields"] = {"status": "MEASURED", "reason": None}
     return bench
 
 
 def flip_verdict(bench):
-    """Apply the §8 flip rule - final verdict is PENDING(T4) without an sm75 GPU."""
+    """Apply the §8 flip rule: decided on T4 when sm75 is available, else PENDING."""
     arms = bench["arms"]
     window = arms["sdpa_sliding_window"]["tok_per_s"]
     proxy = arms.get(PROXY_ARM, {}).get("tok_per_s")
     fla = arms.get("chunkwise_delta_fla_triton", {})
+    fla_speed = fla.get("tok_per_s")
     slowdown = round(window / proxy, 3) if (window and proxy) else None
+    sm75 = bench["hardware"]["sm75_available"]
+    if not sm75:
+        verdict = "PENDING(T4)"
+        verdict_reason = (
+            "sm75 is not available in this environment; the flip rule is decided by the "
+            "T4 measurement, never by the CPU proxy"
+        )
+    elif fla.get("status") != "MEASURED":
+        verdict = "FLIP to windowed transformer"
+        verdict_reason = (
+            "chunkwise delta (FLA Triton) did not compile/run FP16 on sm75: "
+            f"{fla.get('reason')}"
+        )
+    elif window and fla_speed and window / fla_speed > FLIP_SLOWDOWN:
+        verdict = "FLIP to windowed transformer"
+        verdict_reason = (
+            f"window arm is {round(window / fla_speed, 3)}x faster than the FLA chunkwise "
+            f"delta kernel on T4 (>{FLIP_SLOWDOWN}x trigger); delta becomes a sequential-only arm"
+        )
+    else:
+        verdict = "KEEP hybrid delta+window"
+        verdict_reason = (
+            "window/FLA-chunkwise slowdown "
+            f"{round(window / fla_speed, 3) if (window and fla_speed) else None} "
+            f"<= {FLIP_SLOWDOWN}x on T4"
+        )
     return {
         "rule": (
             "if chunkwise delta is >2x slower than the window arm, or won't compile/run "
             "FP16 on sm75 -> dream-core default flips to windowed transformer "
             "(delta becomes a sequential-only arm)"
         ),
-        "sm75_available": bench["hardware"]["sm75_available"],
-        "final_verdict": "PENDING(T4)",
-        "final_verdict_reason": (
-            "sm75 is not available in this environment; the flip rule is decided by the "
-            "T4 measurement, never by the CPU proxy"
-        ),
+        "sm75_available": sm75,
+        "final_verdict": verdict,
+        "final_verdict_reason": verdict_reason,
         "fla_kernel_status": fla.get("status"),
         "fla_kernel_reason": fla.get("reason"),
+        "sm75_chunkwise_tok_per_s": fla_speed,
+        "sm75_window_tok_per_s": window if sm75 else None,
+        "sm75_window_over_chunkwise_slowdown_factor": (
+            round(window / fla_speed, 3) if (sm75 and window and fla_speed) else None
+        ),
         "cpu_proxy": {
             "chunkwise_tok_per_s": proxy,
             "window_tok_per_s": window,
@@ -519,7 +554,7 @@ def _print_verdict(bench):
             thr=FLIP_SLOWDOWN,
         )
     )
-    print("VERDICT: PENDING(T4) - the CPU proxy ratio does NOT flip the default by itself.")
+    print(f"VERDICT: {flip['final_verdict']} - {flip['final_verdict_reason']}")
     print(f"T4 command: {bench['t4_command']}")
 
 

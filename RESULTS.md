@@ -7,6 +7,9 @@ a past row; supersede it with a new row.
 | date | phase | decision | verdict | evidence |
 |---|---|---|---|---|
 | YYYY-MM-DD | 0 | example-decision | PASS / NULL / FAIL | results/example.json |
+| 2026-12-17 | 0 | bench_kernel FLA wiring + sm75 verdict path | FIXED | FLA defaults to 1/sqrt(d) score scaling while the bench reference is unscaled: T4 parity 0.888 -> 5.61e-04 with scale=1.0; flip_verdict now decides when sm75 is available; 2 new gates fail on the pre-fix code |
+| 2026-12-17 | 0 | Kernel gate on a real T4 (SM75, FP16) | FLIP | FLA chunkwise delta 330,638.0 tok/s vs SDPA window 1,124,200.6 tok/s = 3.4x > 2x trigger -> D1 flips to windowed transformer, delta becomes a sequential-only arm; results/kernel_bench_t4.json; ADR-0019 addendum |
+| 2026-12-17 | 0 | Phase 0 swarm review (read-only) | PASS-WITH-NOTES | Pre-fix gates spot-checked (W2, W4, W5, W6) all genuinely fail; make gates re-run green in 46 s (128 passed, 4 skipped); no corpora/weights/secrets tracked; ADR provenance honest (D5 arithmetic and n-gram deviations recorded); minor ownership deviations (W6 edited .gitignore, W8 added tools/check_adr_index.py), no collisions |
 | 2026-12-17 | 0 | spine: repo skeleton, frozen interfaces, smoke gate | DONE | commit 49672d6; tests/test_smoke.py |
 | 2026-12-17 | 0 | config + run_card schema, §11 arithmetic checksum | PASS (36 tests) | tests/test_config.py; configs/example.yaml |
 | 2026-12-17 | 0 | formats: life-log slot records + expert packages | PASS (19 tests) | tests/test_formats.py |
