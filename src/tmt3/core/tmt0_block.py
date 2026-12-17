@@ -3,28 +3,393 @@
 Reference: unified plan §4.1 alternatives + §1.1 - previous layer feeds state
 (fixes the parallel-over-raw-embedding flaw), log-spaced multi-timescale decay
 init (F2), decay logits wd-exempt (F3). Trace-vs-BPTT parity is reported split
-within-layer / end-to-end (F7). Filled in Phase 2 Wave 1 (W-C3).
+within-layer / end-to-end (F7). Implemented in Phase 2 Wave 1 (W-C3).
+
+One fixed-TMT0 (recurrent trace unit) layer, ported from the fork's RTU:
+
+    a       = sigmoid(decay)                 per-dim retention, (d_model,)
+    s_t     = a * s_{t-1} + x_t              the state integrates THIS block's
+                                            input x -- the PREVIOUS layer's
+                                            output -- not a shared raw
+                                            embedding (unified plan §1.1)
+    out_t   = x_t + silu(LN(s_t) W^T)        residual readout
+
+The readout is the fork's (LayerNorm + linear + SiLU), kept faithful on purpose:
+this arm is the fork's mechanism with the §1.1 wiring fix, so the bake-off
+compares like with like.
+
+Decay init (F2): half-lives are log-spaced from the smallest to the largest
+entry of ``halflives`` across ``d_model`` dims (a geometric grid), then mapped
+to logits through ``sigma = 0.5 ** (1 / h)``, ``logit = ln(sigma / (1 - sigma))``.
+The fork measured the incumbent's half-lives bunched in [0.92, 1.09] bytes; the
+prior gives this block the whole 1 B .. 128 B range at init, and the structure
+is given, never hoped for.
+
+Trace (F7): :meth:`TMT0Block.forward` is the full-BPTT reference (the graph is
+kept across time). :meth:`TMT0Block.trace` cuts the state path at every step -
+the readout sees ``s_t``, but ``s_t`` does not see ``s_{t-1}`` in the graph - and
+carries the decay gradient in the eligibility trace
+
+    dt_t = a * dt_{t-1} + a * (1 - a) * s_{t-1}
+
+which is exactly ``(da/ddecay) * ds_t/da``. With ``dlds_t`` the readout-only
+state gradient, ``sum_t dlds_t * dt_t = (da/ddecay) * sum_t dlds_t * ds_t/da =
+(da/ddecay) * dL/da``: exact WITHIN a layer. Across layers the chain through a
+later block's state is not rebuilt - that end-to-end gap is the priced
+trade-off F7 asks to measure, not a bug (the gate reports both numbers).
+
+Parameter roles (F3, ADR-0011): every parameter is tagged with ``param_role``
+from :data:`tmt3.core.param_roles.ROLES` at construction; :meth:`parameter_roles`
+returns the ``role -> [parameters]`` mapping the optimizer API consumes. The
+decay logits are role ``decay`` (weight-decay exempt); the readout and norm
+affine parameters are role ``weight``.
+
+Precision: the recurrence runs in FP32 even under AMP (unified plan §5
+precision matrix; FP64 is kept when ``x`` is FP64, for parity/gradcheck runs) and
+the readout follows it. ``n_heads`` is accepted for interface uniformity: TMT0
+decay is per-dimension (the fork's RTU has no head split), so it does not change
+the recurrence.
+
+Input convention: ``x`` is ``[B, T, d_model]`` (or ``[B, d_model]`` for one
+step); the state is ``TMT0State(s=[B, d_model])``. torch is optional - importing
+this module never fails without it, but instantiating the block needs torch (or
+``$TMT_TORCH_SITE`` pointing at an offline CPU build, as the tests do).
 """
 
 from __future__ import annotations
 
+import math
+import os
+import sys
+from dataclasses import dataclass, field
 from typing import Any
+
+from tmt3.core.param_roles import ROLES
 
 #: Log-spaced half-life init in bytes (F2: structure at init, never hoped for).
 DEFAULT_HALFLIVES = (1, 2, 4, 8, 16, 32, 64, 128)
 
+#: LayerNorm epsilon of the fork's RTU readout.
+LAYER_NORM_EPS = 1e-5
 
+
+# ---------------------------------------------------------------------------
+# optional torch (same resolution rule as the tracer / bench_kernel)
+# ---------------------------------------------------------------------------
+def _load_torch():
+    """Import torch, falling back to the offline CPU build at $TMT_TORCH_SITE."""
+    try:
+        import torch  # noqa: F401  (re-imported below for the return value)
+        return sys.modules["torch"]
+    except ImportError:
+        pass
+    site = os.environ.get("TMT_TORCH_SITE")
+    if not site:
+        return None
+    if site not in sys.path:
+        sys.path.append(site)
+    try:
+        import torch
+        return torch
+    except ImportError:
+        return None
+
+
+#: The torch module (or None): this module imports cleanly without it.
+torch = _load_torch()
+
+
+def _require_torch():
+    if torch is None:
+        raise RuntimeError(
+            "TMT0Block needs torch; install it or point TMT_TORCH_SITE at the "
+            "offline CPU build"
+        )
+    return torch
+
+
+# ---------------------------------------------------------------------------
+# F2: log-spaced multi-timescale init
+# ---------------------------------------------------------------------------
+def half_life_grid(d_model: int, halflives=DEFAULT_HALFLIVES) -> list[float]:
+    """The F2 init as half-lives in bytes: a geometric grid of length ``d_model``.
+
+    ``halflives`` is the timescale prior. When it has exactly ``d_model``
+    entries they are honoured verbatim; otherwise the grid is
+    ``geomspace(min(halflives), max(halflives), d_model)`` - by default
+    ``DEFAULT_HALFLIVES`` spans 1 B .. 128 B (eight per octave). Pure Python:
+    no torch needed to inspect the prior.
+    """
+    values = [float(h) for h in halflives]
+    if not values:
+        raise ValueError("halflives must not be empty")
+    if any(not math.isfinite(h) or h <= 0 for h in values):
+        raise ValueError(f"halflives must be positive finite numbers, got {halflives!r}")
+    d_model = int(d_model)
+    if d_model <= 0:
+        raise ValueError(f"d_model must be positive, got {d_model!r}")
+    if len(values) == d_model:
+        return values
+    lo, hi = min(values), max(values)
+    if len(values) == 1 or lo == hi or d_model == 1:
+        return [lo] * d_model
+    ratio = (hi / lo) ** (1.0 / (d_model - 1))
+    return [lo * ratio**i for i in range(d_model)]
+
+
+def halflife_logits(d_model: int, halflives=DEFAULT_HALFLIVES):
+    """The F2 init as pre-sigmoid decay logits, shape ``(d_model,)``.
+
+    ``h`` bytes of half-life means retention ``sigma = 0.5 ** (1 / h)`` per
+    byte, i.e. logit ``ln(sigma / (1 - sigma))``.
+    """
+    torch = _require_torch()
+    h = torch.tensor(half_life_grid(d_model, halflives), dtype=torch.float32)
+    sigma = torch.exp(-math.log(2.0) / h)
+    return torch.log(sigma / (1.0 - sigma))
+
+
+# ---------------------------------------------------------------------------
+# state + trace containers
+# ---------------------------------------------------------------------------
+@dataclass
+class TMT0State:
+    """Recurrent state of one TMT0 layer: per-(batch, dim), FP32 in training."""
+
+    s: Any = None  # [B, d_model] float32
+
+
+@dataclass
+class TraceResult:
+    """Output of :meth:`TMT0Block.trace` for the trace-vs-BPTT parity contract.
+
+    ``out``/``new_state`` are the same quantities :meth:`TMT0Block.forward`
+    returns, so ``out, state = block.trace(x)`` works. ``decaytrace`` is the
+    per-step eligibility trace ``dt_t`` and ``a`` the retention it was built
+    from. :meth:`backward` turns an incoming ``dL/dout`` into trace-based
+    gradients: the only gradient the trace carries across time is the decay
+    one, everything else is the local (exact) autograd path.
+    """
+
+    out: Any
+    new_state: TMT0State
+    decaytrace: list
+    a: Any
+    _out3: Any = None
+    _x: Any = None
+    _states: list = field(default_factory=list)
+    _block: Any = None
+
+    def __iter__(self):
+        yield self.out
+        yield self.new_state
+
+    def backward(self, grad_out: Any) -> dict[str, Any]:
+        """Trace-based backward for an incoming ``dL/dout``.
+
+        Returns ``{"x", "decay", "W", "ln_g", "ln_b"}``: ``decay`` is the
+        eligibility-trace gradient, the rest is ordinary local autograd.
+        ``x`` is None when the block input did not require grad.
+        """
+        torch = _require_torch()
+        if not isinstance(grad_out, torch.Tensor) or grad_out.shape != self.out.shape:
+            raise ValueError(
+                f"grad_out must be a tensor shaped like out {tuple(self.out.shape)}"
+            )
+        grad3 = grad_out.reshape(self._out3.shape)
+        block = self._block
+        inputs = [block.W, block.ln_g, block.ln_b, *self._states]
+        has_x = self._x is not None and self._x.requires_grad
+        if has_x:
+            inputs.append(self._x)
+        grads = torch.autograd.grad(self._out3, inputs, grad3, retain_graph=True)
+        dstate = grads[3:3 + len(self._states)]
+        terms = [(ds * dt).sum(dim=0) for ds, dt in zip(dstate, self.decaytrace)]
+        ddecay = torch.stack(terms).sum(dim=0) if terms else torch.zeros_like(block.decay)
+        return {
+            "x": grads[-1] if has_x else None,
+            "decay": ddecay,
+            "W": grads[0],
+            "ln_g": grads[1],
+            "ln_b": grads[2],
+        }
+
+
+# ---------------------------------------------------------------------------
+# the block
+# ---------------------------------------------------------------------------
 class TMT0Block:
+    """One fixed-TMT0 layer: ``s_t = a*s_{t-1} + x_t``, ``out = x + silu(LN(s) W^T)``.
+
+    ``x`` is the previous layer's output (unified plan §1.1); ``a = sigmoid(decay)``
+    is per-dimension and log-spaced at init (F2). See the module docstring for
+    the trace contract and the parameter-role tags.
+    """
+
+    #: parameter name -> role in the §4.4 taxonomy (F3).
+    PARAM_ROLE_TAGS = {"W": "weight", "ln_g": "weight", "ln_b": "weight", "decay": "decay"}
+
     def __init__(self, d_model: int = 640, n_heads: int = 8, halflives=DEFAULT_HALFLIVES) -> None:
-        raise NotImplementedError
+        torch = _require_torch()
+        if int(d_model) <= 0:
+            raise ValueError(f"d_model must be positive, got {d_model!r}")
+        if int(n_heads) <= 0:
+            raise ValueError(f"n_heads must be positive, got {n_heads!r}")
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads)  # interface uniformity; TMT0 decay is per-dim
+        self.halflives = tuple(halflives)
+        lim = 1.0 / math.sqrt(self.d_model)
+        self.W = torch.nn.Parameter(torch.empty(self.d_model, self.d_model).uniform_(-lim, lim))
+        self.ln_g = torch.nn.Parameter(torch.ones(self.d_model))
+        self.ln_b = torch.nn.Parameter(torch.zeros(self.d_model))
+        self.decay = torch.nn.Parameter(halflife_logits(self.d_model, halflives))
+        self._tag_parameters()
 
+    def __repr__(self) -> str:
+        return (
+            f"TMT0Block(d_model={self.d_model}, n_heads={self.n_heads}, "
+            f"halflives={self.halflives})"
+        )
+
+    # -- parameter-role taxonomy (F3) ---------------------------------------
+    def _tag_parameters(self) -> None:
+        for name, role in self.PARAM_ROLE_TAGS.items():
+            if role not in ROLES:
+                raise ValueError(f"role {role!r} of {name} is not in {ROLES}")
+            setattr(getattr(self, name), "param_role", role)
+
+    def parameter_roles(self) -> dict[str, list]:
+        """role -> [parameters], the shape ``param_roles.tag_parameters`` returns.
+
+        Every role key is present (empty lists included) and every parameter
+        appears exactly once; an untagged parameter is an error, not a default.
+        """
+        roles = {role: [] for role in ROLES}
+        for p in self.parameters():
+            role = getattr(p, "param_role", None)
+            if role not in roles:
+                raise RuntimeError(
+                    f"parameter {tuple(p.shape)} is tagged {role!r}; every parameter "
+                    f"must carry one of {ROLES}"
+                )
+            roles[role].append(p)
+        return roles
+
+    def parameters(self) -> list:
+        """All parameters, deterministic order (W, ln_g, ln_b, decay)."""
+        return [self.W, self.ln_g, self.ln_b, self.decay]
+
+    # -- F2 introspection ----------------------------------------------------
+    def half_lives(self):
+        """Half-life in bytes recovered from the decay logits, ``(d_model,)``."""
+        torch = _require_torch()
+        a = torch.sigmoid(self.decay.detach()).clamp(1e-12, 1.0 - 1e-12)
+        return math.log(2.0) / -torch.log(a)
+
+    # -- state ---------------------------------------------------------------
+    def init_state(self, batch: int, device: Any = None, dtype: Any = None) -> TMT0State:
+        torch = _require_torch()
+        s = torch.zeros((int(batch), self.d_model), device=device,
+                        dtype=dtype if dtype is not None else torch.float32)
+        return TMT0State(s)
+
+    def _as_btd(self, x):
+        torch = _require_torch()
+        if not isinstance(x, torch.Tensor):
+            raise TypeError(f"x must be a torch.Tensor, got {type(x).__name__}")
+        if x.dim() == 2:
+            x, squeeze = x.unsqueeze(1), True
+        elif x.dim() == 3:
+            squeeze = False
+        else:
+            raise ValueError(f"x must be [B,T,D] or [B,D], got {tuple(x.shape)}")
+        if x.shape[-1] != self.d_model:
+            raise ValueError(f"x last dim {x.shape[-1]} != d_model {self.d_model}")
+        if not x.is_floating_point():
+            raise TypeError(f"x must be floating point, got {x.dtype}")
+        return x, squeeze
+
+    @staticmethod
+    def _compute_dtype(x):
+        # FP32 recurrence even under AMP (unified plan §5); FP64 for parity runs.
+        torch = _require_torch()
+        return torch.float64 if x.dtype == torch.float64 else torch.float32
+
+    def _state_tensor(self, state: Any, x3, compute: Any):
+        torch = _require_torch()
+        s = state.s if isinstance(state, TMT0State) else state
+        if s is None:
+            return x3.new_zeros((x3.shape[0], self.d_model), dtype=compute)
+        if not isinstance(s, torch.Tensor):
+            raise TypeError(
+                f"state must be TMT0State, a tensor or None, got {type(state).__name__}"
+            )
+        if s.shape != (x3.shape[0], self.d_model):
+            raise ValueError(f"state shape {tuple(s.shape)} != {(x3.shape[0], self.d_model)}")
+        return s.to(compute)
+
+    def _readout(self, s, W, ln_g, ln_b):
+        torch = _require_torch()
+        h = torch.nn.functional.layer_norm(s, (self.d_model,), ln_g, ln_b, LAYER_NORM_EPS)
+        z = h @ W.t()
+        return z * torch.sigmoid(z)
+
+    # -- forward (full BPTT reference) ---------------------------------------
     def forward(self, x, state: Any = None):
-        """Returns (out, new_state)."""
-        raise NotImplementedError
+        """Returns (out, new_state).
 
-    def trace(self, x):
-        """Trace-based forward for the trace-vs-BPTT parity contract."""
-        raise NotImplementedError
+        Full-BPTT reference forward: the graph is kept across time. ``x`` is
+        ``[B,T,D]`` or ``[B,D]``; ``state`` is a :class:`TMT0State`, a raw
+        ``[B,D]`` tensor, or None (zeros). The state integrates ``x`` itself -
+        the previous layer's output - which is the §1.1 fix.
+        """
+        torch = _require_torch()
+        x3, squeeze = self._as_btd(x)
+        compute = self._compute_dtype(x3)
+        W, ln_g, ln_b = (p.to(compute) for p in (self.W, self.ln_g, self.ln_b))
+        a = torch.sigmoid(self.decay.to(compute))
+        s = self._state_tensor(state, x3, compute)
+        outs = []
+        for t in range(x3.shape[1]):
+            xt = x3[:, t]
+            s = s * a + xt.to(compute)
+            outs.append(xt + self._readout(s, W, ln_g, ln_b).to(xt.dtype))
+        out = torch.stack(outs, dim=1)
+        return (out.squeeze(1) if squeeze else out), TMT0State(s)
 
-    def parameters(self):
-        raise NotImplementedError
+    # -- trace forward (the F7 parity contract) ------------------------------
+    def trace(self, x) -> TraceResult:
+        """Trace-based forward for the trace-vs-BPTT parity contract.
+
+        Same forward math as :meth:`forward` from a zero state, but the state
+        path is cut at every step: the backward pass through the returned
+        :class:`TraceResult` sees the readout-only state gradient, and the
+        decay gradient is carried by ``dt_t = a*dt_{t-1} + a*(1-a)*s_{t-1}``.
+        """
+        torch = _require_torch()
+        x3, squeeze = self._as_btd(x)
+        compute = self._compute_dtype(x3)
+        W, ln_g, ln_b = (p.to(compute) for p in (self.W, self.ln_g, self.ln_b))
+        a = torch.sigmoid(self.decay.to(compute))
+        s = x3.new_zeros((x3.shape[0], self.d_model), dtype=compute)
+        dt = torch.zeros_like(s)
+        outs, states, dts = [], [], []
+        for t in range(x3.shape[1]):
+            xt = x3[:, t]
+            prev = s.detach()
+            s = prev * a + xt.to(compute)
+            dt = a * dt + a * (1.0 - a) * prev
+            outs.append(xt + self._readout(s, W, ln_g, ln_b).to(xt.dtype))
+            states.append(s)
+            dts.append(dt.detach())
+        out3 = torch.stack(outs, dim=1)
+        return TraceResult(
+            out=(out3.squeeze(1) if squeeze else out3),
+            new_state=TMT0State(s),
+            decaytrace=dts,
+            a=a.detach(),
+            _out3=out3,
+            _x=x3,
+            _states=states,
+            _block=self,
+        )
