@@ -9,6 +9,7 @@ a reason when torch is absent (offline CPU build via TMT_TORCH_SITE).
 
 from __future__ import annotations
 
+import random
 import zlib
 from dataclasses import replace
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tmt3.data.synthetic import RecallQuery, StreamItem
+from tmt3.data.synthetic import RecallQuery, StreamItem, generate_stream
 from tmt3.formats.lifelog import count_core_tokens
 from tmt3.store.read_path import PackedContext
 from tmt3.store.slot_store import RetrievedSlot
@@ -145,6 +146,17 @@ class FakeCore:
             "mean_loss": 1.5,
         }
 
+    def train_copy(self, pool, epochs=None, seed=0, **kwargs) -> dict:
+        epochs = tracer.COPY_EPOCHS if epochs is None else int(epochs)
+        self.trained.append({"copy_pool": list(pool), "epochs": epochs, "seed": seed})
+        return {
+            "epochs": epochs,
+            "examples": len(pool) * epochs,
+            "steps": len(pool) * epochs,
+            "final_loss": 1.0,
+            "mean_loss": 1.5,
+        }
+
     def answers(self, context: str, continuation: str) -> bool:
         return continuation in context
 
@@ -258,9 +270,13 @@ def test_sleep_backlog_excludes_t0_and_probes(wake):
         if record.trust_tier == "T0" or record.role == "assistant_unverified":
             assert record.payload_raw_text not in backlog
     probe_texts = [item.text for item in wake.stream if item.is_probe]
+    probe_ids = {item.fact_id for item in wake.stream if item.is_probe}
     assert all(probe not in text for text in backlog for probe in probe_texts)
     tracer.sleep_cycle(wake.core, wake.state.written, epochs=2, seed=0)
-    assert wake.core.trained[-1]["texts"] == backlog
+    pool = wake.core.trained[-1]["copy_pool"]
+    assert pool, "the copy curriculum saw the T1 backlog"
+    assert all(fid not in probe_ids for fid, _ in pool)
+    assert all(f"{fid}: {payload}" in backlog for fid, payload in pool)
 
 
 def test_split_slots_respects_payload_cap():
@@ -312,7 +328,7 @@ def traced():
         mp.setattr(tracer, "HashingEmbedder", FakeEmbedder)
         mp.setattr(tracer, "pack_context", fake_pack_context)
         mp.setattr(tracer, "recall_queries", lambda _stream: list(queries))
-        mp.setattr(tracer, "SLEEP_EPOCHS", 2)
+        mp.setattr(tracer, "COPY_EPOCHS", 2)
         mp.setattr(tracer, "GENERATE_BYTES", 6)
         dense = tracer.run_trace(stream, arm="dense", k=4, slot_tokens=16, seed=7)
         dense_again = tracer.run_trace(stream, arm="dense", k=4, slot_tokens=16, seed=7)
@@ -387,13 +403,71 @@ def test_sleep_cycle_learns_the_backlog():
     state = tracer.run_wake(
         stream, store=store, surprise=surprise, core=core,
         embedder=FakeEmbedder(), slot_tokens=64, stream_hash="sleep")
-    texts = tracer.sleep_backlog(state.written)
-    assert texts
-    before = sum(core.loss(text) for text in texts) / len(texts)
-    info = tracer.sleep_cycle(core, state.written, epochs=8, seed=0)
-    after = sum(core.loss(text) for text in texts) / len(texts)
-    assert info["steps"] == len(texts) * 8
+    pool = tracer.copy_pool(state.written)
+    assert pool
+    rng = random.Random(0)
+    held_out = [tracer.copy_example(pool, rng, max_slots=1) for _ in range(4)]
+    before = sum(core.continuation_ce(c, t) for c, t in held_out) / len(held_out)
+    info = tracer.sleep_cycle(core, state.written, epochs=32, seed=0)
+    after = sum(core.continuation_ce(c, t) for c, t in held_out) / len(held_out)
+    assert info["n_copy_facts"] == len(pool)
+    assert info["examples"] == 32 * tracer.COPY_EXAMPLES_PER_EPOCH
     assert after < before
+
+
+# ---------------------------------------------------------------------------
+# the copy mechanism: gold slot prepended must beat a wrong slot
+# ---------------------------------------------------------------------------
+#: Sleep epochs for the copy gate (3072 supervised examples; ~20 s on CPU).
+COPY_TEST_EPOCHS = 48
+
+
+@pytest.fixture(scope="module")
+def copy_trained():
+    if torch is None:
+        pytest.skip("torch not installed; set TMT_TORCH_SITE to the offline CPU build")
+    stream = generate_stream(seed=5, n_steps=48, probe_rate=0.05, distractor_rate=0.2)
+    core = tracer.TinyByteCore(seed=0)
+    store, surprise = FakeSlotStore(), FakeSurpriseBuffer()
+    state = tracer.run_wake(
+        stream, store=store, surprise=surprise, core=core,
+        embedder=FakeEmbedder(), slot_tokens=64, stream_hash="copy")
+    info = tracer.sleep_cycle(core, state.written, epochs=COPY_TEST_EPOCHS, seed=0)
+    return SimpleNamespace(core=core, pool=tracer.copy_pool(state.written), info=info)
+
+
+def _wrong_slot_context(pool, target, rng):
+    """The same query, but the queried id is prepended with someone else's payload."""
+    fid = target.split(": ", 1)[0]
+    other_id = rng.choice([fact_id for fact_id, _ in pool if fact_id != fid])
+    other_payload = dict(pool)[other_id]
+    return f"{fid}: {other_payload}\n{fid}" + tracer.QUERY_PROMPT.format(fact_id=fid)
+
+
+@requires_torch
+def test_prepended_gold_slot_lowers_ce_vs_wrong_slot(copy_trained):
+    core, pool = copy_trained.core, copy_trained.pool
+    rng = random.Random(11)
+    gold_ces, wrong_ces = [], []
+    for _ in range(12):
+        context, target = tracer.copy_example(pool, rng, max_slots=1)
+        gold_ces.append(core.continuation_ce(context, target))
+        wrong_ces.append(core.continuation_ce(_wrong_slot_context(pool, target, rng), target))
+    gold = sum(gold_ces) / len(gold_ces)
+    wrong = sum(wrong_ces) / len(wrong_ces)
+    # fixed seed + fixed stream: the margin is stable; keep slack against tiny
+    # platform-dependent float differences.
+    assert gold < 1.0, (gold, wrong)
+    assert gold < wrong - 0.5, (gold, wrong)
+
+
+@requires_torch
+def test_copy_answers_at_least_one_fact(copy_trained):
+    core, pool = copy_trained.core, copy_trained.pool
+    rng = random.Random(3)
+    examples = [tracer.copy_example(pool, rng, max_slots=1) for _ in range(12)]
+    hits = [target for context, target in examples if core.answers(context, target)]
+    assert hits, "after copy training at least one fact must be answered exactly"
 
 
 # ---------------------------------------------------------------------------

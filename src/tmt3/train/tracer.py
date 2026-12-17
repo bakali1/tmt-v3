@@ -8,19 +8,37 @@ one compressed life:
          facts are quarantined from BOTH (never written, never buffered).
          Anything the core itself emits at wake is logged as T0
          ``assistant_unverified`` and is never retrievable.
-  SLEEP  one consolidation cycle: train the tiny core on the T1/T2 backlog only
-         (T0 and unverified model text are excluded - the self-toxic rule), a
-         few epochs on CPU.
+  SLEEP  one consolidation cycle: the copy curriculum below, on the T1/T2
+         backlog only (T0 and unverified model text are excluded - the
+         self-toxic rule), on CPU.
   EVAL   recall after lags. Retrieval recall@k (from the retrieval ruler) is
          reported SEPARATELY from end-to-end answer recall. Controls: the
          no-store arm (no prepended slots) and raw exact-substring lookup over
          the stored payloads.
 
-The tiny core is a byte-level causal Transformer configured by
-:data:`TRACER_CORE_CONFIG`: d_model=192, 4 layers, 4 heads, d_ff=384, max_len
-320, tied byte embedding -> about 1.3M parameters, inside the Phase-1a 1-5M
-budget. It reads the prepended context from :func:`pack_context` and answers by
-predicting the gold fact's continuation bytes.
+Core-copy diagnosis (1a iteration 2, after W-A5 measured retrieval@1 = 1.0 but
+end-to-end recall = 0 for every arm, even with the gold slot prepended at rank
+1). The cause was the sleep objective, not capacity or string matching:
+
+* capacity: the ~1.3M-parameter core is inside the 1-5M band; a 3.3M variant
+  was measured to copy no better, so the limit was not parameters;
+* task formulation: sleep was plain next-byte LM on the raw fact texts. The
+  (prepended context, ``recall {fact_id}:`` prompt) -> answer format the eval
+  uses was never trained, so the core had no copy circuit at all;
+* eval: :meth:`TinyByteCore.answers` requires every continuation byte, which
+  is strict but satisfiable - not the cause;
+* training budget: plain LM needed thousands of steps to model text it was
+  never asked to copy.
+
+Sleep now trains the actual read-out task (:func:`copy_example`): the queried
+fact id appears in the context with a payload drawn at random from the pool
+(a derangement, so the id -> text mapping cannot be memorized: only reading the
+prepended context answers it), plus 0..N-1 distractor facts, and the loss is
+the next-byte CE of the full fact text after the query prompt. A short
+curriculum grows the number of prepended slots 1 -> 2 -> 4. With a prepended
+gold slot the core answers facts exactly; with a wrong slot its CE on the gold
+answer is far higher (see tests/test_tracer.py). The architecture stays tiny:
+no change to :data:`TRACER_CORE_CONFIG`.
 
 torch is an optional runner dependency; the offline CPU build is imported from
 ``$TMT_TORCH_SITE`` when set. Without torch :func:`run_trace` raises a clear
@@ -65,9 +83,16 @@ TRACER_CORE_CONFIG = {
 }
 #: Phase-1a parameter budget for the tracer core (unified plan §8 Phase 1a).
 TRACER_PARAM_BUDGET = (1_000_000, 5_000_000)
-#: Sleep-cycle defaults (a few CPU epochs over the backlog).
-SLEEP_EPOCHS = 3
+#: Sleep-cycle defaults: the copy curriculum (see the module docstring).
+#: ``COPY_EPOCHS`` x ``COPY_EXAMPLES_PER_EPOCH`` supervised examples in total.
+SLEEP_EPOCHS = 2
 SLEEP_LR = 3e-3
+COPY_EPOCHS = 64
+COPY_EXAMPLES_PER_EPOCH = 64
+COPY_BATCH = 8
+COPY_LR = 1e-3
+#: Prepended-slot curriculum: (fraction of the run done, max slots in context).
+COPY_CURRICULUM = ((0.4, 1), (0.7, 2), (1.0, 4))
 #: Bytes of model output generated per wake query (the T0 log payload).
 GENERATE_BYTES = 16
 #: The k values the retrieval ruler reports.
@@ -250,6 +275,30 @@ class TinyByteCore:
         start = len(ctx) - 1
         return bool(torch.equal(pred[start:], target[start:]))
 
+    def continuation_ce(self, context: str, continuation: str) -> float:
+        """Teacher-forced mean CE (nats/byte) of ``continuation`` after ``context``.
+
+        Read-only; the context is clipped from the left like :meth:`answers`
+        so both see the same window.
+        """
+        ctx = context.encode("utf-8")
+        gold = continuation.encode("utf-8")
+        if not gold:
+            return 0.0
+        room = self.config["max_len"] - len(gold)
+        if room < 1:
+            gold = gold[: self.config["max_len"] - 1]
+            room = self.config["max_len"] - len(gold)
+        if not gold or room < 1:
+            return 0.0
+        ctx = ctx[-room:] if len(ctx) > room else ctx
+        ids = list(ctx + gold)
+        with torch.no_grad():
+            logits = self.net(torch.tensor([ids[:-1]], dtype=torch.long))
+        nll = torch.nn.functional.cross_entropy(
+            logits[0, len(ctx) - 1:], torch.tensor(ids[len(ctx):], dtype=torch.long))
+        return float(nll)
+
     # -- sleep -----------------------------------------------------------
     def train(self, texts: list[str], epochs: int | None = None,
               seed: int = 0, lr: float | None = None) -> dict:
@@ -286,6 +335,75 @@ class TinyByteCore:
             "final_loss": losses[-1] if losses else None,
             "mean_loss": (sum(losses) / len(losses)) if losses else None,
         }
+
+    def train_copy(
+        self,
+        pool: list[tuple[str, str]],
+        epochs: int | None = None,
+        seed: int = 0,
+        lr: float | None = None,
+        batch_size: int = COPY_BATCH,
+        examples_per_epoch: int = COPY_EXAMPLES_PER_EPOCH,
+    ) -> dict:
+        """Train the read-out task: copy the matching fact from the context.
+
+        ``pool`` is ``[(fact_id, payload), ...]``. Each example is generated by
+        :func:`copy_example` with a fresh derangement, so memorizing an
+        id -> text mapping cannot help; only attending to the prepended
+        context answers it. The loss is the next-byte CE of the full fact text
+        (id prefix included) after the query prompt.
+        """
+        torch_ = _require_torch()
+        epochs = COPY_EPOCHS if epochs is None else int(epochs)
+        lr = COPY_LR if lr is None else float(lr)
+        batch_size = max(1, int(batch_size))
+        examples_per_epoch = max(0, int(examples_per_epoch))
+        if not pool or epochs <= 0 or examples_per_epoch == 0:
+            return {"epochs": max(0, epochs), "examples": 0, "steps": 0,
+                    "final_loss": None, "mean_loss": None}
+        rng = random.Random(int(seed))
+        opt = torch_.optim.Adam(self.net.parameters(), lr=lr)
+        losses: list[float] = []
+        total = epochs * examples_per_epoch
+        done = 0
+        for _ in range(epochs):
+            self.net.train()
+            for start in range(0, examples_per_epoch, batch_size):
+                n = min(batch_size, examples_per_epoch - start)
+                frac = done / total
+                max_slots = next(
+                    slots for upto, slots in COPY_CURRICULUM if frac < upto)
+                examples = [copy_example(pool, rng, max_slots) for _ in range(n)]
+                losses.append(self._copy_step(opt, examples))
+                done += n
+        self.net.eval()
+        return {
+            "epochs": epochs,
+            "examples": done,
+            "steps": len(losses),
+            "final_loss": losses[-1] if losses else None,
+            "mean_loss": (sum(losses) / len(losses)) if losses else None,
+        }
+
+    def _copy_step(self, opt, examples: list[tuple[str, str]]) -> float:
+        """One padded batch of (context, target) pairs; CE on target bytes only."""
+        seqs = [list(context.encode("utf-8")) + list(target.encode("utf-8"))
+                for context, target in examples]
+        starts = [len(context.encode("utf-8")) for context, _ in examples]
+        maxlen = max(len(ids) for ids in seqs)
+        x = torch.zeros((len(seqs), maxlen), dtype=torch.long)
+        y = torch.full((len(seqs), maxlen), -100, dtype=torch.long)
+        for i, (ids, start) in enumerate(zip(seqs, starts)):
+            x[i, :len(ids)] = torch.tensor(ids, dtype=torch.long)
+            y[i, start:len(ids)] = torch.tensor(ids[start:], dtype=torch.long)
+        logits = self.net(x[:, :-1])
+        loss = torch.nn.functional.cross_entropy(
+            logits.reshape(-1, logits.shape[-1]), y[:, 1:].reshape(-1),
+            ignore_index=-100)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        return float(loss.detach())
 
 
 # ---------------------------------------------------------------------------
@@ -462,6 +580,15 @@ def run_wake(
 # ---------------------------------------------------------------------------
 # sleep cycle
 # ---------------------------------------------------------------------------
+def _consolidatable(record) -> bool:
+    """T1/T2 active external text: the only parametric training data (§6.3)."""
+    if record.trust_tier not in ("T1", "T2"):
+        return False
+    if record.role == "assistant_unverified":
+        return False
+    return record.status == "active"
+
+
 def sleep_backlog(records) -> list[str]:
     """The consolidatable backlog: T1/T2 active text, never T0/unverified.
 
@@ -472,11 +599,7 @@ def sleep_backlog(records) -> list[str]:
     texts: list[str] = []
     seen: set[str] = set()
     for record in records:
-        if record.trust_tier not in ("T1", "T2"):
-            continue
-        if record.role == "assistant_unverified":
-            continue
-        if record.status != "active":
+        if not _consolidatable(record):
             continue
         text = record.payload_raw_text
         if not text or text in seen:
@@ -486,12 +609,62 @@ def sleep_backlog(records) -> list[str]:
     return texts
 
 
+def copy_pool(records) -> list[tuple[str, str]]:
+    """``(fact_id, payload)`` pairs the copy curriculum may draw from.
+
+    Same trust filter as :func:`sleep_backlog`; one entry per fact (its first
+    stored chunk), the id taken from provenance and the payload from the text
+    after ``"{fact_id}: "``. Records without a fact id or a payload separator
+    (distractors) are not recall targets and are skipped.
+    """
+    pool: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for record in records:
+        if not _consolidatable(record):
+            continue
+        fact_id = record.provenance.get("fact_id")
+        text = record.payload_raw_text
+        if not fact_id or fact_id in seen or ": " not in text:
+            continue
+        seen.add(fact_id)
+        pool.append((str(fact_id), text.split(": ", 1)[1]))
+    return pool
+
+
+def copy_example(
+    pool: list[tuple[str, str]],
+    rng: random.Random,
+    max_slots: int = 4,
+) -> tuple[str, str]:
+    """One supervised copy example: (prepended context + query, answer text).
+
+    The queried id is placed in the context with a payload drawn at random from
+    the pool (not necessarily its own), alongside ``0..max_slots-1`` other ids
+    with random payloads too. The answer is the context line of the queried id,
+    so only reading the context can produce it - the id -> text mapping is
+    deliberately not stable across examples. The context string has the exact
+    shape the eval builds: packed slots, the query id, then
+    :data:`QUERY_PROMPT`.
+    """
+    ids = [fact_id for fact_id, _ in pool]
+    target_id = rng.choice(ids)
+    n_other = rng.randint(0, max(0, int(max_slots) - 1))
+    others = rng.sample([i for i in ids if i != target_id],
+                       k=min(n_other, len(ids) - 1))
+    chosen = [target_id] + others
+    rng.shuffle(chosen)
+    slots = [f"{cid}: {pool[rng.randrange(len(pool))][1]}" for cid in chosen]
+    target = next(text for cid, text in zip(chosen, slots) if cid == target_id)
+    context = "\n".join(slots) + "\n" + target_id + QUERY_PROMPT.format(fact_id=target_id)
+    return context, target
+
+
 def sleep_cycle(core, records, epochs: int | None = None, seed: int = 0) -> dict:
-    """One consolidation cycle: train the core on the T1/T2 backlog."""
-    epochs = SLEEP_EPOCHS if epochs is None else int(epochs)
-    texts = sleep_backlog(records)
-    info = core.train(texts, epochs=epochs, seed=int(seed))
-    return {"n_backlog": len(texts), **info}
+    """One consolidation cycle: the copy curriculum on the T1/T2 backlog."""
+    epochs = COPY_EPOCHS if epochs is None else int(epochs)
+    pool = copy_pool(records)
+    info = core.train_copy(pool, epochs=epochs, seed=int(seed))
+    return {"n_backlog": len(sleep_backlog(records)), "n_copy_facts": len(pool), **info}
 
 
 # ---------------------------------------------------------------------------
@@ -639,8 +812,8 @@ def run_trace(
         stream_hash=stream_hash,
     )
 
-    # SLEEP: one consolidation cycle over the T1/T2 backlog.
-    sleep_info = sleep_cycle(core, wake.written, epochs=SLEEP_EPOCHS, seed=seed)
+    # SLEEP: one consolidation cycle (copy curriculum) over the T1/T2 backlog.
+    sleep_info = sleep_cycle(core, wake.written, epochs=COPY_EPOCHS, seed=seed)
 
     # EVAL: recall after lags.
     queries = list(recall_queries(stream))

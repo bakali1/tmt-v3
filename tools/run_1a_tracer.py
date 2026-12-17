@@ -32,6 +32,14 @@ Kill criterion (§8 Phase 1a): if the best retrieval arm does not beat both
 controls the verdict is KILL and the plumbing autopsy is printed (per arm:
 gold slot missing, ranked low, budget-dropped, answer wrong, answer ok).
 
+Verdict attribution (1a iteration 2): an arm is only KILLed when the tracer can
+answer at all - at least one retrieval arm's end-to-end recall is > 0. When
+every retrieval arm answers nothing (as when the tiny core cannot copy from a
+prepended slot), the verdict is UNRESOLVED-CORE, never KILL: the kill
+criterion would otherwise measure the core's copy ability, not the store. The
+plumbing autopsy still prints, since it separates retrieval failures from
+answer failures.
+
 Exact comparison semantics (recorded in the artefact):
 
 * beating no-store is strict: an arm tied at 0.0 has demonstrated nothing;
@@ -121,7 +129,7 @@ class SweepSettings:
     n_steps: int = 256
     probe_rate: float = 0.05
     distractor_rate: float = 0.3
-    epochs: int | None = None  # None -> tracer.SLEEP_EPOCHS
+    epochs: int | None = None  # None -> tracer.COPY_EPOCHS
     autopsy: bool = True
 
     def validate(self) -> None:
@@ -148,9 +156,11 @@ class SweepSettings:
                 raise ValueError(f"{name} must be in [0, 1], got {rate!r}")
 
 
-#: Gate-sized sweep (fast enough for `pytest`): same grid, tiny stream.
-QUICK = SweepSettings(n_steps=64)
-#: Default sweep: same grid, a small stream (CPU, about a minute or two).
+#: Gate-sized sweep (fast enough for `pytest`): same arms/ks/slot lengths,
+#: one seed and a tiny stream. The default sweep keeps both seeds.
+QUICK = SweepSettings(n_steps=64, seeds=(0,))
+#: Default sweep: both seeds, both slot lengths, a small stream (CPU, a few
+#: minutes: the sleep training is shared per seed via the sleep cache).
 DEFAULT = SweepSettings()
 
 
@@ -309,8 +319,15 @@ def verify_quarantine(stream, store, surprise, wake) -> dict:
     }
 
 
-def build_pipeline(seed: int, slot_tokens: int, settings: SweepSettings, embedder) -> Pipeline:
-    """WAKE + SLEEP once for one (seed, slot_tokens); the arms only change EVAL."""
+def build_pipeline(seed: int, slot_tokens: int, settings: SweepSettings, embedder,
+                   sleep_cache: dict | None = None) -> Pipeline:
+    """WAKE + SLEEP once for one (seed, slot_tokens); the arms only change EVAL.
+
+    Sleep depends only on (copy pool, epochs, seed), and the pool is usually
+    identical across slot lengths (facts are short), so ``sleep_cache`` (keyed
+    by (seed, epochs, pool)) reuses the trained weights instead of retraining
+    the same life. Wake still runs per pipeline with a fresh core.
+    """
     stream = build_stream(settings, seed)
     stream_hash = stream_digest(stream)
     core = tracer.TinyByteCore(seed=int(seed))
@@ -325,8 +342,21 @@ def build_pipeline(seed: int, slot_tokens: int, settings: SweepSettings, embedde
         slot_tokens=int(slot_tokens),
         stream_hash=stream_hash,
     )
-    epochs = tracer.SLEEP_EPOCHS if settings.epochs is None else int(settings.epochs)
-    sleep = tracer.sleep_cycle(core, wake.written, epochs=epochs, seed=int(seed))
+    epochs = tracer.COPY_EPOCHS if settings.epochs is None else int(settings.epochs)
+    pool = tracer.copy_pool(wake.written)
+    cache_key = (int(seed), epochs, tuple(pool))
+    if sleep_cache is not None and cache_key in sleep_cache:
+        core.net.load_state_dict(sleep_cache[cache_key])
+        sleep = {"n_backlog": len(tracer.sleep_backlog(wake.written)),
+                 "n_copy_facts": len(pool), "epochs": epochs, "examples": None,
+                 "steps": 0, "final_loss": None, "mean_loss": None,
+                 "cached": True}
+    else:
+        sleep = tracer.sleep_cycle(core, wake.written, epochs=epochs, seed=int(seed))
+        if sleep_cache is not None:
+            sleep_cache[cache_key] = {
+                key: value.detach().clone() for key, value in core.net.state_dict().items()
+            }
     all_queries = recall_queries(stream)
     queries = [query for query in all_queries if query.fact_id in wake.fact_slots]
     quarantine = verify_quarantine(stream, store, surprise, wake)
@@ -425,9 +455,11 @@ def sweep_cells(settings: SweepSettings, embedder) -> tuple[dict, dict]:
     """Every (arm, k, slot_tokens) x seed cell; returns (results, pipelines)."""
     results: dict = {}
     pipelines: dict = {}
+    sleep_cache: dict = {}
     for seed in settings.seeds:
         for slot_tokens in settings.slot_tokens:
-            pipeline = build_pipeline(seed, slot_tokens, settings, embedder)
+            pipeline = build_pipeline(seed, slot_tokens, settings, embedder,
+                                      sleep_cache=sleep_cache)
             pipelines[(int(seed), int(slot_tokens))] = pipeline
             ruler = {
                 arm: tracer.retrieval_recall(
@@ -535,13 +567,31 @@ def summarize_cells(results: dict, quarantine: dict | None = None) -> list[dict]
     return rows
 
 
-def arm_verdict(arm: str, passes: bool, stand_in: bool) -> str:
-    """Per-arm verdict: dense/hybrid are PENDING-D2 while the stand-in is in use."""
+def arm_verdict(arm: str, passes: bool, stand_in: bool, core_can_answer: bool = True) -> str:
+    """Per-arm verdict.
+
+    ``no_store`` is the control; ``dense``/``hybrid_rrf`` are PENDING-D2 while
+    the stand-in embedder is in use; an arm that fails is only KILLed when the
+    tracer can answer at all (``core_can_answer``), otherwise UNRESOLVED-CORE.
+    """
     if arm == "no_store":
         return "CONTROL"
     if stand_in and arm in PENDING_D2_ARMS:
         return "PENDING-D2"
-    return "CONTINUE" if passes else "KILL"
+    if passes:
+        return "CONTINUE"
+    if not core_can_answer:
+        return "UNRESOLVED-CORE"
+    return "KILL"
+
+
+def core_can_answer(rows: list[dict]) -> bool:
+    """Whether any retrieval arm answered anything: end-to-end recall > 0."""
+    return any(
+        row["end_to_end_recall"]["mean"] > 0.0
+        for row in rows
+        if row["arm"] != "no_store"
+    )
 
 
 def decide_verdict(rows: list[dict], embedder_hash: str, quarantine_ok: bool = True) -> dict:
@@ -608,10 +658,11 @@ def decide_verdict(rows: list[dict], embedder_hash: str, quarantine_ok: bool = T
         )
 
     per_arm = {}
+    answered = core_can_answer(rows)
     measured_arms = [arm for arm in READ_ARMS if any(row["arm"] == arm for row in rows)]
     for arm in measured_arms:
         passes = any(arm in cell["passing_arms"] for cell in cell_verdicts)
-        verdict = arm_verdict(arm, passes, stand_in)
+        verdict = arm_verdict(arm, passes, stand_in, core_can_answer=answered)
         if verdict == "CONTROL":
             reason = "baseline control: no retrieval by construction"
         elif verdict == "PENDING-D2":
@@ -621,6 +672,12 @@ def decide_verdict(rows: list[dict], embedder_hash: str, quarantine_ok: bool = T
             )
         elif verdict == "CONTINUE":
             reason = "beat both controls in at least one cell"
+        elif verdict == "UNRESOLVED-CORE":
+            reason = (
+                "no retrieval arm answered anything (end-to-end recall 0 "
+                "everywhere): the core cannot copy from the prepended context, "
+                "so the kill criterion is unmeasurable - not a store failure"
+            )
         else:
             reason = "did not beat both controls in any cell"
         per_arm[arm] = {
@@ -659,6 +716,14 @@ def decide_verdict(rows: list[dict], embedder_hash: str, quarantine_ok: bool = T
             f"retrieval arm {arm!r} beat both controls at k={k}, slot_tokens={slot}, "
             "but its numbers depend on the unlocked D2 embedder (stand-in in use)"
         )
+    elif not answered:
+        verdict = "UNRESOLVED-CORE"
+        reason = (
+            "no retrieval arm answered anything (end-to-end recall 0 everywhere, "
+            "even where retrieval recall is high): the tiny core cannot copy from "
+            "the prepended context, so the Phase-1a kill criterion is measurably "
+            "about the core, not the store - do not KILL the store on this run"
+        )
     elif stand_in:
         verdict = "PENDING-D2"
         reason = (
@@ -676,6 +741,7 @@ def decide_verdict(rows: list[dict], embedder_hash: str, quarantine_ok: bool = T
         "reason": reason,
         "stand_in": stand_in,
         "embedder": embedder_hash,
+        "core_can_answer": bool(answered),
         "per_arm": per_arm,
         "cells": cell_verdicts,
         "passing_final": passing_final,
@@ -685,7 +751,9 @@ def decide_verdict(rows: list[dict], embedder_hash: str, quarantine_ok: bool = T
             "retrieval_recall@k >= raw lexical recall@k (non-strict: the raw "
             "lexical control sits at the 1.0 ceiling by construction); the plan's "
             "'best retrieval arm' is recorded per cell, and any passing arm is "
-            "treated as a constructive proof for the overall verdict"
+            "treated as a constructive proof for the overall verdict. KILL "
+            "requires that at least one retrieval arm answered (end-to-end "
+            "recall > 0); otherwise the verdict is UNRESOLVED-CORE."
         ),
     }
 
@@ -830,7 +898,7 @@ def build_provenance(settings: SweepSettings, embedder, pipelines: dict | None =
             "stream_hashes": {},
         },
         "sleep_epochs": (
-            tracer.SLEEP_EPOCHS if settings.epochs is None else int(settings.epochs)
+            tracer.COPY_EPOCHS if settings.epochs is None else int(settings.epochs)
         ),
         "environment": {
             "python": platform.python_version(),
@@ -935,13 +1003,17 @@ def run_sweep(settings: SweepSettings | None = None, embedder=None) -> dict:
         "verdict": decision["verdict"],
         "verdict_reason": decision["reason"],
         "pending_reason": None,
+        "core_can_answer": decision["core_can_answer"],
         "per_arm": decision["per_arm"],
         "kill_criterion": {
             "rule": (
                 "§8 Phase 1a: if the best retrieval arm does not beat no-store AND "
-                "raw lexical lookup (probes quarantined) -> KILL + plumbing autopsy"
+                "raw lexical lookup (probes quarantined) -> KILL + plumbing autopsy. "
+                "KILL only when at least one retrieval arm answered (end-to-end "
+                "recall > 0); otherwise UNRESOLVED-CORE."
             ),
             "criterion": decision["criterion"],
+            "core_can_answer": decision["core_can_answer"],
             "cells": decision["cells"],
             "passing_final": decision["passing_final"],
             "passing_pending": decision["passing_pending"],

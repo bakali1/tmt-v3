@@ -1,11 +1,13 @@
-"""Gate for the Phase 1a tracer sweep harness + verdict (W-A5).
+"""Gate for the Phase 1a tracer sweep harness + verdict (W-A5, strengthened in
+1a iteration 2).
 
 CPU-only and fast: the full sweep is a tool run, not a test. This gate runs
 the gate-sized ``--quick`` sweep once (shared fixture), exercises the verdict
-logic both ways on synthetic rows, and pins the shared wake+sleep pipeline to
-a genuine ``tracer.run_trace`` call so the sharing cannot drift from the
-tracer. The torch-dependent tests skip with a reason when torch is absent;
-the torch-absent behaviour of the harness itself is a separate test.
+logic both ways on synthetic rows - including the UNRESOLVED-CORE vs KILL
+attribution (nothing answers -> never KILL) - and pins the shared wake+sleep
+pipeline to a genuine ``tracer.run_trace`` call so the sharing cannot drift
+from the tracer. The torch-dependent tests skip with a reason when torch is
+absent; the torch-absent behaviour of the harness itself is a separate test.
 """
 
 from __future__ import annotations
@@ -89,11 +91,46 @@ def test_verdict_continue_when_an_arm_beats_both_controls():
 
 
 def test_verdict_kill_when_no_arm_beats_both_controls():
+    # dense answers something (0.05 > 0), so the tracer can answer: KILL is a
+    # real verdict about the store/arms here, not a misattributed core failure.
     decision = harness.decide_verdict(LOSING, "minilm:locked:v1")
+    assert decision["core_can_answer"] is True
     assert decision["verdict"] == "KILL"
     assert decision["per_arm"]["dense"]["verdict"] == "KILL"
     assert decision["per_arm"]["bm25"]["verdict"] == "KILL"
     assert decision["cells"][0]["passing_arms"] == []
+
+
+def test_nothing_answers_is_unresolved_core_never_kill():
+    # Retrieval is perfect but the core answers nothing: the kill criterion
+    # would be measuring the core's copy ability, so it must not KILL.
+    rows = _grid(dense_e2e=0.0, dense_retrieval=0.9, bm25_e2e=0.0, bm25_retrieval=1.0,
+                 hybrid_e2e=0.0, hybrid_retrieval=1.0, no_store_e2e=0.0, raw=1.0)
+    decision = harness.decide_verdict(rows, "minilm:locked:v1")
+    assert decision["core_can_answer"] is False
+    assert decision["verdict"] == "UNRESOLVED-CORE"
+    assert decision["verdict"] != "KILL"
+    assert decision["per_arm"]["bm25"]["verdict"] == "UNRESOLVED-CORE"
+    assert decision["per_arm"]["no_store"]["verdict"] == "CONTROL"
+
+
+def test_unresolved_core_keeps_stand_in_arms_pending_d2():
+    rows = _grid(dense_e2e=0.0, dense_retrieval=0.9, bm25_e2e=0.0, bm25_retrieval=1.0,
+                 hybrid_e2e=0.0, hybrid_retrieval=1.0, no_store_e2e=0.0, raw=1.0)
+    decision = harness.decide_verdict(rows, "stand-in:hashing:v1")
+    assert decision["verdict"] == "UNRESOLVED-CORE"
+    assert decision["per_arm"]["dense"]["verdict"] == "PENDING-D2"
+    assert decision["per_arm"]["hybrid_rrf"]["verdict"] == "PENDING-D2"
+    assert decision["per_arm"]["bm25"]["verdict"] == "UNRESOLVED-CORE"
+
+
+def test_arm_answers_but_fails_a_control_is_kill():
+    # dense answers (0.2) but retrieval (0.5) loses to raw lexical (0.9).
+    rows = _grid(dense_e2e=0.2, dense_retrieval=0.5, raw=0.9)
+    decision = harness.decide_verdict(rows, "minilm:locked:v1")
+    assert decision["core_can_answer"] is True
+    assert decision["verdict"] == "KILL"
+    assert decision["per_arm"]["dense"]["verdict"] == "KILL"
 
 
 def test_verdict_kill_needs_both_controls():
@@ -190,6 +227,17 @@ def test_quick_run_marks_dense_and_hybrid_pending(quick_artifact):
 
 
 @requires_torch
+def test_quick_run_verdict_is_attributed(quick_artifact):
+    # Never KILL on a run where the core answered nothing, and never
+    # UNRESOLVED-CORE when some retrieval arm did answer.
+    if quick_artifact["core_can_answer"]:
+        assert quick_artifact["verdict"] != "UNRESOLVED-CORE"
+    else:
+        assert quick_artifact["verdict"] == "UNRESOLVED-CORE"
+    assert quick_artifact["verdict"] != "KILL" or quick_artifact["core_can_answer"]
+
+
+@requires_torch
 def test_quick_run_quarantines_probes(quick_artifact):
     assert quick_artifact["quarantine_ok"] is True
     assert quick_artifact["quarantine"]
@@ -238,7 +286,10 @@ def test_written_artifact_has_provenance_and_quarantine(quick_artifact, tmp_path
 # the shared pipeline must equal the committed run_trace
 # ---------------------------------------------------------------------------
 @requires_torch
-def test_shared_pipeline_matches_run_trace():
+def test_shared_pipeline_matches_run_trace(monkeypatch):
+    # Wiring check, not a training-quality check: 2 copy epochs on both sides
+    # keeps the sweep fast while the pipeline and run_trace must still agree.
+    monkeypatch.setattr(tracer, "COPY_EPOCHS", 2)
     settings = replace(
         harness.QUICK,
         seeds=(0,),
