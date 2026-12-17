@@ -21,6 +21,8 @@ import pytest
 
 from tmt3.core import delta_block
 from tmt3.core.delta_block import DeltaBlock, DeltaState
+from tmt3.core.param_roles import ROLES, build_optimizer, tag_parameters
+from tmt3.train.pretrain import _block_role_map
 
 torch = delta_block.torch
 requires_torch = pytest.mark.skipif(
@@ -187,3 +189,75 @@ def test_parameters_complete_and_gradients_flow():
     out, _ = block.chunkwise(x)
     out.sum().backward()
     assert all(p.grad is not None for p in params)
+
+
+# ---------------------------------------------------------------------------
+# F3 / ADR-0011: complete parameter-role declaration (W-C10)
+# ---------------------------------------------------------------------------
+def _declared_roles_cover_every_parameter(block):
+    """Every parameter is explicitly declared exactly once - nothing defaults."""
+    roles = block.param_roles()
+    assert tuple(roles) == ROLES
+    declared = [p for role in ROLES for p in roles[role]]
+    assert len({id(p) for p in declared}) == len(declared)
+    assert {id(p) for p in declared} == {id(p) for p in block.parameters()}
+
+    # the frozen tagger agrees...
+    tagged = tag_parameters(block)
+    assert {id(p) for role in ROLES for p in tagged[role]} == {
+        id(p) for p in block.parameters()
+    }
+    # ...and the trainer's bridge has nothing to default to "weight".
+    bridged, defaulted = _block_role_map(block)
+    assert defaulted == []
+    for role in ROLES:
+        assert [id(p) for p in bridged[role]] == [id(p) for p in roles[role]]
+    return roles
+
+
+@requires_torch
+def test_param_roles_cover_every_parameter():
+    block = DeltaBlock(d_model=D_MODEL, n_heads=8)
+    roles = _declared_roles_cover_every_parameter(block)
+
+    for lin in (block.q_proj, block.k_proj, block.v_proj, block.o_proj):
+        for p in lin.parameters():
+            assert any(p is q for q in roles["weight"])
+    for lin in (block.beta_proj, block.gate_proj):
+        for p in lin.parameters():
+            assert any(p is q for q in roles["gate"])
+    # the delta state is activation, not a parameter; nothing else is tagged
+    assert roles["memory"] == [] and roles["decay"] == [] and roles["router"] == []
+
+
+@requires_torch
+def test_beta_and_gate_projections_are_wd_exempt():
+    block = DeltaBlock(d_model=D_MODEL, n_heads=8)
+    optimizer = build_optimizer(tag_parameters(block), lr=1e-3, wd=0.1)
+    groups = {group["role"]: group for group in optimizer.param_groups}
+
+    assert groups["weight"]["weight_decay"] == 0.1  # ordinary projections decay
+    assert groups["gate"]["weight_decay"] == 0.0  # F3: wd on write/gate is the eroder
+    gate_ids = {id(p) for p in groups["gate"]["params"]}
+    weight_ids = {id(p) for p in groups["weight"]["params"]}
+    for p in (*block.beta_proj.parameters(), *block.gate_proj.parameters()):
+        assert id(p) in gate_ids
+        assert id(p) not in weight_ids
+    for p in (
+        *block.q_proj.parameters(),
+        *block.k_proj.parameters(),
+        *block.v_proj.parameters(),
+        *block.o_proj.parameters(),
+    ):
+        assert id(p) in weight_ids
+
+
+@requires_torch
+def test_missing_role_declaration_raises_untagged_error(monkeypatch):
+    block = DeltaBlock(d_model=16, n_heads=2)
+    # Drop one entry from the role map: the next parameter of that module is
+    # untagged and must be named in the error, never defaulted to "weight".
+    tags = {k: v for k, v in DeltaBlock.PARAM_ROLE_TAGS.items() if k != "beta_proj"}
+    monkeypatch.setattr(block, "PARAM_ROLE_TAGS", tags)
+    with pytest.raises(ValueError, match=r"untagged parameter 'beta_proj\.weight'"):
+        block.param_roles()

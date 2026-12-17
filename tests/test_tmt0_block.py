@@ -25,8 +25,9 @@ import warnings
 import pytest
 
 from tmt3.core import tmt0_block
-from tmt3.core.param_roles import ROLES
+from tmt3.core.param_roles import ROLES, build_optimizer, tag_parameters
 from tmt3.core.tmt0_block import DEFAULT_HALFLIVES, TMT0Block, TMT0State
+from tmt3.train.pretrain import _block_role_map
 
 TORCH = tmt0_block.torch
 requires_torch = pytest.mark.skipif(
@@ -200,6 +201,45 @@ def test_parameter_roles_decay_wd_exempt():
             assert p.param_role == role
     assert block.decay.param_role == "decay"  # wd-exempt: non-"weight"
     assert block.W.param_role == "weight"
+
+    # the optimizer groups follow the roles: decay is wd-exempt, weight decays
+    optimizer = build_optimizer(tag_parameters(block), lr=1e-3, wd=0.1)
+    groups = {group["role"]: group for group in optimizer.param_groups}
+    assert groups["weight"]["weight_decay"] == 0.1
+    assert groups["decay"]["weight_decay"] == 0.0
+    assert any(block.decay is p for p in groups["decay"]["params"])
+    assert all(block.decay is not p for p in groups["weight"]["params"])
+
+
+@requires_torch
+def test_param_roles_alias_and_no_defaults():
+    block = TMT0Block(d_model=16, halflives=(1, 8))
+    canonical = block.param_roles()
+    alias = block.parameter_roles()
+    assert tuple(canonical) == tuple(alias) == ROLES
+    for role in ROLES:  # identical output: same parameters, same order
+        assert [id(p) for p in canonical[role]] == [id(p) for p in alias[role]]
+
+    # the frozen tagger succeeds and the trainer's bridge defaults nothing
+    tagged = tag_parameters(block)
+    assert {id(p) for role in ROLES for p in tagged[role]} == {
+        id(p) for p in block.parameters()
+    }
+    bridged, defaulted = _block_role_map(block)
+    assert defaulted == []
+    for role in ROLES:
+        assert [id(p) for p in bridged[role]] == [id(p) for p in canonical[role]]
+
+
+@requires_torch
+def test_missing_role_declaration_raises_untagged_error(monkeypatch):
+    block = TMT0Block(d_model=16, halflives=(1, 8))
+    # Drop one entry from the role map: decay is then untagged and must be
+    # named in the error, never defaulted to "weight".
+    tags = {k: v for k, v in TMT0Block.PARAM_ROLE_TAGS.items() if k != "decay"}
+    monkeypatch.setattr(block, "PARAM_ROLE_TAGS", tags)
+    with pytest.raises(ValueError, match="untagged parameter 'decay'"):
+        block.param_roles()
 
 
 # ---------------------------------------------------------------------------

@@ -39,10 +39,11 @@ later block's state is not rebuilt - that end-to-end gap is the priced
 trade-off F7 asks to measure, not a bug (the gate reports both numbers).
 
 Parameter roles (F3, ADR-0011): every parameter is tagged with ``param_role``
-from :data:`tmt3.core.param_roles.ROLES` at construction; :meth:`parameter_roles`
-returns the ``role -> [parameters]`` mapping the optimizer API consumes. The
-decay logits are role ``decay`` (weight-decay exempt); the readout and norm
-affine parameters are role ``weight``.
+from :data:`tmt3.core.param_roles.ROLES` at construction; :meth:`param_roles`
+returns the ``role -> [parameters]`` mapping the optimizer API consumes
+(:meth:`parameter_roles` is a kept alias with identical output). The decay
+logits are role ``decay`` (weight-decay exempt); the readout and norm affine
+parameters are role ``weight``.
 
 Precision: the recurrence runs in FP32 even under AMP (unified plan §5
 precision matrix; FP64 is kept when ``x`` is FP64, for parity/gradcheck runs) and
@@ -258,22 +259,40 @@ class TMT0Block:
                 raise ValueError(f"role {role!r} of {name} is not in {ROLES}")
             setattr(getattr(self, name), "param_role", role)
 
-    def parameter_roles(self) -> dict[str, list]:
-        """role -> [parameters], the shape ``param_roles.tag_parameters`` returns.
+    def param_roles(self) -> dict[str, list]:
+        """role -> [parameters] covering EVERY parameter (ADR-0011).
 
-        Every role key is present (empty lists included) and every parameter
-        appears exactly once; an untagged parameter is an error, not a default.
+        Roles come from :attr:`PARAM_ROLE_TAGS`; a parameter attribute missing
+        from the map raises the named untagged-parameter error - there is no
+        ``weight`` default. Every role of :data:`tmt3.core.param_roles.ROLES`
+        is a key (empty list when unused).
         """
         roles = {role: [] for role in ROLES}
-        for p in self.parameters():
-            role = getattr(p, "param_role", None)
+        for name, value in vars(self).items():
+            if not isinstance(value, torch.nn.Parameter):
+                continue
+            role = self.PARAM_ROLE_TAGS.get(name)
             if role not in roles:
-                raise RuntimeError(
-                    f"parameter {tuple(p.shape)} is tagged {role!r}; every parameter "
-                    f"must carry one of {ROLES}"
+                raise ValueError(
+                    f"untagged parameter {name!r} of {type(self).__name__}: "
+                    f"set its role in PARAM_ROLE_TAGS to one of {ROLES}"
                 )
-            roles[role].append(p)
+            roles[role].append(value)
+        declared = sum(len(params) for params in roles.values())
+        if declared != len(self.parameters()):
+            raise ValueError(
+                f"{type(self).__name__}.param_roles() covers {declared} of "
+                f"{len(self.parameters())} parameters; every parameter must be declared"
+            )
         return roles
+
+    def parameter_roles(self) -> dict[str, list]:
+        """Alias of :meth:`param_roles` (kept for the frozen trainer contract).
+
+        Identical output: the same roles, the same parameters, in the same
+        order. New code should call :meth:`param_roles`.
+        """
+        return self.param_roles()
 
     def parameters(self) -> list:
         """All parameters, deterministic order (W, ln_g, ln_b, decay)."""

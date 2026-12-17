@@ -19,7 +19,9 @@ import math
 import pytest
 
 from tmt3.core import window_attn
+from tmt3.core.param_roles import ROLES, build_optimizer, tag_parameters
 from tmt3.core.window_attn import WindowAttention
+from tmt3.train.pretrain import _block_role_map
 
 torch = window_attn.torch
 requires_torch = pytest.mark.skipif(
@@ -211,3 +213,41 @@ def test_parameters_are_complete_and_receive_gradients():
     out.sum().backward()
     for p in params:
         assert p.grad is not None
+
+
+# ---------------------------------------------------------------------------
+# F3 / ADR-0011: complete parameter-role declaration (W-C10)
+# ---------------------------------------------------------------------------
+@requires_torch
+def test_param_roles_cover_every_parameter():
+    attn = WindowAttention(d_model=16, n_heads=2, window=8)
+    roles = attn.param_roles()
+    assert tuple(roles) == ROLES
+    declared = [p for role in ROLES for p in roles[role]]
+    assert len({id(p) for p in declared}) == len(declared)
+    assert {id(p) for p in declared} == {id(p) for p in attn.parameters()}
+    # qkv/o are ordinary weights; nothing in this layer is wd-sensitive.
+    assert roles["weight"] and all(roles[r] == [] for r in ROLES if r != "weight")
+
+    tagged = tag_parameters(attn)  # succeeds: every parameter is declared
+    assert {id(p) for role in ROLES for p in tagged[role]} == {
+        id(p) for p in attn.parameters()
+    }
+    # the trainer's bridge has nothing to default to "weight"
+    _, defaulted = _block_role_map(attn)
+    assert defaulted == []
+
+    optimizer = build_optimizer(tagged, lr=1e-3, wd=0.1)
+    groups = {group["role"]: group for group in optimizer.param_groups}
+    assert set(groups) == {"weight"}
+    assert groups["weight"]["weight_decay"] == 0.1
+
+
+@requires_torch
+def test_missing_role_declaration_raises_untagged_error(monkeypatch):
+    attn = WindowAttention(d_model=16, n_heads=2, window=8)
+    # Drop one entry from the role map: the next parameter of that module is
+    # untagged and must be named in the error, never defaulted to "weight".
+    monkeypatch.setattr(attn, "PARAM_ROLE_TAGS", {"qkv": "weight"})
+    with pytest.raises(ValueError, match=r"untagged parameter 'o\.weight'"):
+        attn.param_roles()

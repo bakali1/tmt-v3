@@ -13,6 +13,12 @@ bounded memory with no future leakage.
 torch is not a repo dependency: the module imports without it, and the layer
 constructs only when torch is importable (or ``$TMT_TORCH_SITE`` points at an
 offline torch site-packages).
+
+Parameter roles (F3, ADR-0011): the qkv and output projections are role
+``weight`` (nothing here is weight-decay sensitive - the KV cache is
+activation, not a parameter). :meth:`WindowAttention.param_roles` returns the
+full ``role -> [parameters]`` mapping; a parameter whose module has no
+declared role is an error, never a silent ``weight`` default.
 """
 
 from __future__ import annotations
@@ -22,6 +28,7 @@ import sys
 from dataclasses import dataclass
 from typing import Any
 
+from tmt3.core.param_roles import ROLES
 from tmt3.core.rope import DEFAULT_ROPE_BASE, RoPE, apply_rope, rope_tables
 
 
@@ -232,3 +239,36 @@ class WindowAttention:
     def parameters(self):
         """Trainable tensors, in a stable order: qkv weight/bias, o weight/bias."""
         return [*self.qkv.parameters(), *self.o.parameters()]
+
+    def named_parameters(self) -> dict[str, Any]:
+        """``name -> tensor`` view for the optimizer parameter-role API."""
+        return {
+            f"{mod}.{name}": p
+            for mod in ("qkv", "o")
+            for name, p in getattr(self, mod).named_parameters()
+        }
+
+    # -- parameter-role taxonomy (F3, ADR-0011) ----------------------------
+    #: module attribute -> role. Every trainable module must appear here.
+    PARAM_ROLE_TAGS = {"qkv": "weight", "o": "weight"}
+
+    def param_roles(self) -> dict[str, list]:
+        """role -> [parameters] covering EVERY parameter (ADR-0011).
+
+        Roles come from :attr:`PARAM_ROLE_TAGS`. A parameter whose owning
+        module is not declared there raises the named untagged-parameter
+        error - there is no ``weight`` default. Every role of
+        :data:`tmt3.core.param_roles.ROLES` is a key (empty list when unused).
+        """
+        roles = {role: [] for role in ROLES}
+        for name, param in self.named_parameters().items():
+            owner = name.split(".", 1)[0]
+            role = self.PARAM_ROLE_TAGS.get(owner)
+            if role not in roles:
+                raise ValueError(
+                    f"untagged parameter {name!r} of {type(self).__name__}: "
+                    f"module {owner!r} has no role in PARAM_ROLE_TAGS; "
+                    f"expected one of {ROLES}"
+                )
+            roles[role].append(param)
+        return roles
