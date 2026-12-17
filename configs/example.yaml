@@ -1,1 +1,175 @@
-# Placeholder filled by W1 (config schema worker). Do not edit manually.
+# tmt3 run configuration - fully commented reference example.
+#
+# Schema: src/tmt3/config.py (validated by load_config; missing, unknown or
+# inconsistent fields are rejected with a named ConfigError).
+# Reference numbers: TMT-UNIFIED-PLAN.md §4 (architecture), §5 (hardware &
+# precision), §7 (rulers), §8 (phases & budget), §11 (decisions + arithmetic).
+#
+# Every field is REQUIRED (there are no implicit defaults): a run config is the
+# complete record of what was run. Copy this file per run and edit values.
+
+version: 1
+
+run:
+  name: phase0-reference
+  # Training mode (§6): pretrain | memory-wake | consolidate | RFT
+  phase: pretrain
+  # Primary seed; headline comparisons need >= 2 seeds (§7.2, §8 Phase 4).
+  seed: 0
+  seeds: [0, 1]
+  # null: recorded from the checkout when the run starts (feeds the run card).
+  git_sha: null
+  tags: [reference]
+
+model:
+  # §4.1 reference shape: 12 layers, d_model 640, tied BPE-8k embeddings,
+  # RMSNorm, SwiGLU d_ff 1280, RoPE; 9 delta-rule layers + 3 sliding-window
+  # layers (3 of every 4). At d_ff 1728 the core would be ~70M - rejected.
+  vocab_size: 8192
+  layers: 12
+  d_model: 640
+  d_ff: 1280
+  delta_layers: 9
+  window_layers: 3
+  # Sliding-window length in tokens; retrieved slots must fit inside it.
+  window_tokens: 512
+  # Delta-rule chunkwise training form (§4.1); sequential recurrent inference.
+  chunk_size: 64
+  tied_embeddings: true
+  norm: rmsnorm
+  pos_emb: rope
+  mlp: swiglu
+  # Optional memory cross-attention in window layers (~3.4M params): Track S
+  # arm decided in Phase 1a/2 (§4.1). false = prepend-RAG default.
+  memory_xattn: false
+  embedder:
+    # Frozen addressing embedder (§4.3): store keys, expert centroids and
+    # router embeddings share its space forever. Locked in Phase 0 by license
+    # + max_seq_length + MX150 latency.
+    name: all-MiniLM-L6-v2
+    dim: 384
+    # Enforced on every slot and query input (safely under the truncation
+    # limit; the model was trained at 128 word pieces).
+    max_wordpieces: 128
+    # all-MiniLM-L6-v2 max_seq_length - text must never be silently truncated
+    # past this from its key vector.
+    truncation_wordpieces: 256
+
+hardware:
+  # §5 precision matrix. The on-machine variant is confirmed in Phase 0
+  # (nvidia-smi) and exactly one profile is pinned per run.
+  profile: cpu
+  profiles:
+    # Rulers, gates, synthetic tests, store index, data prep, BM25.
+    cpu:
+      device: cpu
+      precision: fp32
+    # Training, consolidation, bake-offs: FP16 AMP + GradScaler with FP32
+    # master weights; FP32 for norms, RoPE, softmax, loss, delta
+    # state/keys/inversions and wd-exempt gates. No BF16/TF32 on Turing.
+    t4:
+      device: cuda
+      precision: fp16-amp
+      fp32_master_weights: true
+      fp32_params:
+        - master_weights
+        - norms
+        - rope
+        - softmax
+        - loss
+        - delta_state
+        - delta_keys
+        - delta_inversions
+        - gates
+      vram_gb: 16
+    # Wake inference, latency arms: Pascal, no usable FP16 - FP32 only.
+    mx150-4gb:
+      device: cuda
+      precision: fp32
+      vram_gb: 4
+    # Fallback if the on-machine MX150 is the 2 GB variant: all 16
+    # experts still resident (~27.5 MB), 25k resident keys.
+    mx150-2gb:
+      device: cuda
+      precision: fp32
+      vram_gb: 2
+
+ruler:
+  ce:
+    # CE = held-out nats/byte +/- SE, >= 3 slices x >= 20k bytes, multi-domain,
+    # always beside the per-domain order-8 n-gram and the previous checkpoint.
+    min_slices: 3
+    min_slice_bytes: 20000
+    require_se: true
+    domains: [in-domain, shift, cross-domain]
+  cl:
+    # NO-REGRESSION pass: delta <= max(+0.02 nats/B, 2 x pilot SE).
+    # Fail/flag: delta > +0.02 AND delta > 2 x pilot SE. RETAIN >= 0.90 is the
+    # fork default, re-locked from pilot variance before the runs it judges.
+    pass_delta_nats_per_byte: 0.02
+    pass_se_multiplier: 2.0
+    retain_min: 0.90
+  speed:
+    # MX150 latency gates (§4.5): per-token p50 and boundary-step p99.
+    gen_p50_ms: 65
+    gen_p99_ms: 200
+    # Retrieval overhead budget as a percentage of step time.
+    retrieval_overhead_pct: 10
+
+store:
+  # §4.2 episodic slot store capacity budget (config, gated).
+  max_slots: 200000
+  # Payload cap per slot (core tokens).
+  payload_tokens: 64
+  # Resident key vectors on MX150 (50k x 384 x 4 B ~ 77 MB).
+  resident_keys: 50000
+  # Frozen-embedder key dimension; must equal model.embedder.dim.
+  key_dim: 384
+  # Retrieved slots per trigger (k=4 x 64 tok = 256 <= 512-token window).
+  read_k: 4
+  # Hard cap on prepended retrieval tokens per trigger (<= window_tokens).
+  prepend_tokens_max: 256
+
+experts:
+  # §4.1/D9 canonical configuration: rank-16 LoRA on down_proj (12 layers) +
+  # window o_proj (3 layers) = 430080 params/expert; <= 16 live = 6.88M =
+  # 11.9% of the 58M core (12.7% of 54M) <= 15% hard gate. Residency is not a
+  # constraint (all 16 ~ 27.5 MB FP32).
+  max_live: 16
+  rank: 16
+  # 12*(1280+640)*16 + 3*(640+640)*16 - validated against the model shape.
+  params_per_expert: 430080
+  max_fraction_of_core: 0.15
+  # Top-1 expert, locked per episode/turn (per-chunk is a Phase-5 ablation).
+  routing: top1-per-episode
+  targets: [down_proj, window_o_proj]
+
+param_roles:
+  # §4.4 optimizer taxonomy (F3): every parameter is tagged; non-weight roles
+  # are weight-decay exempt with their own LR multiplier.
+  roles: [weight, decay, gate, memory, router]
+  weight_decay_exempt: [decay, gate, memory, router]
+  lr_multiplier:
+    weight: 1.0
+    decay: 1.0
+    gate: 1.0
+    memory: 1.0
+    router: 1.0
+
+budget:
+  # T4 GPU-hours for the first cycle (§8); must sum to total_t4_hours.
+  phases:
+    phase0_spine_kernel_gate: 2
+    phase1_tracers: 5
+    phase2_substrate_bakeoff: 15
+    phase3_gestation_freeze: 20
+    phase4_compressed_life_proof: 15
+    phase5_mechanisms: 10
+  total_t4_hours: 67
+
+paths:
+  # All gitignored; no corpora, weights or secrets in git.
+  data: data/
+  runs: runs/
+  results: results/
+  checkpoints: runs/checkpoints
