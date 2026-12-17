@@ -45,15 +45,33 @@ Metric contract (what this runner reads from ``train_arm``'s returned dict)
 Every field is recorded for every arm: a missing field is PENDING with a
 reason, never omitted (UNMEASURED != PASS).
 
+Data and the MX150 floor
+    --data PATH (repeatable) feeds the corpus sample to train_arm; a directory
+    expands to its sorted file list and its root manifest.json sha256 is
+    recorded in the artefact (the manifest pins the files - nothing re-hashes
+    every file).
+    --measure-inference measures the floor without training: a fixed greedy
+    decode loop with NO cache (decode_mode "naive_no_cache") reports
+    inference_tok_s, inference_p99_ms and vram_mb per arm to
+    results/bakeoff_mx150.json. --mx150-results PATH injects those three
+    fields into the screening entries before decide(); only a file whose
+    device is "mx150" is accepted, and an arm absent from it stays PENDING.
+
 Usage
     python tools/run_bakeoff.py --quick            # gate-sized, CPU
-    python tools/run_bakeoff.py --tokens 20000000  # real run
-    ssh baku@rima 'cd <repo> && .venv/bin/python tools/run_bakeoff.py --device mx150'
+    python tools/run_bakeoff.py --data data/wave2_sample --tokens 20000000
+    # on rima (device must resolve to an MX150; the file is rejected otherwise):
+    ssh baku@rima 'cd <repo> && .venv/bin/python tools/run_bakeoff.py \
+        --measure-inference --out results/bakeoff_mx150.json'
+    # on the T4, with the rima file injected before decide():
+    python tools/run_bakeoff.py --data data/wave2_sample \
+        --mx150-results results/bakeoff_mx150.json --device t4
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -65,11 +83,17 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from tmt3.train import pretrain
-from tmt3.train.pretrain import BAKEOFF_ARMS, PretrainConfig
-
+# Runnable straight from the repo root like the sibling tools: the package
+# lives in src/, which is not installed into the venv.
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from tmt3.train import pretrain  # noqa: E402
+from tmt3.train.pretrain import BAKEOFF_ARMS, PretrainConfig  # noqa: E402
+
 DEFAULT_OUT = REPO_ROOT / "results" / "bakeoff.json"
+DEFAULT_MX150_OUT = REPO_ROOT / "results" / "bakeoff_mx150.json"
 
 #: Arm labels of the plan (§8 Phase 2).
 ARM_LABELS = {"window": "A", "hybrid": "B", "tmt0": "C"}
@@ -135,6 +159,21 @@ METRIC_FIELDS = (
 #: Fields that need the MX150 host; PENDING entries carry the exact command.
 MX150_FIELDS = ("inference_tok_s", "inference_p99_ms", "vram_mb")
 
+#: The only device label that may satisfy the MX150 floor. A t4/cpu
+#: measurement never can, so a results file with another label is rejected.
+MX150_DEVICE_LABEL = "mx150"
+
+#: Corpus manifest name inside a data directory: metadata, never trained on.
+MANIFEST_NAME = "manifest.json"
+
+#: Greedy-decode measurement: naive (no KV cache) generation, the honest
+#: lower bound for the arms' current ``ArmModel.forward(ids)`` interface.
+DECODE_MODE = "naive_no_cache"
+INFERENCE_PROMPT_LEN = 16
+INFERENCE_GEN_TOKENS = 32
+INFERENCE_REPEATS = 3
+INFERENCE_PROMPT_SEED = 1234
+
 #: Aliases accepted from train_arm's dict (first hit wins, canonical first).
 METRIC_ALIASES = {
     "bpb": ("bpb",),
@@ -162,7 +201,7 @@ def mx150_command(arms: tuple[str, ...] = BAKEOFF_ARMS) -> str:
     arm_args = " ".join(arms)
     return (
         f"ssh {MX150_SSH_HOST} 'cd {REPO_ROOT} && .venv/bin/python "
-        f"tools/run_bakeoff.py --device mx150 --arms {arm_args} "
+        f"tools/run_bakeoff.py --measure-inference --arms {arm_args} "
         f"--out results/bakeoff_mx150.json'"
     )
 
@@ -189,9 +228,27 @@ class BakeoffSettings:
     parity_tol: float | dict | None = None
     #: Fallback precision when an arm does not report its dtype.
     dtype: str = "float32"
+    #: Model shape every arm is built at (recorded in the artefact too).
+    d_model: int = 640
+    n_layers: int = 12
+    d_ff: int = 1280
+    window: int = 512
+    chunk: int = 64
+    vocab: str = "byte"
+    n_heads: int = 8
     device: str = "cpu"
     run_dir: str = "runs/bakeoff"
-    data: object = None  # opaque, passed through to train_arm unchanged
+    #: Opaque data payload, passed through to train_arm unchanged.
+    data: object = None
+    #: Resolved corpus provenance for the artefact (files, bytes, manifest sha256).
+    data_provenance: dict | None = None
+    #: ``--measure-inference`` artefact injected before decide() (mx150 only).
+    mx150_results: Path | None = None
+    #: Greedy-decode measurement knobs (naive, no KV cache).
+    inference_prompt_len: int = INFERENCE_PROMPT_LEN
+    inference_gen_tokens: int = INFERENCE_GEN_TOKENS
+    inference_repeats: int = INFERENCE_REPEATS
+    inference_prompt_seed: int = INFERENCE_PROMPT_SEED
     sync: bool = False
     out: Path = DEFAULT_OUT
     write: bool = True
@@ -213,9 +270,27 @@ class BakeoffSettings:
             ("batch_size", self.batch_size, 1),
             ("seq_len", self.seq_len, 1),
             ("probe_steps", self.probe_steps, 1),
+            ("d_model", self.d_model, 1),
+            ("n_layers", self.n_layers, 1),
+            ("d_ff", self.d_ff, 1),
+            ("window", self.window, 1),
+            ("chunk", self.chunk, 1),
+            ("n_heads", self.n_heads, 1),
+            ("inference_prompt_len", self.inference_prompt_len, 1),
+            ("inference_gen_tokens", self.inference_gen_tokens, 1),
+            ("inference_repeats", self.inference_repeats, 1),
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value < low:
                 raise ValueError(f"{name} must be an int >= {low}, got {value!r}")
+        if self.d_model % self.n_heads:
+            raise ValueError(
+                f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})"
+            )
+        if str(self.vocab) not in pretrain.VOCAB_SIZES:
+            raise ValueError(
+                f"unknown vocab {self.vocab!r}; expected one of "
+                f"{tuple(pretrain.VOCAB_SIZES)}"
+            )
         if self.cap_ratio <= 0:
             raise ValueError(f"cap_ratio must be > 0, got {self.cap_ratio!r}")
         if self.min_inference_tok_s <= 0:
@@ -309,6 +384,136 @@ def write_artifact(artifact: dict, path: Path) -> Path:
 
 def _timestamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------
+# data: --data PATH -> a deterministic file list + provenance
+# ---------------------------------------------------------------------------
+def _sha256_file(path: Path) -> str:
+    """sha256 of one file (used for the corpus manifest, never every data file)."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def resolve_data(paths) -> tuple[list[Path], dict]:
+    """Resolve ``--data`` path(s) into one deterministic file list + provenance.
+
+    A file is taken as-is; a directory expands to its sorted regular files
+    (sorted by path relative to that directory, recursively). ``manifest.json``
+    at a directory root is corpus metadata - it is excluded from training and
+    its sha256 is recorded instead of re-hashing every data file.
+
+    Returns ``(files, provenance)``; ``files`` is a list of resolved ``Path``
+    objects, which :func:`tmt3.train.pretrain._as_bytes` concatenates in order.
+    """
+    if isinstance(paths, (str, os.PathLike)):
+        paths = [paths]
+    requested: list[str] = []
+    files: list[Path] = []
+    manifests: list[dict] = []
+    excluded: list[str] = []
+    raw_paths = list(paths)
+    if not raw_paths:
+        raise ValueError("--data needs at least one path")
+    for raw in raw_paths:
+        path = Path(raw).expanduser().resolve()
+        requested.append(str(path))
+        if not path.exists():
+            raise FileNotFoundError(f"data path does not exist: {path}")
+        if path.is_file():
+            files.append(path)
+            continue
+        if not path.is_dir():
+            raise ValueError(f"data path is neither a file nor a directory: {path}")
+        children = sorted(
+            (child for child in path.rglob("*") if child.is_file()),
+            key=lambda child: child.relative_to(path).as_posix(),
+        )
+        manifest = path / MANIFEST_NAME
+        if manifest.is_file():
+            excluded.append(str(manifest))
+            try:
+                payload = json.loads(manifest.read_text(encoding="utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(
+                    f"corpus manifest {manifest} is not valid JSON: {exc}"
+                ) from exc
+            declared = payload.get("files") if isinstance(payload, dict) else None
+            declared_files = (
+                sorted(str(name) for name in declared) if isinstance(declared, dict) else []
+            )
+            kept = [child for child in children if child != manifest]
+            expanded_names = sorted(child.relative_to(path).as_posix() for child in kept)
+            manifests.append(
+                {
+                    "dir": str(path),
+                    "path": str(manifest),
+                    "sha256": _sha256_file(manifest),
+                    "declared_total_bytes": (
+                        payload.get("total_bytes") if isinstance(payload, dict) else None
+                    ),
+                    "declared_files": declared_files,
+                    "matches_expanded_files": (
+                        expanded_names == declared_files if declared_files else None
+                    ),
+                }
+            )
+        else:
+            kept = children
+        if not kept:
+            raise ValueError(f"data directory contains no files: {path}")
+        files.extend(kept)
+    total_bytes = sum(path.stat().st_size for path in files)
+    if total_bytes <= 0:
+        raise ValueError("data is empty (0 bytes); at least one non-empty file is required")
+    provenance = {
+        "status": "RESOLVED",
+        "requested": requested,
+        "files": [str(path) for path in files],
+        "n_files": len(files),
+        "total_bytes": total_bytes,
+        "manifests": manifests,
+        "manifest_sha256": (
+            manifests[0]["sha256"] if len(manifests) == 1 else None
+        ),
+        "excluded": excluded,
+        "note": (
+            "directories expand to their sorted file list; a root manifest.json "
+            "is metadata and is never trained on"
+        ),
+    }
+    return files, provenance
+
+
+def data_block(settings: BakeoffSettings) -> dict:
+    """The artefact's data record: resolved provenance, or an honest NONE."""
+    if settings.data is None:
+        return {
+            "status": "NONE",
+            "reason": (
+                "no data supplied; pass --data PATH "
+                "(train_arm cannot train without a corpus)"
+            ),
+        }
+    if settings.data_provenance is not None:
+        return dict(settings.data_provenance)
+    data = settings.data
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        detail = {"bytes": len(data)}
+    elif isinstance(data, str):
+        detail = {"str_bytes": len(data.encode("utf-8"))}
+    elif isinstance(data, os.PathLike):
+        detail = {"path": str(data)}
+    else:
+        detail = {"type": type(data).__name__}
+    return {
+        "status": "SUPPLIED",
+        **detail,
+        "note": "in-process data; no CLI provenance recorded",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -942,6 +1147,328 @@ def run_arm(cfg: PretrainConfig, data, sync_hook=None) -> tuple[dict, str | None
 
 
 # ---------------------------------------------------------------------------
+# --measure-inference: the MX150 floor without training on the MX150
+# ---------------------------------------------------------------------------
+def _torch_or_raise(what: str):
+    if pretrain.torch is None:
+        raise RuntimeError(
+            f"{what} needs torch; install it or point TMT_TORCH_SITE at the "
+            "offline CPU build"
+        )
+    return pretrain.torch
+
+
+def measured_device() -> tuple[str, str, str]:
+    """(device label, device name, torch device type) for a measurement.
+
+    The label is evidence-based, not the requested string: only a CUDA device
+    whose name contains "MX150" is labelled ``mx150`` (so a T4 run can never
+    masquerade as the MX150 floor). The requested label is recorded apart.
+    """
+    torch = _torch_or_raise("--measure-inference")
+    if torch.cuda.is_available():
+        name = str(torch.cuda.get_device_name(0))
+        lowered = name.lower()
+        if "mx150" in lowered:
+            label = MX150_DEVICE_LABEL
+        elif "t4" in lowered:
+            label = "t4"
+        else:
+            label = "cuda"
+        return label, name, "cuda"
+    return "cpu", platform.processor() or platform.machine() or "cpu", "cpu"
+
+
+def _p99_nearest_rank(values) -> float:
+    """Nearest-rank p99 of the per-token latencies (ms)."""
+    ordered = sorted(float(value) for value in values)
+    if not ordered:
+        raise ValueError("no latency samples")
+    rank = max(1, math.ceil(0.99 * len(ordered)))
+    return ordered[min(rank, len(ordered)) - 1]
+
+
+def measure_arm_inference(arm: str, base: PretrainConfig, settings: BakeoffSettings) -> dict:
+    """One arm's naive no-cache greedy decode: tok/s, per-token p99, peak VRAM."""
+    torch = _torch_or_raise("--measure-inference")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    record = {
+        "status": "FAILED",
+        "arm": arm,
+        "label": ARM_LABELS.get(arm, arm),
+        "error": None,
+        "device": device.type,
+        "decode_mode": DECODE_MODE,
+        "prompt_len": int(settings.inference_prompt_len),
+        "prompt_seed": int(settings.inference_prompt_seed),
+        "gen_tokens": int(settings.inference_gen_tokens),
+        "repeats": int(settings.inference_repeats),
+        "generated_tokens": 0,
+        "wall_s": None,
+        "inference_tok_s": None,
+        "inference_p99_ms": None,
+        "vram_mb": None,
+        "vram_mb_reason": None,
+        "params": None,
+        "build_s": None,
+    }
+    if device.type == "cuda":
+        # Peak includes the weights: reset before the model is built.
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+    started = time.perf_counter()
+    try:
+        cfg = replace(base, arm=arm)
+        # Fixed seed: the same weights are timed on every repeat/run.
+        torch.manual_seed(int(settings.inference_prompt_seed))
+        model = pretrain.ArmModel(cfg).to(device)
+        model.eval()
+        generator = torch.Generator(device="cpu").manual_seed(
+            int(settings.inference_prompt_seed)
+        )
+        vocab = int(model.frontend.vocab_size())
+        prompt = torch.randint(
+            0,
+            vocab,
+            (1, int(settings.inference_prompt_len)),
+            generator=generator,
+        ).to(device)
+        latencies: list[float] = []
+        generated = 0
+        gen_started = time.perf_counter()
+        with torch.no_grad():
+            for _ in range(int(settings.inference_repeats)):
+                ids = prompt
+                for _ in range(int(settings.inference_gen_tokens)):
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    token_started = time.perf_counter()
+                    logits = model(ids)
+                    next_id = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    latencies.append((time.perf_counter() - token_started) * 1000.0)
+                    ids = torch.cat([ids, next_id], dim=1)
+                    generated += 1
+        wall_s = time.perf_counter() - gen_started
+        vram_mb, vram_reason = None, None
+        if device.type == "cuda":
+            vram_mb = float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
+        else:
+            vram_reason = (
+                "VRAM is only measurable on a CUDA device; this measurement ran on cpu"
+            )
+        record.update(
+            {
+                "status": "MEASURED",
+                "generated_tokens": generated,
+                "wall_s": wall_s,
+                "inference_tok_s": (generated / wall_s) if wall_s > 0 else None,
+                "inference_p99_ms": _p99_nearest_rank(latencies),
+                "vram_mb": vram_mb,
+                "vram_mb_reason": vram_reason,
+                "params": int(sum(param.numel() for param in model.parameters())),
+                "build_s": gen_started - started,
+            }
+        )
+    except Exception as exc:  # noqa: BLE001 - one arm must not lose the others' numbers
+        record["error"] = f"{type(exc).__name__}: {exc}"
+        record["build_s"] = time.perf_counter() - started
+    return record
+
+
+def measure_inference(settings: BakeoffSettings | None = None) -> dict:
+    """Measure the MX150 inference floor: no training, no token budget.
+
+    Builds ``ArmModel`` from :func:`base_config` for every selected arm on cuda
+    when available else cpu, runs a fixed greedy decode loop with NO cache
+    (``decode_mode: "naive_no_cache"``), and records tok/s, per-token p99 and
+    peak VRAM. The artefact is written to ``settings.out`` (default
+    ``results/bakeoff_mx150.json`` via the CLI) and fed back into the normal
+    run with ``--mx150-results``.
+    """
+    settings = DEFAULT if settings is None else settings
+    settings.validate()
+    torch = _torch_or_raise("--measure-inference")
+    base = base_config(settings)
+    label, device_name, device_type = measured_device()
+    arms = {
+        arm: measure_arm_inference(arm, base, settings) for arm in settings.arms
+    }
+    artifact = {
+        "tool": "run_bakeoff",
+        "mode": "measure_inference",
+        "date": _timestamp(),
+        "host": platform.node(),
+        "device": label,
+        "device_name": device_name,
+        "device_type": device_type,
+        "requested_device": settings.device,
+        "config": {
+            "arms": list(settings.arms),
+            "labels": {arm: ARM_LABELS.get(arm, arm) for arm in settings.arms},
+            "d_model": int(settings.d_model),
+            "n_layers": int(settings.n_layers),
+            "d_ff": int(settings.d_ff),
+            "window": int(settings.window),
+            "chunk": int(settings.chunk),
+            "vocab": settings.vocab,
+            "n_heads": int(settings.n_heads),
+            "seq_len": int(settings.seq_len),
+            "decode_mode": DECODE_MODE,
+            "prompt_len": int(settings.inference_prompt_len),
+            "gen_tokens": int(settings.inference_gen_tokens),
+            "repeats": int(settings.inference_repeats),
+            "prompt_seed": int(settings.inference_prompt_seed),
+            "precision": "fp32",
+            "torch": getattr(torch, "__version__", None),
+        },
+        "provenance": {
+            "git_sha": git_sha(),
+            "platform": platform.platform(),
+            "python": platform.python_version(),
+        },
+        "note": (
+            "naive no-cache greedy decode: inference_tok_s = generated tokens / "
+            "generation wall; inference_p99_ms = nearest-rank per-token latency; "
+            "vram_mb = torch.cuda.max_memory_allocated (None with a reason on cpu)"
+        ),
+        "arms": arms,
+    }
+    if settings.write:
+        write_artifact(artifact, settings.out)
+    return artifact
+
+
+# ---------------------------------------------------------------------------
+# --mx150-results: inject the measured floor before decide()
+# ---------------------------------------------------------------------------
+def load_mx150_results(path) -> dict:
+    """Load and validate a ``--measure-inference`` artefact for injection.
+
+    Rejects a file whose ``device`` is not ``"mx150"`` (a T4/cpu measurement
+    must never satisfy the MX150 floor) and one with unknown arm names. An arm
+    that is absent, failed, or has a missing/non-positive required field is
+    returned as unusable with a reason - it stays PENDING, never passes.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"MX150 results file does not exist: {path}")
+    payload_bytes = path.read_bytes()
+    try:
+        payload = json.loads(payload_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"MX150 results file {path} is not valid JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"MX150 results file {path} must contain a JSON object")
+    device = payload.get("device")
+    if str(device).lower() != MX150_DEVICE_LABEL:
+        raise ValueError(
+            f"MX150 results file {path} records device {device!r}; only a "
+            f"device {MX150_DEVICE_LABEL!r} measurement may satisfy the MX150 "
+            "floor (a t4/cpu measurement must never do so)"
+        )
+    file_arms = payload.get("arms")
+    if not isinstance(file_arms, dict) or not file_arms:
+        raise ValueError(f"MX150 results file {path} has no 'arms' object")
+    unknown = sorted(str(arm) for arm in file_arms if str(arm) not in BAKEOFF_ARMS)
+    if unknown:
+        raise ValueError(
+            f"MX150 results file {path} has unknown arm(s) {unknown}; "
+            f"known arms: {BAKEOFF_ARMS}"
+        )
+    usable: dict[str, dict] = {}
+    unusable: dict[str, str] = {}
+    for arm, record in file_arms.items():
+        arm = str(arm)
+        if not isinstance(record, dict):
+            unusable[arm] = "the arm record is not a JSON object"
+            continue
+        status = record.get("status")
+        if status not in (None, "MEASURED") or record.get("error"):
+            detail = f"the file records status {status!r}"
+            if record.get("error"):
+                detail += f" ({record['error']})"
+            unusable[arm] = detail
+            continue
+        values: dict[str, float] = {}
+        problems: list[str] = []
+        for field in MX150_FIELDS:
+            value = record.get(field)
+            if value is None:
+                problems.append(f"{field} is missing")
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                problems.append(f"{field} is not a number ({value!r})")
+                continue
+            number = float(value)
+            if not math.isfinite(number) or number <= 0:
+                problems.append(f"{field} must be finite and > 0 (got {value!r})")
+                continue
+            values[field] = number
+        if problems:
+            unusable[arm] = "; ".join(problems)
+        else:
+            usable[arm] = values
+    return {
+        "path": str(path.resolve()),
+        "sha256": hashlib.sha256(payload_bytes).hexdigest(),
+        "host": payload.get("host"),
+        "device": payload.get("device"),
+        "date": payload.get("date"),
+        "mode": payload.get("mode"),
+        "arms_in_file": sorted(str(arm) for arm in file_arms),
+        "arms_usable": sorted(usable),
+        "arms_unusable": unusable,
+        "values": usable,
+    }
+
+
+def apply_mx150_results(screening: dict[str, dict], loaded: dict) -> dict:
+    """Inject the three MX150 fields into normalized entries before ``decide()``.
+
+    An arm absent from the file (or unusable in it) keeps PENDING MX150 fields
+    with a reason naming the file - it can never silently pass. Returns the
+    artefact's provenance block (path, sha256, host, device, date, coverage).
+    """
+    injected: list[str] = []
+    pending: list[str] = []
+    for arm, entry in screening.items():
+        values = loaded["values"].get(arm)
+        if values is None:
+            pending.append(arm)
+            reason = loaded["arms_unusable"].get(arm) or (
+                f"arm {arm!r} is absent from {loaded['path']}"
+            )
+            for field in MX150_FIELDS:
+                if entry[field]["status"] == "PENDING":
+                    entry[field]["reason"] = (
+                        f"MX150 results file unusable for this arm: {reason}"
+                    )
+            continue
+        for field in MX150_FIELDS:
+            entry[field] = _metric(values[field])
+        injected.append(arm)
+    return {
+        "path": loaded["path"],
+        "sha256": loaded["sha256"],
+        "host": loaded["host"],
+        "device": loaded["device"],
+        "date": loaded["date"],
+        "mode": loaded["mode"],
+        "arms_in_file": loaded["arms_in_file"],
+        "arms_injected": injected,
+        "arms_pending": pending,
+        "arms_unusable": loaded["arms_unusable"],
+        "seed2_rerun_injected": None,
+        "note": (
+            "MX150 fields are injected into the screening entries before "
+            "decide(); the same arm-level values apply to a seed-2 rerun"
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
 # matching (tokens/bytes)
 # ---------------------------------------------------------------------------
 def matching_report(entries: dict[str, dict]) -> dict:
@@ -975,12 +1502,22 @@ def base_config(settings: BakeoffSettings) -> PretrainConfig:
     """The shared PretrainConfig every arm is derived from (matched shape)."""
     return PretrainConfig(
         arm=settings.arms[0],
+        d_model=settings.d_model,
+        n_layers=settings.n_layers,
+        d_ff=settings.d_ff,
+        window=settings.window,
+        chunk=settings.chunk,
+        vocab=settings.vocab,
         batch_size=settings.batch_size,
         seq_len=settings.seq_len,
         seed=settings.screening_seed,
         sync=settings.sync,
         out_dir=settings.run_dir,
-        extras={"device": settings.device, "bakeoff": True},
+        extras={
+            "device": settings.device,
+            "bakeoff": True,
+            "n_heads": settings.n_heads,
+        },
     )
 
 
@@ -1000,6 +1537,11 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
     tokens_per_step = settings.tokens_per_step
     matched_steps = max(1, int(settings.tokens) // tokens_per_step)
     matched_tokens = matched_steps * tokens_per_step
+    # Validate the MX150 results file BEFORE any training: a t4/cpu artefact
+    # or an unknown arm must fail fast, not after the GPU-hours are spent.
+    mx150_loaded = None
+    if settings.mx150_results is not None:
+        mx150_loaded = load_mx150_results(settings.mx150_results)
 
     hook = _open_sync_hook(settings)
     try:
@@ -1028,6 +1570,13 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
                 device=settings.device,
             )
 
+        # The MX150 floor is measured on the rima host (--measure-inference)
+        # and injected here, BEFORE decide(): a T4 run never trains on the
+        # MX150, and PENDING fields never silently pass.
+        mx150 = None
+        if mx150_loaded is not None:
+            mx150 = apply_mx150_results(screening, mx150_loaded)
+
         decision = decide(
             screening,
             min_inference_tok_s=settings.min_inference_tok_s,
@@ -1051,6 +1600,13 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
                 tokens_capped=steps < matched_steps,
                 device=settings.device,
             )
+            # The MX150 floor is an arm property measured once (--measure-inference):
+            # the same injected values apply to the seed-2 rerun's constraint check,
+            # otherwise a confirmed rerun is never more than PENDING.
+            if mx150_loaded is not None and winner in mx150_loaded["values"]:
+                for field in MX150_FIELDS:
+                    entry[field] = _metric(mx150_loaded["values"][winner][field])
+                mx150["seed2_rerun_injected"] = winner
             rerun = {
                 "seed": settings.winner_seed,
                 "arm": winner,
@@ -1113,9 +1669,11 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
             "probe_steps": probes["_meta"]["probe_steps"],
             "probe_tokens_per_arm": probes["_meta"]["probe_tokens_per_arm"],
         },
+        "data": data_block(settings),
         "throughput_guard": guard,
         "screening": {"seed": settings.screening_seed, "arms": screening},
         "matching": matching,
+        "mx150_results": mx150,
         "decision": decision,
         "seed2_rerun": rerun,
         "decision_status": decision_status,
@@ -1175,12 +1733,43 @@ def format_table(artifact: dict) -> str:
     return "\n".join(lines)
 
 
+def format_inference_table(artifact: dict) -> str:
+    """Compact table of the ``--measure-inference`` artefact."""
+    header = (
+        f"{'arm':<7} {'lbl':<4} {'device':<8} {'tok/s':>10} {'p99 ms':>9} "
+        f"{'vram MB':>10} status"
+    )
+    lines = [header]
+    for arm, record in artifact["arms"].items():
+        tok_s = "-" if record["inference_tok_s"] is None else f"{record['inference_tok_s']:.2f}"
+        p99 = "-" if record["inference_p99_ms"] is None else f"{record['inference_p99_ms']:.2f}"
+        vram = "n/a" if record["vram_mb"] is None else f"{record['vram_mb']:.0f}"
+        lines.append(
+            f"{arm:<7} {record['label']:<4} {artifact['device']:<8} {tok_s:>10} "
+            f"{p99:>9} {vram:>10} {record['status']}"
+        )
+    if artifact["device"] != MX150_DEVICE_LABEL:
+        lines.append(
+            f"NOTE: device {artifact['device']!r} - this file cannot satisfy the "
+            "MX150 floor; measure on the rima host"
+        )
+    return "\n".join(lines)
+
+
 def format_decision(artifact: dict) -> str:
     """Decision block: rule, winner, rejected alternatives, seed-2 confirmation."""
     decision = artifact["decision"]
     guard = artifact["throughput_guard"]
     lines = ["", "=== decision (unified plan §8 Phase 2) ==="]
     lines.append(f"rule: {decision['rule']}")
+    mx150 = artifact.get("mx150_results")
+    if mx150:
+        lines.append(
+            f"MX150 fields: injected from {mx150['path']} "
+            f"(sha256 {mx150['sha256'][:12]}..., host {mx150['host']}, "
+            f"device {mx150['device']}); injected {mx150['arms_injected']}, "
+            f"still PENDING {mx150['arms_pending']}"
+        )
     if guard["status"] == "MEASURED":
         lines.append(
             f"throughput guard: cap {guard['cap_s']:.1f}s "
@@ -1229,6 +1818,44 @@ def main(argv=None) -> int:
                         help="Arm C wall-clock cap relative to the slowest other arm")
     parser.add_argument("--device", default=None,
                         help="recorded device label (cpu | t4 | mx150)")
+    parser.add_argument(
+        "--data",
+        action="extend",
+        nargs="+",
+        default=None,
+        metavar="PATH",
+        help="corpus path(s); a directory expands to its sorted file list",
+    )
+    parser.add_argument(
+        "--measure-inference",
+        action="store_true",
+        help="naive no-cache greedy decode of every selected arm (no training)",
+    )
+    parser.add_argument(
+        "--gen-tokens",
+        type=int,
+        default=None,
+        help="tokens to generate per repeat in --measure-inference mode",
+    )
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        default=None,
+        help="repeat count in --measure-inference mode",
+    )
+    parser.add_argument(
+        "--prompt-len",
+        type=int,
+        default=None,
+        help="fixed random prompt length in --measure-inference mode",
+    )
+    parser.add_argument(
+        "--mx150-results",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="measure-inference artefact (device mx150) to inject before decide()",
+    )
     parser.add_argument("--sync", action="store_true", help="mirror checkpoints to HuggingFace")
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--json", action="store_true", help="also print the full JSON")
@@ -1237,6 +1864,38 @@ def main(argv=None) -> int:
 
     settings = QUICK if args.quick else DEFAULT
     overrides: dict = {}
+
+    if args.measure_inference:
+        # No training, no token budget: measure the inference floor only.
+        if args.data:
+            parser.error("--data is not used with --measure-inference (no training)")
+        if args.mx150_results is not None:
+            parser.error("--mx150-results is not used with --measure-inference")
+        if args.arms:
+            overrides["arms"] = tuple(args.arms)
+        if args.device:
+            overrides["device"] = args.device
+        if args.gen_tokens is not None:
+            overrides["inference_gen_tokens"] = args.gen_tokens
+        if args.repeats is not None:
+            overrides["inference_repeats"] = args.repeats
+        if args.prompt_len is not None:
+            overrides["inference_prompt_len"] = args.prompt_len
+        overrides["out"] = args.out if args.out is not None else DEFAULT_MX150_OUT
+        if args.no_write:
+            overrides["write"] = False
+        settings = replace(settings, **overrides)
+        artifact = measure_inference(settings)
+        print(format_inference_table(artifact))
+        if args.json:
+            print(json.dumps(_jsonable(artifact), indent=2))
+        if settings.write:
+            print(f"\nwrote {settings.out}")
+        all_measured = all(
+            record["status"] == "MEASURED" for record in artifact["arms"].values()
+        )
+        return 0 if all_measured else 2
+
     if args.tokens is not None:
         overrides["tokens"] = args.tokens
     if args.arms:
@@ -1249,6 +1908,17 @@ def main(argv=None) -> int:
         overrides["cap_ratio"] = args.cap_ratio
     if args.device:
         overrides["device"] = args.device
+    if args.data:
+        try:
+            files, provenance = resolve_data(args.data)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        overrides["data"] = files
+        overrides["data_provenance"] = provenance
+    if args.mx150_results is not None:
+        if not args.mx150_results.is_file():
+            parser.error(f"--mx150-results file does not exist: {args.mx150_results}")
+        overrides["mx150_results"] = args.mx150_results
     if args.sync:
         overrides["sync"] = True
     if args.out is not None:

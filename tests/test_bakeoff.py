@@ -16,6 +16,7 @@ Covered:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sys
@@ -521,3 +522,475 @@ def test_failed_arm_is_recorded_not_crashing(monkeypatch):
     assert artifact["throughput_guard"]["triggered"] is None
     # the other arms still produced a decision
     assert artifact["decision"]["winner"] == "hybrid"
+
+
+# ---------------------------------------------------------------------------
+# --data: sorted deterministic directory expansion + provenance
+# ---------------------------------------------------------------------------
+def _write_corpus(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "b.txt").write_bytes(b"bravo-bytes")
+    (root / "a.txt").write_bytes(b"alpha")
+    (root / "sub").mkdir()
+    (root / "sub" / "c.txt").write_bytes(b"charlie")
+    total = len(b"alpha") + len(b"bravo-bytes") + len(b"charlie")
+    manifest = {
+        "name": "corpus-sample",
+        "seed": 0,
+        "total_bytes": total,
+        "files": {"a.txt": "x", "b.txt": "y", "sub/c.txt": "z"},
+    }
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return root
+
+
+def test_resolve_data_directory_is_sorted_deterministic_with_provenance(tmp_path):
+    root = _write_corpus((tmp_path / "wave2_sample").resolve())
+    files, prov = bakeoff.resolve_data([root])
+
+    relative = [path.relative_to(root).as_posix() for path in files]
+    assert relative == ["a.txt", "b.txt", "sub/c.txt"]
+    assert all(path.is_absolute() for path in files)
+    assert prov["status"] == "RESOLVED"
+    assert prov["n_files"] == 3
+    assert prov["files"] == [str(path) for path in files]
+    assert prov["total_bytes"] == len(b"alpha") + len(b"bravo-bytes") + len(b"charlie")
+    # manifest.json is metadata: excluded from training, its sha256 recorded
+    manifest_path = root / "manifest.json"
+    assert prov["excluded"] == [str(manifest_path)]
+    assert all(path.name != "manifest.json" for path in files)
+    assert len(prov["manifests"]) == 1
+    manifest = prov["manifests"][0]
+    expected_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    assert manifest["path"] == str(manifest_path)
+    assert manifest["sha256"] == expected_sha
+    assert prov["manifest_sha256"] == expected_sha
+    assert manifest["matches_expanded_files"] is True
+    assert manifest["declared_total_bytes"] == prov["total_bytes"]
+
+    # same input -> same list and provenance, every time
+    files_again, prov_again = bakeoff.resolve_data([root])
+    assert files_again == files
+    assert prov_again == prov
+
+    # a single file is taken as-is
+    single, single_prov = bakeoff.resolve_data(root / "a.txt")
+    assert single == [root / "a.txt"]
+    assert single_prov["total_bytes"] == len(b"alpha")
+    assert single_prov["manifests"] == []
+    assert single_prov["manifest_sha256"] is None
+
+
+def test_resolve_data_rejects_missing_empty_and_manifest_only(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        bakeoff.resolve_data(tmp_path / "does_not_exist")
+
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+    with pytest.raises(ValueError, match="no files"):
+        bakeoff.resolve_data(empty_dir)
+
+    manifest_only = tmp_path / "manifest_only"
+    manifest_only.mkdir()
+    (manifest_only / "manifest.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="no files"):
+        bakeoff.resolve_data(manifest_only)
+
+    zero = tmp_path / "zero.bin"
+    zero.write_bytes(b"")
+    with pytest.raises(ValueError, match="empty"):
+        bakeoff.resolve_data(zero)
+
+    with pytest.raises(ValueError):
+        bakeoff.resolve_data([])
+
+
+def test_run_bakeoff_records_data_provenance_and_passes_files_through(
+    monkeypatch, tmp_path
+):
+    root = _write_corpus((tmp_path / "corpus").resolve())
+    files, prov = bakeoff.resolve_data([root])
+    received = []
+
+    def fake_train_arm(cfg, data, sync_hook=None):
+        received.append(data)
+        bpb = {"window": 1.30, "hybrid": 1.10, "tmt0": 1.20}[cfg.arm]
+        return _raw(cfg.arm, bpb)
+
+    monkeypatch.setattr(pretrain, "train_arm", fake_train_arm)
+    out = tmp_path / "bakeoff.json"
+    artifact = bakeoff.run_bakeoff(
+        _settings(data=files, data_provenance=prov, out=out, write=True)
+    )
+    loaded = json.loads(out.read_text(encoding="utf-8"))
+
+    assert loaded["data"]["status"] == "RESOLVED"
+    assert loaded["data"]["files"] == prov["files"]
+    assert loaded["data"]["total_bytes"] == prov["total_bytes"]
+    manifest = loaded["data"]["manifests"][0]
+    assert manifest["sha256"] == hashlib.sha256(
+        (root / "manifest.json").read_bytes()
+    ).hexdigest()
+    assert artifact["data"]["files"] == prov["files"]
+    # the opaque payload train_arm receives is exactly the resolved file list
+    assert received and all(data == files for data in received)
+
+
+def test_cli_data_flag_resolves_and_writes_provenance(monkeypatch, tmp_path):
+    root = _write_corpus((tmp_path / "corpus").resolve())
+    _install_fake(
+        monkeypatch,
+        {
+            "window": _raw("window", 1.30),
+            "hybrid": _raw("hybrid", 1.10),
+            "tmt0": _raw("tmt0", 1.20),
+        },
+    )
+    out = tmp_path / "bakeoff.json"
+    rc = bakeoff.main(["--quick", "--data", str(root), "--out", str(out)])
+    assert rc == 0
+    loaded = json.loads(out.read_text(encoding="utf-8"))
+    assert loaded["data"]["status"] == "RESOLVED"
+    assert [Path(p).relative_to(root).as_posix() for p in loaded["data"]["files"]] == [
+        "a.txt",
+        "b.txt",
+        "sub/c.txt",
+    ]
+    assert loaded["data"]["manifests"][0]["sha256"] == hashlib.sha256(
+        (root / "manifest.json").read_bytes()
+    ).hexdigest()
+
+
+def test_cli_data_missing_path_is_a_clean_error(monkeypatch, tmp_path):
+    with pytest.raises(SystemExit) as excinfo:
+        bakeoff.main(
+            ["--quick", "--data", str(tmp_path / "missing"), "--no-write"]
+        )
+    assert excinfo.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# --measure-inference: the MX150 floor without training
+# ---------------------------------------------------------------------------
+def _tiny_settings(**overrides):
+    defaults = dict(
+        arms=bakeoff.BAKEOFF_ARMS,
+        d_model=32,
+        n_layers=2,
+        d_ff=64,
+        window=8,
+        chunk=8,
+        n_heads=4,
+        seq_len=16,
+        inference_prompt_len=4,
+        inference_gen_tokens=3,
+        inference_repeats=1,
+        inference_prompt_seed=7,
+    )
+    defaults.update(overrides)
+    return _settings(**defaults)
+
+
+def test_measure_inference_tiny_cpu_reports_floor_without_training(monkeypatch):
+    def _no_training(*args, **kwargs):
+        raise AssertionError("train_arm must not run in --measure-inference mode")
+
+    monkeypatch.setattr(pretrain, "train_arm", _no_training)
+    artifact = bakeoff.measure_inference(_tiny_settings())
+
+    assert artifact["tool"] == "run_bakeoff"
+    assert artifact["mode"] == "measure_inference"
+    # CPU-only gate: the offline CPU torch has no CUDA device.
+    assert artifact["device"] == "cpu"
+    assert artifact["device_type"] == "cpu"
+    assert artifact["host"]
+    assert artifact["date"]
+    config = artifact["config"]
+    assert config["decode_mode"] == bakeoff.DECODE_MODE == "naive_no_cache"
+    assert config["prompt_len"] == 4
+    assert config["gen_tokens"] == 3
+    assert config["repeats"] == 1
+    assert config["prompt_seed"] == 7
+    assert config["d_model"] == 32
+    assert config["n_layers"] == 2
+    assert config["vocab"] == "byte"
+
+    for arm in bakeoff.BAKEOFF_ARMS:
+        record = artifact["arms"][arm]
+        assert record["status"] == "MEASURED", record
+        assert record["decode_mode"] == "naive_no_cache"
+        assert record["generated_tokens"] == 3
+        assert math.isfinite(record["inference_tok_s"])
+        assert record["inference_tok_s"] > 0
+        assert math.isfinite(record["inference_p99_ms"])
+        assert record["inference_p99_ms"] > 0
+        assert record["vram_mb"] is None
+        assert record["vram_mb_reason"]
+        assert "cpu" in record["vram_mb_reason"]
+        assert record["params"] > 0
+
+    # deterministic in structure (numbers may jitter; assert bounds, not equality)
+    again = bakeoff.measure_inference(_tiny_settings())
+    assert set(again) == set(artifact)
+    for arm in bakeoff.BAKEOFF_ARMS:
+        assert set(again["arms"][arm]) == set(artifact["arms"][arm])
+        assert again["arms"][arm]["inference_tok_s"] > 0
+        assert again["arms"][arm]["inference_p99_ms"] > 0
+        assert again["arms"][arm]["vram_mb"] is None
+
+
+def test_cli_measure_inference_dispatches_without_training(monkeypatch, tmp_path):
+    stub = {
+        "tool": "run_bakeoff",
+        "mode": "measure_inference",
+        "device": "mx150",
+        "arms": {
+            arm: {
+                "status": "MEASURED",
+                "label": bakeoff.ARM_LABELS[arm],
+                "inference_tok_s": 20.0,
+                "inference_p99_ms": 100.0,
+                "vram_mb": 1000.0,
+            }
+            for arm in bakeoff.BAKEOFF_ARMS
+        },
+    }
+    seen = {}
+
+    def fake_measure(settings):
+        seen["settings"] = settings
+        return stub
+
+    monkeypatch.setattr(bakeoff, "measure_inference", fake_measure)
+    out = tmp_path / "bakeoff_mx150.json"
+    rc = bakeoff.main(
+        ["--measure-inference", "--arms", "window", "hybrid", "--out", str(out)]
+    )
+    assert rc == 0
+    settings = seen["settings"]
+    assert settings.arms == ("window", "hybrid")
+    assert settings.out == out
+    assert settings.write is True
+
+    # default out for the mode is results/bakeoff_mx150.json
+    seen.clear()
+    rc = bakeoff.main(["--measure-inference", "--no-write"])
+    assert rc == 0
+    assert seen["settings"].out == bakeoff.DEFAULT_MX150_OUT
+    assert seen["settings"].write is False
+
+    # --data has no meaning in this mode and is refused, not silently ignored
+    with pytest.raises(SystemExit) as excinfo:
+        bakeoff.main(["--measure-inference", "--data", "x", "--no-write"])
+    assert excinfo.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# --mx150-results: inject the floor before decide()
+# ---------------------------------------------------------------------------
+def _mx_record(tok_s: float = 20.0, p99: float = 100.0, vram: float = 1500.0) -> dict:
+    return {
+        "status": "MEASURED",
+        "arm": "x",
+        "error": None,
+        "decode_mode": bakeoff.DECODE_MODE,
+        "inference_tok_s": tok_s,
+        "inference_p99_ms": p99,
+        "vram_mb": vram,
+    }
+
+
+def _write_mx150(
+    path: Path,
+    *,
+    device: str = "mx150",
+    arms: dict | None = None,
+    host: str = "rima",
+    date: str = "2026-12-17T00:00:00Z",
+) -> Path:
+    if arms is None:
+        arms = {arm: _mx_record() for arm in bakeoff.BAKEOFF_ARMS}
+    payload = {
+        "tool": "run_bakeoff",
+        "mode": "measure_inference",
+        "date": date,
+        "host": host,
+        "device": device,
+        "config": {"arms": sorted(arms), "decode_mode": bakeoff.DECODE_MODE},
+        "arms": arms,
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _install_fake_without_mx150(monkeypatch, **bpb_overrides) -> None:
+    bpb = {"window": 1.30, "hybrid": 1.10, "tmt0": 1.20}
+    bpb.update(bpb_overrides)
+    _install_fake(
+        monkeypatch,
+        {
+            arm: _raw(arm, value, include_mx150=False)
+            for arm, value in bpb.items()
+        },
+    )
+
+
+def test_mx150_results_injected_before_decide_and_provenance_recorded(
+    monkeypatch, tmp_path
+):
+    _install_fake_without_mx150(monkeypatch)
+    mx_path = _write_mx150(tmp_path / "bakeoff_mx150.json")
+    out = tmp_path / "bakeoff.json"
+    artifact = bakeoff.run_bakeoff(
+        _settings(mx150_results=mx_path, out=out, write=True)
+    )
+    loaded = json.loads(out.read_text(encoding="utf-8"))
+
+    for arm in bakeoff.BAKEOFF_ARMS:
+        entry = loaded["screening"]["arms"][arm]
+        for name in bakeoff.MX150_FIELDS:
+            assert entry[name]["status"] == "MEASURED"
+            assert entry[name]["reason"] is None
+        assert entry["inference_tok_s"]["value"] == pytest.approx(20.0)
+        assert entry["inference_p99_ms"]["value"] == pytest.approx(100.0)
+        assert entry["vram_mb"]["value"] == pytest.approx(1500.0)
+
+    # an otherwise-ineligible (PENDING floor) best-bpb arm is now eligible
+    assert loaded["decision"]["status"] == "DECIDED"
+    assert loaded["decision"]["winner"] == "hybrid"
+    assert loaded["decision"]["status"] == artifact["decision"]["status"]
+    # the seed-2 rerun carries the same arm-level floor and confirms -> LOCKED
+    assert loaded["seed2_rerun"]["arm"] == "hybrid"
+    assert loaded["seed2_rerun"]["confirmation"]["status"] == "CONFIRMED"
+    assert loaded["decision_status"] == "LOCKED"
+
+    prov = loaded["mx150_results"]
+    assert prov["path"] == str(mx_path.resolve())
+    assert prov["sha256"] == hashlib.sha256(mx_path.read_bytes()).hexdigest()
+    assert prov["host"] == "rima"
+    assert prov["device"] == "mx150"
+    assert prov["date"] == "2026-12-17T00:00:00Z"
+    assert prov["arms_injected"] == list(bakeoff.BAKEOFF_ARMS)
+    assert prov["arms_pending"] == []
+    assert prov["seed2_rerun_injected"] == "hybrid"
+
+
+def test_mx150_results_arm_absent_from_file_stays_pending(monkeypatch, tmp_path):
+    _install_fake_without_mx150(monkeypatch)
+    arms = {arm: _mx_record() for arm in ("window", "tmt0")}  # hybrid missing
+    mx_path = _write_mx150(tmp_path / "mx.json", arms=arms)
+    artifact = bakeoff.run_bakeoff(_settings(mx150_results=mx_path))
+
+    screening = artifact["screening"]["arms"]
+    for name in bakeoff.MX150_FIELDS:
+        assert screening["hybrid"][name]["status"] == "PENDING"
+        assert screening["hybrid"][name]["value"] is None
+        assert "absent" in screening["hybrid"][name]["reason"]
+    # a still-PENDING field keeps the exact rima command to measure it
+    assert "--measure-inference" in screening["hybrid"]["inference_tok_s"]["command"]
+    assert screening["window"]["inference_tok_s"]["status"] == "MEASURED"
+    # the best-bpb arm cannot win on a PENDING floor: never silently pass
+    assert "hybrid" not in artifact["decision"]["eligible"]
+    assert "PENDING" in artifact["decision"]["rejected"]["hybrid"]["why_not_winner"]
+    assert artifact["decision"]["winner"] == "tmt0"
+    assert artifact["mx150_results"]["arms_pending"] == ["hybrid"]
+    assert artifact["mx150_results"]["arms_injected"] == ["window", "tmt0"]
+    assert artifact["mx150_results"]["seed2_rerun_injected"] == "tmt0"
+
+
+def test_mx150_results_below_floor_gives_10_tok_s_ineligible(monkeypatch, tmp_path):
+    _install_fake_without_mx150(monkeypatch)
+    arms = {
+        "window": _mx_record(tok_s=10.0),
+        "hybrid": _mx_record(tok_s=20.0),
+        "tmt0": _mx_record(tok_s=20.0),
+    }
+    mx_path = _write_mx150(tmp_path / "mx.json", arms=arms)
+    artifact = bakeoff.run_bakeoff(_settings(mx150_results=mx_path))
+
+    entry = artifact["screening"]["arms"]["window"]
+    assert entry["inference_tok_s"]["value"] == pytest.approx(10.0)
+    rejected = artifact["decision"]["rejected"]["window"]
+    assert rejected["eligible"] is False
+    assert "floor" in rejected["why_not_winner"]
+    assert "10 tok/s" in rejected["why_not_winner"]
+    assert artifact["decision"]["winner"] == "hybrid"
+
+
+def test_mx150_results_above_p99_cap_gives_300_ms_ineligible(monkeypatch, tmp_path):
+    _install_fake_without_mx150(monkeypatch)
+    arms = {
+        "window": _mx_record(),
+        "hybrid": _mx_record(p99=300.0),
+        "tmt0": _mx_record(),
+    }
+    mx_path = _write_mx150(tmp_path / "mx.json", arms=arms)
+    artifact = bakeoff.run_bakeoff(_settings(mx150_results=mx_path))
+
+    entry = artifact["screening"]["arms"]["hybrid"]
+    assert entry["inference_p99_ms"]["value"] == pytest.approx(300.0)
+    rejected = artifact["decision"]["rejected"]["hybrid"]
+    assert rejected["eligible"] is False
+    assert "p99" in rejected["why_not_winner"]
+    # hybrid is capped out; tmt0 (1.20) has the best eligible bpb vs window (1.30)
+    assert artifact["decision"]["winner"] == "tmt0"
+
+
+@pytest.mark.parametrize("device", ["t4", "cpu"])
+def test_mx150_results_file_from_non_mx150_device_is_rejected(tmp_path, device):
+    path = _write_mx150(tmp_path / f"mx_{device}.json", device=device)
+    with pytest.raises(ValueError, match="mx150"):
+        bakeoff.load_mx150_results(path)
+
+
+def test_run_bakeoff_rejects_t4_mx150_results_file(monkeypatch, tmp_path):
+    def _no_training(*args, **kwargs):
+        raise AssertionError("a rejected MX150 file must fail before training")
+
+    monkeypatch.setattr(pretrain, "train_arm", _no_training)
+    path = _write_mx150(tmp_path / "mx_t4.json", device="t4")
+    with pytest.raises(ValueError, match="device"):
+        bakeoff.run_bakeoff(_settings(mx150_results=path))
+
+
+def test_mx150_results_unknown_arm_is_rejected(tmp_path):
+    arms = {
+        "window": _mx_record(),
+        "fla_triton": _mx_record(),
+    }
+    path = _write_mx150(tmp_path / "mx.json", arms=arms)
+    with pytest.raises(ValueError, match="unknown arm"):
+        bakeoff.load_mx150_results(path)
+
+
+def test_mx150_results_unusable_arm_stays_pending(monkeypatch, tmp_path):
+    failed = _mx_record()
+    failed.update({"status": "FAILED", "error": "RuntimeError: no cuda"})
+    partial = _mx_record()
+    partial["inference_tok_s"] = None
+    arms = {"window": failed, "hybrid": partial, "tmt0": _mx_record()}
+    path = _write_mx150(tmp_path / "mx.json", arms=arms)
+    loaded = bakeoff.load_mx150_results(path)
+
+    assert loaded["arms_usable"] == ["tmt0"]
+    assert "FAILED" in loaded["arms_unusable"]["window"]
+    assert "inference_tok_s is missing" in loaded["arms_unusable"]["hybrid"]
+    assert loaded["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+    # and through the merge: the unusable arms stay PENDING, never pass
+    _install_fake_without_mx150(monkeypatch)
+    artifact = bakeoff.run_bakeoff(_settings(mx150_results=path))
+    screening = artifact["screening"]["arms"]
+    assert screening["window"]["inference_tok_s"]["status"] == "PENDING"
+    assert "unusable" in screening["window"]["inference_tok_s"]["reason"]
+    assert screening["hybrid"]["inference_p99_ms"]["status"] == "PENDING"
+    assert screening["tmt0"]["inference_tok_s"]["status"] == "MEASURED"
+    assert artifact["decision"]["winner"] == "tmt0"
+    assert artifact["mx150_results"]["arms_pending"] == ["window", "hybrid"]
+
+
+def test_mx150_command_points_at_measure_inference_mode():
+    command = bakeoff.mx150_command()
+    assert "--measure-inference" in command
+    assert "results/bakeoff_mx150.json" in command
+    assert "ssh" in command
