@@ -1,0 +1,30 @@
+# Data & artefacts (never commit corpora, checkpoints, weights)
+data/
+runs/
+checkpoints/
+results/*.json
+!results/.gitkeep
+*.npz
+*.pt
+*.ckpt
+*.safetensors
+
+# Secrets (tokens via env / secret files only)
+.env
+.env.*
+secrets/
+*.key
+*.pem
+hf_token*
+
+# Virtualenv
+.venv/
+
+# Caches / build
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
