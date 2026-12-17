@@ -16,6 +16,7 @@ import json
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,6 +26,10 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import run_1a_tracer as harness  # noqa: E402
+from tmt3.data.synthetic import RecallQuery  # noqa: E402
+from tmt3.formats.lifelog import SlotRecord  # noqa: E402
+from tmt3.store.embedding import HashingEmbedder  # noqa: E402
+from tmt3.store.slot_store import SlotStore  # noqa: E402
 from tmt3.train import tracer  # noqa: E402
 
 requires_torch = pytest.mark.skipif(
@@ -308,6 +313,83 @@ def test_shared_pipeline_matches_run_trace(monkeypatch):
     assert row["end_to_end_recall"]["per_seed"]["0"] == reference.end_to_end_recall
     assert row["no_store_recall"]["per_seed"]["0"] == reference.no_store_recall
     assert row["raw_lexical_recall"]["per_seed"]["0"] == reference.raw_lexical_recall
+
+
+# ---------------------------------------------------------------------------
+# window budgeting on the harness path
+# ---------------------------------------------------------------------------
+def test_select_embedder_defaults_and_rejects_unknown():
+    assert isinstance(harness.select_embedder("hashing"), harness.HashingEmbedder)
+    with pytest.raises(ValueError, match="unknown embedder"):
+        harness.select_embedder("bogus")
+
+
+def test_select_embedder_minilm_is_locked_or_a_clean_torch_error():
+    if tracer.torch is None:
+        with pytest.raises(RuntimeError, match="torch"):
+            harness.select_embedder("minilm")
+    else:
+        embedder = harness.select_embedder("minilm")
+        assert embedder.encoder_version_hash.startswith("minilm:")
+        assert embedder.dim == 384
+
+
+def test_measure_cell_budgets_long_slots_to_the_core_window():
+    embedder = HashingEmbedder()
+    payloads = ["G-0000: " + "gold " * 24] + [f"F-{i}: " + "filler " * 24 for i in range(3)]
+    store = SlotStore()
+    records = []
+    for i, text in enumerate(payloads):
+        record = SlotRecord(
+            slot_id=i,
+            episode_id=f"ep-{i}",
+            chunk_idx=0,
+            key_vector=embedder.encode(text),
+            payload_raw_text=text,
+            provenance={"source": "stream:fact", "stream_hash": "h", "step": i},
+            trust_tier="T1",
+            role="external",
+            created_at_step=i,
+            encoder_version_hash=embedder.encoder_version_hash,
+        )
+        store.append(record)
+        records.append(record)
+    seen = []
+
+    class StubCore:
+        config = {"max_len": 320}
+        n_params = 1
+
+        def answers(self, context, continuation):
+            seen.append(context)
+            return False
+
+    query = RecallQuery(step=10, fact_id="G-0000", gold_text=payloads[0], lag=1)
+    pipeline = SimpleNamespace(
+        seed=0,
+        slot_tokens=64,
+        embedder=embedder,
+        core=StubCore(),
+        store=store,
+        wake=SimpleNamespace(
+            written=records,
+            fact_slots={"G-0000": [0]},
+            n_facts=1,
+            n_distractors=3,
+            probe_skipped=0,
+            query_outputs=[],
+        ),
+        sleep={},
+        stream_hash="h",
+        queries=[query],
+        dropped_queries=0,
+    )
+    result = harness.measure_cell(pipeline, "bm25", 4, {1: 0.0, 4: 1.0, 8: 1.0})
+    assert result.notes["window_bytes"] == 320
+    assert result.notes["prepended_slots_total"] == 1
+    assert result.notes["dropped_slots_total"] == 3
+    assert payloads[0] in seen[0], "gold (rank 1) is kept"
+    assert all(filler not in seen[0] for filler in payloads[1:]), "dropped slots are whole"
 
 
 # ---------------------------------------------------------------------------

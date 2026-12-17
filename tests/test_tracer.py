@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 from tmt3.data.synthetic import RecallQuery, StreamItem, generate_stream
-from tmt3.formats.lifelog import count_core_tokens
+from tmt3.formats.lifelog import SlotRecord, count_core_tokens
 from tmt3.store.read_path import PackedContext
 from tmt3.store.slot_store import RetrievedSlot
 from tmt3.train import tracer
@@ -65,6 +65,9 @@ class FakeSlotStore:
         stored = replace(record, slot_id=len(self.records))
         self.records.append(stored)
         return stored.slot_id
+
+    def get_record(self, slot_id):
+        return self.records[int(slot_id)]
 
     def _retrievable(self, record) -> bool:
         return (
@@ -314,6 +317,88 @@ def test_raw_lexical_control_is_computed(wake):
 
 
 # ---------------------------------------------------------------------------
+# multi-slot window budgeting: keep whole high-ranked slots, drop whole
+# low-ranked ones - never cut a slot mid-way
+# ---------------------------------------------------------------------------
+def _store_with_payloads(embedder, payloads):
+    store = FakeSlotStore()
+    for i, text in enumerate(payloads):
+        store.append(SlotRecord(
+            slot_id=0,
+            episode_id=f"ep-{i}",
+            chunk_idx=0,
+            key_vector=embedder.encode(text),
+            payload_raw_text=text,
+            provenance={"source": "stream:fact", "stream_hash": "h", "step": i},
+            trust_tier="T1",
+            role="external",
+            created_at_step=i,
+            encoder_version_hash=embedder.encoder_version_hash,
+        ))
+    return store
+
+
+def _long_packed_case():
+    embedder = FakeEmbedder()
+    gold = "G-0000: " + "gold " * 24      # 128 B, the highest-ranked slot
+    fillers = [f"F-{i}: " + "filler " * 24 for i in range(2)]
+    payloads = [gold, *fillers]
+    store = _store_with_payloads(embedder, payloads)
+    packed = PackedContext(
+        text="\n".join(payloads) + "\nG-0000", slots=[0, 1, 2], n_tokens=0, arm="dense")
+    tail = "G-0000" + tracer.QUERY_PROMPT.format(fact_id="G-0000")
+    return store, packed, tail, gold, fillers
+
+
+def test_window_budget_keeps_highest_ranked_slots_whole():
+    store, packed, tail, gold, fillers = _long_packed_case()
+    context, kept, dropped = tracer.fit_context_to_window(
+        store, packed, tail=tail, max_len=320, reserve=len(gold.encode("utf-8")))
+    assert kept == [0], "the rank-1 slot fits, the lower-ranked ones must not be forced in"
+    assert dropped == [1, 2]
+    for slot_id in kept:
+        assert store.get_record(slot_id).payload_raw_text in context
+    for slot_id in dropped:
+        assert store.get_record(slot_id).payload_raw_text not in context
+    for filler in fillers:
+        assert filler not in context, "no partial slot: a dropped slot leaves no fragment"
+    assert len(context.encode("utf-8")) + len(gold.encode("utf-8")) <= 320
+
+
+def test_gold_first_slot_would_be_truncated_by_last_n_but_survives():
+    # The pre-fix behaviour: answers() kept only the LAST room bytes of
+    # (prefix + query), so the first prepended (highest-ranked) slot fell out.
+    store, packed, tail, gold, _ = _long_packed_case()
+    old_room = 320 - len(gold.encode("utf-8"))
+    old_window = (packed.text + tail).encode("utf-8")[-old_room:]
+    assert gold.encode("utf-8") not in old_window, "the old last-N clip drops the gold slot"
+
+    context, kept, _dropped = tracer.fit_context_to_window(
+        store, packed, tail=tail, max_len=320, reserve=len(gold.encode("utf-8")))
+    assert kept and kept[0] == 0
+    assert gold in context, "the budgeted context keeps the gold slot"
+
+
+def test_window_budget_raises_when_prompt_and_answer_cannot_fit():
+    store, packed, _tail, _gold, _fillers = _long_packed_case()
+    with pytest.raises(ValueError, match="does not fit"):
+        tracer.fit_context_to_window(store, packed, tail="x" * 400, max_len=320)
+
+
+def test_copy_example_budget_never_exceeds_the_core_window():
+    pool = [(f"A-{i}", "w " * 60) for i in range(4)]  # ~120 B payloads
+    pool_by_id = dict(pool)
+    rng = random.Random(0)
+    for _ in range(50):
+        context, target = tracer.copy_example(pool, rng, max_slots=4, max_len=320)
+        assert target, "the target line always survives the budget"
+        assert len((context + target).encode("utf-8")) <= 320
+        for line in context.split("\n")[:-2]:  # drop the bare query id + prompt
+            cid, _, payload = line.partition(": ")
+            assert pool_by_id[cid] == payload, "a kept slot is whole, never a fragment"
+
+
+# ---------------------------------------------------------------------------
 # torch gates: the full run_trace pipeline with faked dependencies
 # ---------------------------------------------------------------------------
 @pytest.fixture(scope="module")
@@ -333,7 +418,14 @@ def traced():
         dense = tracer.run_trace(stream, arm="dense", k=4, slot_tokens=16, seed=7)
         dense_again = tracer.run_trace(stream, arm="dense", k=4, slot_tokens=16, seed=7)
         no_store = tracer.run_trace(stream, arm="no_store", k=4, slot_tokens=16, seed=7)
-    return {"dense": dense, "dense_again": dense_again, "no_store": no_store}
+        # long payloads: the 320-byte window cannot hold k=4 whole slots
+        long_stream = [
+            replace(item, text=item.text + " " + "pad " * 60)
+            for item in make_stream(n_facts=6, n_distractors=0, n_probes=0, n_queries=0)
+        ]
+        long = tracer.run_trace(long_stream, arm="dense", k=4, slot_tokens=64, seed=7)
+    return {"dense": dense, "dense_again": dense_again, "no_store": no_store,
+            "long": long}
 
 
 @requires_torch
@@ -376,6 +468,19 @@ def test_retrieval_recall_reported_separately_from_end_to_end(traced):
 def test_no_store_arm_prepends_no_slots(traced):
     assert traced["no_store"].notes["prepended_slots_total"] == 0
     assert traced["dense"].notes["prepended_slots_total"] > 0
+
+
+@requires_torch
+def test_notes_record_window_budget_and_dropped_slots(traced):
+    dense = traced["dense"]
+    assert dense.notes["window_bytes"] == tracer.TRACER_CORE_CONFIG["max_len"]
+    # short synthetic facts fit the window: nothing is dropped
+    assert dense.notes["dropped_slots_total"] == 0
+    # long payloads cannot fit k=4 whole slots: whole low-ranked slots are
+    # dropped (never cut mid-way), and the count reaches the notes
+    long = traced["long"]
+    assert long.notes["dropped_slots_total"] > 0
+    assert long.notes["prepended_slots_total"] < 4 * long.notes["n_queries"]
 
 
 @requires_torch

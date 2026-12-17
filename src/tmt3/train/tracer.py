@@ -16,6 +16,17 @@ one compressed life:
          no-store arm (no prepended slots) and raw exact-substring lookup over
          the stored payloads.
 
+Window budgeting (1a iteration 3): the core is a fixed 320-byte window, and
+every prepended context is budgeted to it BEFORE it reaches the core
+(:func:`fit_context_to_window`). The highest-ranked retrieved slots are kept
+whole, in rank order, and the lowest-ranked are dropped whole - a slot is
+never cut mid-way, because half a slot destroys its key-value integrity. The
+budget also reserves the room the gold answer needs, so the core's own
+left-clipping guard (:meth:`TinyByteCore.answers`) never fires on the eval
+path. Dropped slots are recorded in ``TraceResult.notes``. The sleep
+curriculum gets the same treatment (:func:`copy_example` with ``max_len``), so
+a long slot can never overflow the positional table.
+
 Core-copy diagnosis (1a iteration 2, after W-A5 measured retrieval@1 = 1.0 but
 end-to-end recall = 0 for every arm, even with the gold slot prepended at rank
 1). The cause was the sleep objective, not capacity or string matching:
@@ -92,6 +103,10 @@ COPY_EXAMPLES_PER_EPOCH = 64
 COPY_BATCH = 8
 COPY_LR = 1e-3
 #: Prepended-slot curriculum: (fraction of the run done, max slots in context).
+#: A heavier multi-slot schedule was measured and rejected: on the small stream
+#: it lifts k=4 off zero (2/17 at the same 64 epochs) but on the default sweep
+#: it drops bm25 k=1 end-to-end recall from 0.804 to 0.258 without making k=4
+#: answer at all - the core is capacity-limited, not curriculum-starved.
 COPY_CURRICULUM = ((0.4, 1), (0.7, 2), (1.0, 4))
 #: Bytes of model output generated per wake query (the T0 log payload).
 GENERATE_BYTES = 16
@@ -234,7 +249,13 @@ class TinyByteCore:
         return float(nll)
 
     def generate(self, prompt: str, max_new_bytes: int | None = None) -> str:
-        """Greedy byte continuation of ``prompt`` (at most ``max_new_bytes``)."""
+        """Greedy byte continuation of ``prompt`` (at most ``max_new_bytes``).
+
+        Generation continues from the most recent bytes, so a prompt longer
+        than the window keeps its tail by design. Callers that prepend
+        retrieved context must budget it to the window first
+        (:func:`fit_context_to_window`).
+        """
         max_new_bytes = GENERATE_BYTES if max_new_bytes is None else int(max_new_bytes)
         self.net.eval()
         ids = list(prompt.encode("utf-8"))
@@ -252,7 +273,9 @@ class TinyByteCore:
         """True iff greedy argmax reproduces every byte of ``continuation``.
 
         Teacher-forced (one forward pass): the context is kept whole up to the
-        window, the continuation is clipped to the remaining room.
+        window, the continuation is clipped to the remaining room. The
+        left-clip is a last-resort guard only: the eval path budgets its
+        prepended context with :func:`fit_context_to_window` so it never fires.
         """
         ctx = context.encode("utf-8")
         gold = continuation.encode("utf-8")
@@ -373,7 +396,9 @@ class TinyByteCore:
                 frac = done / total
                 max_slots = next(
                     slots for upto, slots in COPY_CURRICULUM if frac < upto)
-                examples = [copy_example(pool, rng, max_slots) for _ in range(n)]
+                examples = [copy_example(pool, rng, max_slots,
+                                         max_len=self.config["max_len"])
+                            for _ in range(n)]
                 losses.append(self._copy_step(opt, examples))
                 done += n
         self.net.eval()
@@ -387,6 +412,9 @@ class TinyByteCore:
 
     def _copy_step(self, opt, examples: list[tuple[str, str]]) -> float:
         """One padded batch of (context, target) pairs; CE on target bytes only."""
+        examples = [(context, target) for context, target in examples if target]
+        if not examples:  # nothing fit the window: no gradient, no NaN
+            return 0.0
         seqs = [list(context.encode("utf-8")) + list(target.encode("utf-8"))
                 for context, target in examples]
         starts = [len(context.encode("utf-8")) for context, _ in examples]
@@ -635,6 +663,7 @@ def copy_example(
     pool: list[tuple[str, str]],
     rng: random.Random,
     max_slots: int = 4,
+    max_len: int | None = None,
 ) -> tuple[str, str]:
     """One supervised copy example: (prepended context + query, answer text).
 
@@ -645,6 +674,11 @@ def copy_example(
     deliberately not stable across examples. The context string has the exact
     shape the eval builds: packed slots, the query id, then
     :data:`QUERY_PROMPT`.
+
+    ``max_len`` (optional) budgets the example to the core window: whole
+    non-target slots are dropped from the end (never the target, never a
+    partial slot) until context + answer fit, and the answer is clipped only
+    in the degenerate case where the target line alone cannot fit.
     """
     ids = [fact_id for fact_id, _ in pool]
     target_id = rng.choice(ids)
@@ -653,9 +687,24 @@ def copy_example(
                        k=min(n_other, len(ids) - 1))
     chosen = [target_id] + others
     rng.shuffle(chosen)
-    slots = [f"{cid}: {pool[rng.randrange(len(pool))][1]}" for cid in chosen]
-    target = next(text for cid, text in zip(chosen, slots) if cid == target_id)
-    context = "\n".join(slots) + "\n" + target_id + QUERY_PROMPT.format(fact_id=target_id)
+    slots = [(cid, f"{cid}: {pool[rng.randrange(len(pool))][1]}") for cid in chosen]
+    target = next(text for cid, text in slots if cid == target_id)
+    prompt = target_id + QUERY_PROMPT.format(fact_id=target_id)
+    if max_len is not None:
+        max_len = int(max_len)
+        while len(("\n".join(text for _, text in slots) + "\n" + prompt
+                   + target).encode("utf-8")) > max_len:
+            removable = [i for i, (cid, _) in enumerate(slots) if cid != target_id]
+            if not removable:
+                break
+            del slots[removable[-1]]
+        room = max_len - len(("\n".join(text for _, text in slots) + "\n"
+                              + prompt).encode("utf-8"))
+        if room < 1:
+            target = ""
+        elif len(target.encode("utf-8")) > room:
+            target = target.encode("utf-8")[:room].decode("utf-8", errors="ignore")
+    context = "\n".join(text for _, text in slots) + "\n" + prompt
     return context, target
 
 
@@ -755,6 +804,55 @@ def _query_prompt(fact_id: str) -> str:
     return QUERY_PROMPT.format(fact_id=fact_id)
 
 
+def fit_context_to_window(
+    store,
+    packed: PackedContext,
+    tail: str,
+    max_len: int,
+    reserve: int = 0,
+) -> tuple[str, list[int], list[int]]:
+    """Budget a packed prefix to the core window, dropping whole low-ranked slots.
+
+    ``packed`` is the read path's output (``packed.slots`` in rank order, best
+    first); ``tail`` is what follows the prefix (the query text and prompt);
+    ``reserve`` is the room the continuation will need after the context (the
+    core's answer is teacher-forced, so it must fit too).
+
+    The highest-ranked slots are kept whole, in rank order, while they fit;
+    the lowest-ranked are dropped whole. A slot is never cut mid-way:
+    truncating one destroys its key-value integrity. Returns
+    ``(context, kept_slot_ids, dropped_slot_ids)``.
+
+    Raises :class:`ValueError` when ``tail`` + ``reserve`` alone exceed the
+    window - silently clipping the query prompt would be worse than failing.
+    """
+    max_len = int(max_len)
+    reserve = max(0, int(reserve))
+    tail = str(tail)
+    room = max_len - len(tail.encode("utf-8")) - reserve
+    if room < 0:
+        raise ValueError(
+            f"query prompt + answer reserve ({len(tail.encode('utf-8'))} + "
+            f"{reserve} B) does not fit the core window ({max_len} B)"
+        )
+    pieces: list[str] = []
+    kept: list[int] = []
+    dropped: list[int] = []
+    used = 0
+    for position, slot_id in enumerate(packed.slots):
+        text = str(store.get_record(int(slot_id)).payload_raw_text)
+        need = len(text.encode("utf-8")) + (1 if pieces else 0)  # "\n" separator
+        if used + need > room:
+            dropped = [int(sid) for sid in packed.slots[position:]]
+            break
+        pieces.append(text)
+        kept.append(int(slot_id))
+        used += need
+    prefix = "\n".join(pieces)
+    context = f"{prefix}\n{tail}" if prefix else tail
+    return context, kept, dropped
+
+
 def end_to_end_recall(core, queries, context_fn) -> float:
     """Fraction of queries whose gold continuation the core reproduces exactly."""
     queries = list(queries)
@@ -823,7 +921,7 @@ def run_trace(
         wake.written, eval_queries, embedder, arm=arm,
         fact_slots=wake.fact_slots, ks=ks)
 
-    prepended = {"slots": 0}
+    prepended = {"slots": 0, "dropped": 0}
 
     def context_for(query):
         if arm == "no_store":
@@ -837,8 +935,16 @@ def run_trace(
                 k=k,
                 slot_tokens=slot_tokens,
             )
-        prepended["slots"] += len(packed.slots)
-        return packed.text + _query_prompt(query.fact_id)
+        context, kept, dropped = fit_context_to_window(
+            store,
+            packed,
+            tail=f"{query.fact_id}{_query_prompt(query.fact_id)}",
+            max_len=core.config["max_len"],
+            reserve=len(query.gold_text.encode("utf-8")),
+        )
+        prepended["slots"] += len(kept)
+        prepended["dropped"] += len(dropped)
+        return context
 
     end_to_end = end_to_end_recall(core, eval_queries, context_for)
     no_store = end_to_end_recall(core, eval_queries, lambda q: _query_prompt(q.fact_id))
@@ -873,6 +979,8 @@ def run_trace(
             "n_probes_skipped": wake.probe_skipped,
             "n_t0_outputs": len(wake.query_outputs),
             "prepended_slots_total": prepended["slots"],
+            "dropped_slots_total": prepended["dropped"],
+            "window_bytes": core.config["max_len"],
             "raw_lexical_k": k,
             "query_prompt": QUERY_PROMPT.format(fact_id="<fact_id>"),
             "retrieval_ks": list(ks),

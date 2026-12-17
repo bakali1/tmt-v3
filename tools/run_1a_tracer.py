@@ -54,14 +54,17 @@ surprise buffer, T0 slots in the retrieval index) and the counts travel with
 every cell.
 
 While the embedder is the :class:`~tmt3.store.embedding.HashingEmbedder`
-stand-in (hash prefixed ``stand-in:``), the dense / hybrid_rrf verdicts are
-recorded as ``PENDING-D2``: the D2 embedder lock does not exist yet and a
-stand-in number is a plumbing check, never a D2 measurement. BM25 and the
-no-store control are embedder-independent and may be final.
+stand-in (hash prefixed ``stand-in:``; the default, ``--embedder hashing``),
+the dense / hybrid_rrf verdicts are recorded as ``PENDING-D2``: a stand-in
+number is a plumbing check, never a D2 measurement. ``--embedder minilm``
+runs the D2-locked MiniLM (torch, ``minilm:`` hash) and those verdicts are
+decided normally. BM25 and the no-store control are embedder-independent and
+may be final either way.
 
 Usage
   python tools/run_1a_tracer.py            # small default sweep (CPU, ~1-2 min)
   python tools/run_1a_tracer.py --quick    # gate-sized sweep
+  python tools/run_1a_tracer.py --embedder minilm   # D2-locked MiniLM (torch)
 """
 
 from __future__ import annotations
@@ -384,13 +387,15 @@ def measure_cell(pipeline: Pipeline, arm: str, k: int, ruler_recall: dict) -> tr
     """EVAL one arm at one k on a pipeline; same numbers as ``run_trace``.
 
     ``ruler_recall`` is the retrieval ruler's per-k dict, computed once per
-    (pipeline, arm) because it does not depend on the packing k.
+    (pipeline, arm) because it does not depend on the packing k. The prepended
+    context is budgeted to the core window exactly like the tracer does
+    (:func:`tmt3.train.tracer.fit_context_to_window`): highest-ranked slots
+    kept whole, lowest-ranked dropped whole, never a partial slot.
     """
     k = int(k)
-    prepended = 0
+    prepended = {"slots": 0, "dropped": 0}
 
     def context_for(query):
-        nonlocal prepended
         if arm == "no_store":
             packed = PackedContext(text="", slots=[], n_tokens=0, arm=arm)
         else:
@@ -402,8 +407,16 @@ def measure_cell(pipeline: Pipeline, arm: str, k: int, ruler_recall: dict) -> tr
                 k=k,
                 slot_tokens=pipeline.slot_tokens,
             )
-        prepended += len(packed.slots)
-        return packed.text + tracer.QUERY_PROMPT.format(fact_id=query.fact_id)
+        context, kept, dropped = tracer.fit_context_to_window(
+            pipeline.store,
+            packed,
+            tail=f"{query.fact_id}{tracer.QUERY_PROMPT.format(fact_id=query.fact_id)}",
+            max_len=pipeline.core.config["max_len"],
+            reserve=len(query.gold_text.encode("utf-8")),
+        )
+        prepended["slots"] += len(kept)
+        prepended["dropped"] += len(dropped)
+        return context
 
     end_to_end = tracer.end_to_end_recall(pipeline.core, pipeline.queries, context_for)
     no_store = tracer.end_to_end_recall(
@@ -442,7 +455,9 @@ def measure_cell(pipeline: Pipeline, arm: str, k: int, ruler_recall: dict) -> tr
             "n_distractors": pipeline.wake.n_distractors,
             "n_probes_skipped": pipeline.wake.probe_skipped,
             "n_t0_outputs": len(pipeline.wake.query_outputs),
-            "prepended_slots_total": prepended,
+            "prepended_slots_total": prepended["slots"],
+            "dropped_slots_total": prepended["dropped"],
+            "window_bytes": pipeline.core.config["max_len"],
             "raw_lexical_k": k,
             "query_prompt": tracer.QUERY_PROMPT.format(fact_id="<fact_id>"),
             "retrieval_ks": list(tracer.DEFAULT_KS),
@@ -818,14 +833,18 @@ def run_autopsy(
                 k=int(k),
                 slot_tokens=int(slot_tokens),
             )
-            rank = full.get(arm, {}).get(gold)
-            answered = pipeline.core.answers(
-                packed.text + tracer.QUERY_PROMPT.format(fact_id=query.fact_id),
-                query.gold_text,
+            context, kept, dropped = tracer.fit_context_to_window(
+                pipeline.store,
+                packed,
+                tail=f"{query.fact_id}{tracer.QUERY_PROMPT.format(fact_id=query.fact_id)}",
+                max_len=pipeline.core.config["max_len"],
+                reserve=len(query.gold_text.encode("utf-8")),
             )
+            rank = full.get(arm, {}).get(gold)
+            answered = pipeline.core.answers(context, query.gold_text)
             if rank is None or rank > k:
                 outcome = "ranked_low"
-            elif gold not in packed.slots:
+            elif gold not in kept:
                 outcome = "budget_dropped"
             elif not answered:
                 outcome = "answer_wrong"
@@ -836,7 +855,8 @@ def run_autopsy(
                 ranks[arm].append(rank)
             row["arms"][arm] = {
                 "rank": rank,
-                "packed": gold in packed.slots,
+                "packed": gold in kept,
+                "dropped_by_window": len(dropped),
                 "answered": answered,
                 "outcome": outcome,
             }
@@ -939,6 +959,21 @@ def write_artifact(artifact: dict, path: Path) -> Path:
     tmp.write_text(json.dumps(_jsonable(artifact), indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
     return path
+
+
+def select_embedder(name: str):
+    """The addressing embedder for the sweep: the stand-in (default) or MiniLM.
+
+    ``hashing`` is the plumbing stand-in (dense/hybrid verdicts stay
+    PENDING-D2); ``minilm`` is the D2-locked MiniLM, which needs torch.
+    """
+    if name == "hashing":
+        return HashingEmbedder()
+    if name == "minilm":
+        from tmt3.store.minilm import MinilmEmbedder
+
+        return MinilmEmbedder()
+    raise ValueError(f"unknown embedder {name!r}; expected 'hashing' or 'minilm'")
 
 
 def run_sweep(settings: SweepSettings | None = None, embedder=None) -> dict:
@@ -1112,6 +1147,16 @@ def main(argv=None) -> int:
     parser.add_argument("--no-autopsy", action="store_true")
     parser.add_argument("--no-write", action="store_true", help="do not write the artefact")
     parser.add_argument("--json", action="store_true", help="also print the full JSON")
+    parser.add_argument(
+        "--embedder",
+        choices=("hashing", "minilm"),
+        default="hashing",
+        help=(
+            "addressing embedder: 'hashing' is the stand-in (default; dense/hybrid "
+            "verdicts stay PENDING-D2) and 'minilm' is the D2-locked MiniLM "
+            "(torch; verdicts are final)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     settings = QUICK if args.quick else DEFAULT
@@ -1125,7 +1170,10 @@ def main(argv=None) -> int:
     if overrides:
         settings = replace(settings, **overrides)
 
-    artifact = run_sweep(settings)
+    embedder = None
+    if args.embedder != "hashing":
+        embedder = select_embedder(args.embedder)
+    artifact = run_sweep(settings, embedder=embedder)
     print(format_table(artifact["cells"]))
     print(format_verdict(artifact))
 
