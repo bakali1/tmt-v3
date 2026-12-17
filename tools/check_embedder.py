@@ -17,9 +17,11 @@ What it verifies offline (no downloads, ever)
                        :class:`EmbedderInputTooLong` above the cap;
   * CPU forward latency - measured through onnxruntime when it is importable
                        and an ONNX export exists;
-  * MX150 latency    - the exact measurement command is printed and recorded;
-                       it is executed over ssh only if a model copy exists on
-                       the MX150 machine.
+  * MX150 latency    - the exact measurement command is printed and recorded,
+                       and the MX150 machine is probed over ssh for a model
+                       copy; the measurement itself is not executed by this
+                       tool. A latency number is never labelled 'mx150' when it
+                       ran on a CPU provider ('mx150-host-cpu' instead).
 
 Offline copies are searched in the standard caches (~/.cache/huggingface/hub,
 ~/.cache/torch/sentence_transformers) plus $TMT_EMBEDDER_DIR and any roots in
@@ -371,9 +373,66 @@ def verify_limits(model_dir):
     return checks
 
 
+def encoder_version_hash(model_dir):
+    """Stable hash of everything that defines the address space (D2).
+
+    Covers weights exports, tokenizer files, model config, the pooling rule and
+    the L2-normalisation step - not just the model name. Any covered file added,
+    removed, or changed changes the hash; every store key is stamped with it.
+    """
+    import hashlib
+
+    model_dir = Path(model_dir)
+    patterns = (
+        "*.onnx", "*.safetensors", "*.bin", "*.pt",
+        "tokenizer.json", "vocab.txt", "tokenizer_config.json", "config.json",
+        "sentence_bert_config.json", "modules.json", "1_Pooling/*",
+    )
+    digest = hashlib.sha256()
+    covered = []
+    for pattern in patterns:
+        for path in sorted(model_dir.rglob(pattern)):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(model_dir).as_posix()
+            digest.update(rel.encode("utf-8"))
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+            covered.append(rel)
+    pooling, normalize = "mean", "l2"
+    digest.update(f"pooling={pooling};normalize={normalize}".encode("utf-8"))
+    return {
+        "encoder_version_hash": digest.hexdigest(),
+        "pooling": pooling,
+        "normalize": normalize,
+        "covered_files": covered,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Latency measurement
 # ---------------------------------------------------------------------------
+
+
+def select_providers(requested_device, available_providers):
+    """Choose onnxruntime providers and the honest label for what will run.
+
+    ``requested_device`` is what the CLI asked for (cpu|mx150). A GPU label
+    requires a CUDA provider: on the MX150 host without one the honest label is
+    ``mx150-host-cpu`` (the laptop's CPU, not its GPU).
+    """
+    available = list(available_providers)
+    if requested_device == "mx150" and "CUDAExecutionProvider" in available:
+        return {
+            "providers": ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            "device_label": "mx150-gpu",
+        }
+    if requested_device == "mx150":
+        return {
+            "providers": ["CPUExecutionProvider"],
+            "device_label": "mx150-host-cpu",
+            "note": "CUDAExecutionProvider unavailable: measures the MX150 host's CPU",
+        }
+    return {"providers": ["CPUExecutionProvider"], "device_label": "cpu"}
 
 
 def _sample_text(length):
@@ -393,8 +452,12 @@ def _find_onnx(model_dir):
     return files[0]
 
 
-def measure_latency(model_dir, lengths=(32, 64, 128), repeats=20):
-    """Forward latency through onnxruntime if an ONNX export + loader exist."""
+def measure_latency(model_dir, device="cpu", lengths=(32, 64, 128), repeats=20):
+    """Forward latency through onnxruntime if an ONNX export + loader exist.
+
+    ``device`` is the requested machine label; the result's ``device`` field
+    records what actually ran (see :func:`select_providers`).
+    """
     model_dir = Path(model_dir)
     onnx = _find_onnx(model_dir)
     if onnx is None:
@@ -414,11 +477,19 @@ def measure_latency(model_dir, lengths=(32, 64, 128), repeats=20):
     import numpy as np
 
     tokenizer = WordPieceTokenizer.from_model_dir(model_dir)
-    session = ort.InferenceSession(str(onnx), providers=["CPUExecutionProvider"])
+    try:
+        available = ort.get_available_providers()
+    except AttributeError:
+        available = ["CPUExecutionProvider"]
+    choice = select_providers(device, available)
+    session = ort.InferenceSession(str(onnx), providers=choice["providers"])
     input_names = {i.name for i in session.get_inputs()}
     results = {}
     for length in lengths:
         ids = enforce_max_wordpieces(_sample_text(length), tokenizer)
+        cls_id, sep_id = tokenizer.vocab.get("[CLS]"), tokenizer.vocab.get("[SEP]")
+        if cls_id is not None and sep_id is not None:
+            ids = [cls_id, *ids, sep_id]  # the real pipeline runs L + 2 positions
         arr = np.array([ids], dtype=np.int64)
         feed = {"input_ids": arr, "attention_mask": np.ones_like(arr)}
         if "token_type_ids" in input_names:
@@ -438,11 +509,18 @@ def measure_latency(model_dir, lengths=(32, 64, 128), repeats=20):
         }
     return {
         "status": "MEASURED",
-        "device": "cpu",
-        "loader": f"onnxruntime {ort.__version__} (CPUExecutionProvider)",
+        "device": choice["device_label"],
+        "device_requested": device,
+        "providers": choice["providers"],
+        "loader": f"onnxruntime {ort.__version__} ({', '.join(choice['providers'])})",
         "model_file": str(onnx),
+        "encoder": encoder_version_hash(model_dir),
         "latency": results,
-        "note": "CPU proxy for the MX150 latency gate; FP32 ONNX export",
+        "note": (
+            "device is what actually ran (a GPU label requires a CUDA provider); "
+            f"onnx file {onnx.name!r}, quantized by name: "
+            f"{'quant' in onnx.name.lower()}"
+        ),
     }
 
 
@@ -459,7 +537,12 @@ def mx150_latency_command(model_dir=None):
 
 
 def probe_mx150(model_dir=None):
-    """Run the latency measurement on the MX150 machine only if a copy is there."""
+    """Probe the MX150 machine for an offline model copy.
+
+    Records the exact measurement command and any remote candidates. The
+    measurement itself is not executed here: it needs onnxruntime on the remote
+    host. Status stays PENDING with the probe evidence.
+    """
     command = mx150_latency_command(model_dir)
     find_cmd = (
         f"ssh -o BatchMode=yes -o ConnectTimeout=10 {MX150_SSH_HOST} "
@@ -538,6 +621,7 @@ def build_report(run_remote=True):
             "note": "content wordpieces; [CLS]/[SEP] add 2, still under the 256 truncation limit",
         },
         "latency_cpu": measure_latency(model_dir),
+        "encoder": encoder_version_hash(model_dir),
     })
     report["mx150"] = probe_mx150(model_dir) if run_remote else {
         "status": "PENDING", "reason": "ssh probe skipped", "command": mx150_latency_command(model_dir)
@@ -550,7 +634,9 @@ def main(argv=None):
     parser.add_argument("--latency-only", action="store_true",
                         help="measure latency on $TMT_EMBEDDER_DIR and print it")
     parser.add_argument("--device", choices=["cpu", "mx150"], default="cpu",
-                        help="label for the machine the latency number belongs to")
+                        help="what the latency number should be labelled: cpu, or "
+                             "mx150 (labelled mx150-host-cpu unless a CUDA provider "
+                             "is actually available)")
     parser.add_argument("--no-ssh", action="store_true", help="skip the MX150 ssh probe")
     args = parser.parse_args(argv)
     if args.latency_only:
@@ -559,8 +645,7 @@ def main(argv=None):
             print(json.dumps({"status": "PENDING",
                               "reason": "set TMT_EMBEDDER_DIR to an offline model copy"}))
             return 2
-        result = measure_latency(dirs[0])
-        result["device_label"] = args.device
+        result = measure_latency(dirs[0], device=args.device)
         print(json.dumps(result, indent=2))
         return 0 if result["status"] == "MEASURED" else 2
     report = build_report(run_remote=not args.no_ssh)

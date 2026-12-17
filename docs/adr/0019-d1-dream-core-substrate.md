@@ -112,3 +112,21 @@ nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader && PYTHONPATH=<t4-
 - Consequence for Phase 2: Arm A is the substrate default; Arm B must now beat
   Arm A on quality to be reinstated, and delta layers are priced as a
   sequential-only option.
+
+### Addendum 2 2026-12-17 (post-review): parity contract split, Arm B kernel
+
+- **Parity is dtype-aware.** The 1e-4 tolerance is an fp32-vs-fp32 claim
+  (algorithm exactness); FP16 storage/accumulation is judged at 1e-3
+  (numerical stability). On the T4 run every arm exceeded 1e-4 in FP16
+  (2.5e-4 window, 5.6e-4 FLA, 6.4e-4 proxy, 2.1e-3 sequential) - expected
+  dtype error, now recorded instead of implied.
+- **FP32 state is mandatory under AMP.** The sequential arm's 2.1e-3 in pure
+  FP16 is state drift, empirical support for §5's rule that delta state, keys
+  and inversions stay FP32.
+- Phase-2 consequence: Arm B (if reinstated) must run the compiled FLA
+  Triton chunkwise kernel (`scale=1.0`, FP32 state) - never the sequential
+  PyTorch form, which is 7.3k tok/s on T4.
+- Phase-2 input (recorded, not decided): `head_dim=80` is not a power of two;
+  `heads=10, head_dim=64` keeps `d_model=640`, fits Tensor-Core tiles and
+  shrinks delta state by 20% - re-measure in Phase 2, do not change the
+  Phase-0 reference shape retroactively.

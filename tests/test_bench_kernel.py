@@ -203,12 +203,53 @@ def test_fla_arm_passes_unit_scale(monkeypatch):
     monkeypatch.setitem(sys.modules, "fla.ops.delta_rule", dr)
 
     inputs = bench_kernel.make_inputs(bench_kernel.SMALL_SHAPE, seed=0)
-    arm = bench_kernel._fla_arm(bench_kernel.SMALL_SHAPE, inputs)
-    assert calls, f"FLA arm never called the kernel: {arm.get('reason')}"
+    bench = bench_kernel.run_bench(shape=bench_kernel.SMALL_SHAPE, repeats=1, dtype="float32")
+    assert calls, "FLA arm never called the kernel"
     assert calls[0].get("scale") == 1.0, (
         "FLA arm must pass scale=1.0: the bench reference is unscaled while FLA "
         "defaults to 1/sqrt(d)"
     )
+    fla = bench["arms"]["chunkwise_delta_fla_triton"]
+    assert fla["status"] == "MEASURED"
+    assert fla["timing"] is not None, "FLA arm must record its timing block like every other arm"
+
+
+def test_parity_tolerance_is_dtype_aware():
+    assert bench_kernel.parity_tolerance("float32") == bench_kernel.PARITY_TOL == 1e-4
+    assert bench_kernel.parity_tolerance("float16") == bench_kernel.PARITY_TOL_FP16 == 1e-3
+    # anchors from the T4 run: SDPA fp16 (2.5e-4) is within the fp16 contract,
+    # sequential fp16 state drift (2.1e-3) is not - FP32 state is mandatory under AMP
+    assert 2.5e-4 <= bench_kernel.parity_tolerance("float16")
+    assert 2.1e-3 > bench_kernel.parity_tolerance("float16")
+
+
+def test_select_providers_never_labels_cpu_as_mx150():
+    sel = check_embedder.select_providers("mx150", ["CPUExecutionProvider"])
+    assert sel["device_label"] == "mx150-host-cpu"
+    assert sel["providers"] == ["CPUExecutionProvider"]
+    sel = check_embedder.select_providers(
+        "mx150", ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    )
+    assert sel["device_label"] == "mx150-gpu"
+    assert sel["providers"][0] == "CUDAExecutionProvider"
+    sel = check_embedder.select_providers("cpu", ["CUDAExecutionProvider"])
+    assert sel["device_label"] == "cpu"
+
+
+def test_encoder_version_hash_covers_weights_and_tokenizer(tmp_path):
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "model.onnx").write_bytes(b"\x00" * 64)
+    (model / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\nhello\n")
+    h1 = check_embedder.encoder_version_hash(model)["encoder_version_hash"]
+    h2 = check_embedder.encoder_version_hash(model)["encoder_version_hash"]
+    assert h1 == h2, "hash must be stable across calls"
+    (model / "model.onnx").write_bytes(b"\x00" * 63 + b"\x01")  # one weight byte
+    h3 = check_embedder.encoder_version_hash(model)["encoder_version_hash"]
+    assert h3 != h1, "a single changed weight byte must change the hash"
+    (model / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\nhello\nworld\n")
+    h4 = check_embedder.encoder_version_hash(model)["encoder_version_hash"]
+    assert h4 != h3, "a tokenizer change must change the hash"
 
 
 def test_flip_verdict_on_sm75_decides():
@@ -216,7 +257,7 @@ def test_flip_verdict_on_sm75_decides():
 
     def mk(window, fla_status, fla_speed):
         return {
-            "hardware": {"sm75_available": True},
+            "hardware": {"sm75_available": True, "device_used": "cuda"},
             "arms": {
                 "chunkwise_delta_fla_triton": {
                     "status": fla_status, "tok_per_s": fla_speed, "reason": None,

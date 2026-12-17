@@ -50,7 +50,18 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT = REPO_ROOT / "results" / "kernel_bench.json"
 
 #: Parity tolerance from the delta parity contract (unified plan §4.4).
+#: 1e-4 is an fp32-vs-fp32 claim (algorithm exactness).
 PARITY_TOL = 1e-4
+
+#: FP16 storage/accumulation tolerance (numerical stability). FP16 has ~3
+#: decimal digits (~1e-3 step): on T4 the SDPA arm showed 2.5e-4 and the
+#: sequential delta arm 2.1e-3 (state drift - it must keep FP32 state under AMP).
+PARITY_TOL_FP16 = 1e-3
+
+
+def parity_tolerance(dtype):
+    """The parity contract is dtype-aware: FP16 is judged at 1e-3, FP32 at 1e-4."""
+    return PARITY_TOL_FP16 if dtype in ("float16", "bfloat16") else PARITY_TOL
 
 #: Flip rule threshold: chunkwise >2x slower than window => flip default.
 FLIP_SLOWDOWN = 2.0
@@ -343,6 +354,7 @@ def run_bench(shape=None, repeats=5, include_fla=True, seed=0, dtype="float32",
 
     ref_delta = reference_delta(inputs["q"], inputs["k"], inputs["v"], inputs["beta"])
     ref_window = reference_window(inputs["q"], inputs["k"], inputs["v"], shape["window"])
+    tol = parity_tolerance(dtype)
 
     arms = {}
 
@@ -353,10 +365,12 @@ def run_bench(shape=None, repeats=5, include_fla=True, seed=0, dtype="float32",
         if fla_out is not None:
             fla["status"] = "MEASURED"
             fla["parity_rel_err"] = parity_rel_err(fla_out, ref_delta)
-            fla["parity_pass"] = fla["parity_rel_err"] <= PARITY_TOL
-            fla["tok_per_s"] = _tok_per_s(
-                shape, time_fn(lambda: _fla_arm(shape, inputs), repeats=repeats, sync=sync)
+            fla["parity_pass"] = fla["parity_rel_err"] <= tol
+            fla_timed = time_fn(
+                lambda: _fla_arm(shape, inputs), repeats=repeats, sync=sync
             )
+            fla["timing"] = fla_timed
+            fla["tok_per_s"] = _tok_per_s(shape, fla_timed)
         arms["chunkwise_delta_fla_triton"] = fla
 
     proxy_timed = time_fn(
@@ -375,11 +389,11 @@ def run_bench(shape=None, repeats=5, include_fla=True, seed=0, dtype="float32",
         "dtype": dtype,
         "tok_per_s": _tok_per_s(shape, proxy_timed),
         "parity_rel_err": parity_rel_err(proxy_out, ref_delta),
-        "parity_pass": parity_rel_err(proxy_out, ref_delta) <= PARITY_TOL,
+        "parity_pass": parity_rel_err(proxy_out, ref_delta) <= tol,
         "reason": None,
         "note": (
-            "pure-PyTorch chunkwise algorithm on CPU - an algorithm proxy for the "
-            "FLA Triton kernel, NOT the kernel itself"
+            f"pure-PyTorch chunkwise algorithm on {device} - an algorithm proxy for "
+            "the FLA Triton kernel, NOT the kernel itself"
         ),
         "timing": proxy_timed,
     }
@@ -397,7 +411,7 @@ def run_bench(shape=None, repeats=5, include_fla=True, seed=0, dtype="float32",
         "dtype": dtype,
         "tok_per_s": _tok_per_s(shape, seq_timed),
         "parity_rel_err": parity_rel_err(seq_out, ref_delta),
-        "parity_pass": parity_rel_err(seq_out, ref_delta) <= PARITY_TOL,
+        "parity_pass": parity_rel_err(seq_out, ref_delta) <= tol,
         "reason": None,
         "note": "sequential recurrent form (inference form) in pure PyTorch",
         "timing": seq_timed,
@@ -416,7 +430,7 @@ def run_bench(shape=None, repeats=5, include_fla=True, seed=0, dtype="float32",
         "dtype": dtype,
         "tok_per_s": _tok_per_s(shape, win_timed),
         "parity_rel_err": parity_rel_err(win_out, ref_window),
-        "parity_pass": parity_rel_err(win_out, ref_window) <= PARITY_TOL,
+        "parity_pass": parity_rel_err(win_out, ref_window) <= tol,
         "reason": None,
         "note": "torch SDPA, causal sliding window; T4 backend would be mem-efficient (no FA2 on sm75)",
         "timing": win_timed,
@@ -448,7 +462,9 @@ def run_bench(shape=None, repeats=5, include_fla=True, seed=0, dtype="float32",
                 "d_model = heads * head_dim"
             ),
         },
-        "parity_tolerance": PARITY_TOL,
+        "parity_tolerance": tol,
+        "parity_tolerance_fp32": PARITY_TOL,
+        "parity_tolerance_fp16": PARITY_TOL_FP16,
         "reference": {
             "delta": "float64 sequential recurrence (same read-after-write delta rule)",
             "window": "float64 explicit causal sliding-window masked softmax",
@@ -517,6 +533,7 @@ def flip_verdict(bench):
             round(window / fla_speed, 3) if (sm75 and window and fla_speed) else None
         ),
         "cpu_proxy": {
+            "measured_on": bench["hardware"]["device_used"],
             "chunkwise_tok_per_s": proxy,
             "window_tok_per_s": window,
             "window_over_chunkwise_slowdown_factor": slowdown,
