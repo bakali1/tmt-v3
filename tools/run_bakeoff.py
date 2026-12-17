@@ -1,0 +1,1069 @@
+#!/usr/bin/env python
+"""Phase 2 substrate bake-off runner: arms A/B/C at matched tokens -> decision.
+
+Plan: TMT-UNIFIED-PLAN.md §8 Phase 2 (substrate + speed bake-off) and §7.1
+ruler 3 (speed ruler); D1. Frozen interface: :mod:`tmt3.train.pretrain`
+(``PretrainConfig``, ``BAKEOFF_ARMS``, ``train_arm``).
+
+Arms
+    A ``window``  windowed transformer (reference)
+    B ``hybrid``  hybrid delta + window (proposed default)
+    C ``tmt0``    fixed TMT0 (prev-layer-feeds-state, wd-exempt log-spaced decays)
+
+Sequence
+    1 THROUGHPUT GUARD - a short timed probe of every arm runs first. If Arm C
+      would need more than ``cap_ratio`` (default 3x) the slowest other arm's
+      projected wall clock for the matched-token budget, the cap is published
+      and Arm C runs for fewer tokens (marked ``tokens_capped``). Arm C never
+      consumes the whole budget.
+    2 SCREENING - every arm at matched tokens/bytes, screening seed.
+    3 DECISION - best bpb subject to MX150 >=15 tok/s (p99 <=200 ms) and parity
+      pass; tie -> faster arm. Applied here by code, never by prose.
+    4 WINNER RERUN - the winner is rerun on seed 2 and the result is confirmed
+      against the screening number (or the decision is marked PROVISIONAL).
+    5 ARTEFACT - results/bakeoff.json (gitignored) + a compact printed table.
+
+Metric contract (what this runner reads from ``train_arm``'s returned dict)
+    bpb, bpb_se                     held-out bits per byte + standard error
+    train_tok_s                     training throughput (tokens/s)
+    inference_tok_s, inference_p99_ms, vram_mb
+                                    MX150 generation fields; when absent they
+                                    are PENDING with the exact rima command
+    parity                          per-check relative error, e.g.
+                                    {"chunkwise_vs_sequential": 3e-5} (delta)
+                                    {"trace_vs_bptt": {"within_layer": ..,
+                                     "end_to_end": ..}} (TMT0)
+    parity_tol                      optional tolerance (scalar or per check)
+    bytes_seen, checkpoint_tags     optional provenance
+Every field is recorded for every arm: a missing field is PENDING with a
+reason, never omitted (UNMEASURED != PASS).
+
+Usage
+    python tools/run_bakeoff.py --quick            # gate-sized, CPU
+    python tools/run_bakeoff.py --tokens 20000000  # real run
+    ssh baku@rima 'cd <repo> && .venv/bin/python tools/run_bakeoff.py --device mx150'
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import platform
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+
+from tmt3.train import pretrain
+from tmt3.train.pretrain import BAKEOFF_ARMS, PretrainConfig
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_OUT = REPO_ROOT / "results" / "bakeoff.json"
+
+#: Arm labels of the plan (§8 Phase 2).
+ARM_LABELS = {"window": "A", "hybrid": "B", "tmt0": "C"}
+
+#: The arm the throughput guard protects (the fixed-TMT0 arm).
+GUARD_ARM = "tmt0"
+
+#: Wall-clock cap for the guard arm: cap_ratio x the slowest other arm.
+THROUGHPUT_CAP_RATIO = 3.0
+
+#: Short timed probe (steps) used to measure throughput before committing.
+PROBE_STEPS = 8
+
+#: Decision-rule constraints (§8 Phase 2): MX150 floor and p99 cap.
+MIN_INFERENCE_TOK_S = 15.0
+MAX_INFERENCE_P99_MS = 200.0
+
+#: Default parity tolerance (§4.4: rel-err <= 1e-4 vs the fp32 reference).
+PARITY_TOL = 1e-4
+
+#: Seed-2 confirmation tolerance when no SEs are available (nats/byte; the
+#: §7.1 NO-REGRESSION default is max(0.02, 2 x pilot SE)).
+SEED2_BPB_TOL = 0.02
+
+#: The decision rule, verbatim from §8 Phase 2 (applied by :func:`decide`).
+DECISION_RULE = (
+    "best bpb subject to MX150 >= 15 tok/s (p99 <= 200 ms) and parity pass; "
+    "tie -> faster arm"
+)
+
+#: Metric fields recorded for every arm (PENDING marked, never omitted).
+METRIC_FIELDS = (
+    "bpb",
+    "bpb_se",
+    "train_tok_s",
+    "inference_tok_s",
+    "inference_p99_ms",
+    "vram_mb",
+    "bytes_seen",
+)
+
+#: Fields that need the MX150 host; PENDING entries carry the exact command.
+MX150_FIELDS = ("inference_tok_s", "inference_p99_ms", "vram_mb")
+
+#: Aliases accepted from train_arm's dict (first hit wins, canonical first).
+METRIC_ALIASES = {
+    "bpb": ("bpb",),
+    "bpb_se": ("bpb_se", "bpb_stderr", "se"),
+    "train_tok_s": ("train_tok_s", "tok_s"),
+    "inference_tok_s": ("inference_tok_s", "gen_tok_s"),
+    "inference_p99_ms": ("inference_p99_ms", "p99_ms"),
+    "vram_mb": ("vram_mb", "vram"),
+    "bytes_seen": ("bytes_seen", "n_bytes"),
+}
+
+#: §4.4 parity contracts per arm: (check name). Window attention has none.
+PARITY_CONTRACTS = {
+    "window": (),
+    "hybrid": ("chunkwise_vs_sequential",),
+    "tmt0": ("trace_vs_bptt_within_layer", "trace_vs_bptt_end_to_end"),
+}
+
+#: The MX150 host (same convention as tools/check_embedder.py).
+MX150_SSH_HOST = os.environ.get("TMT_MX150_SSH", "baku@rima")
+
+
+def mx150_command(arms: tuple[str, ...] = BAKEOFF_ARMS) -> str:
+    """Exact command that produces the MX150 fields on the rima host."""
+    arm_args = " ".join(arms)
+    return (
+        f"ssh {MX150_SSH_HOST} 'cd {REPO_ROOT} && .venv/bin/python "
+        f"tools/run_bakeoff.py --device mx150 --arms {arm_args} "
+        f"--out results/bakeoff_mx150.json'"
+    )
+
+
+# ---------------------------------------------------------------------------
+# settings
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class BakeoffSettings:
+    """One bake-off configuration: arms, token budget, seeds and constraints."""
+
+    arms: tuple[str, ...] = BAKEOFF_ARMS
+    tokens: int = 20_000_000
+    batch_size: int = 8
+    seq_len: int = 1024
+    screening_seed: int = 0
+    winner_seed: int = 2
+    probe_steps: int = PROBE_STEPS
+    cap_ratio: float = THROUGHPUT_CAP_RATIO
+    min_inference_tok_s: float = MIN_INFERENCE_TOK_S
+    max_inference_p99_ms: float = MAX_INFERENCE_P99_MS
+    parity_tol: float = PARITY_TOL
+    device: str = "cpu"
+    run_dir: str = "runs/bakeoff"
+    data: object = None  # opaque, passed through to train_arm unchanged
+    sync: bool = False
+    out: Path = DEFAULT_OUT
+    write: bool = True
+
+    @property
+    def tokens_per_step(self) -> int:
+        return int(self.batch_size) * int(self.seq_len)
+
+    def validate(self) -> None:
+        if not self.arms:
+            raise ValueError("arms must not be empty")
+        unknown = [arm for arm in self.arms if arm not in BAKEOFF_ARMS]
+        if unknown:
+            raise ValueError(f"unknown arm(s) {unknown}; known arms: {BAKEOFF_ARMS}")
+        if len(set(self.arms)) != len(self.arms):
+            raise ValueError(f"arms must be unique, got {self.arms}")
+        for name, value, low in (
+            ("tokens", self.tokens, 1),
+            ("batch_size", self.batch_size, 1),
+            ("seq_len", self.seq_len, 1),
+            ("probe_steps", self.probe_steps, 1),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < low:
+                raise ValueError(f"{name} must be an int >= {low}, got {value!r}")
+        if self.cap_ratio <= 0:
+            raise ValueError(f"cap_ratio must be > 0, got {self.cap_ratio!r}")
+        if self.min_inference_tok_s <= 0:
+            raise ValueError(
+                f"min_inference_tok_s must be > 0, got {self.min_inference_tok_s!r}"
+            )
+        if self.max_inference_p99_ms <= 0:
+            raise ValueError(
+                f"max_inference_p99_ms must be > 0, got {self.max_inference_p99_ms!r}"
+            )
+        if self.parity_tol <= 0:
+            raise ValueError(f"parity_tol must be > 0, got {self.parity_tol!r}")
+        if self.screening_seed == self.winner_seed:
+            raise ValueError(
+                "screening_seed and winner_seed must differ "
+                f"(both {self.screening_seed})"
+            )
+
+
+#: Gate-sized run (fast enough for pytest: tiny token budget, 2-step probe).
+QUICK = BakeoffSettings(tokens=8 * 8192, probe_steps=2)
+#: Default run: the real shape, with a budget the operator overrides.
+DEFAULT = BakeoffSettings()
+
+
+# ---------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------
+def git_sha(root: Path = REPO_ROOT) -> str | None:
+    """Current git SHA, or None when git / the repository is not available."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sha = proc.stdout.strip()
+    return sha if proc.returncode == 0 and sha else None
+
+
+def _jsonable(payload):
+    """Recursively convert numpy scalars/arrays so the artefact always dumps."""
+    try:
+        import numpy as np
+    except ImportError:  # pragma: no cover - numpy is a repo dependency
+        return payload
+    if isinstance(payload, dict):
+        return {str(key): _jsonable(value) for key, value in payload.items()}
+    if isinstance(payload, (list, tuple)):
+        return [_jsonable(value) for value in payload]
+    if isinstance(payload, np.integer):
+        return int(payload)
+    if isinstance(payload, np.floating):
+        return float(payload)
+    if isinstance(payload, np.ndarray):
+        return payload.tolist()
+    if isinstance(payload, np.bool_):
+        return bool(payload)
+    return payload
+
+
+def write_artifact(artifact: dict, path: Path) -> Path:
+    """Write the JSON artefact (atomic replace). results/*.json is gitignored."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(_jsonable(artifact), indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def _timestamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------
+# metric normalisation: every field present, PENDING marked with a reason
+# ---------------------------------------------------------------------------
+def _metric(value, *, reason: str | None = None, command: str | None = None) -> dict:
+    """One metric field: MEASURED with a value, or PENDING with reason/command."""
+    if value is None:
+        return {
+            "status": "PENDING",
+            "value": None,
+            "reason": reason or "not reported by train_arm",
+            "command": command,
+        }
+    return {"status": "MEASURED", "value": float(value), "reason": None, "command": None}
+
+
+def _raw_value(raw: dict, field_name: str):
+    for key in METRIC_ALIASES[field_name]:
+        if raw.get(key) is not None:
+            return raw[key]
+    return None
+
+
+def _parity_values(raw_parity: dict | None) -> dict:
+    """Flatten the TMT0 nested form into the two split contract names."""
+    values = dict(raw_parity or {})
+    nested = values.pop("trace_vs_bptt", None)
+    if isinstance(nested, dict):
+        if nested.get("within_layer") is not None:
+            values.setdefault("trace_vs_bptt_within_layer", nested["within_layer"])
+        if nested.get("end_to_end") is not None:
+            values.setdefault("trace_vs_bptt_end_to_end", nested["end_to_end"])
+    return values
+
+
+def _check_tol(parity_tol, name: str, default: float) -> float:
+    if isinstance(parity_tol, dict):
+        return float(parity_tol.get(name, default))
+    return float(default if parity_tol is None else parity_tol)
+
+
+def normalize_parity(
+    raw: dict, arm: str, *, default_tol: float = PARITY_TOL
+) -> dict:
+    """§4.4 parity block for one arm: every contracted check, pass/fail/PENDING.
+
+    Window attention has no §4.4 parity contract (NOT_APPLICABLE). A contracted
+    check that train_arm did not report is PENDING - never a pass.
+    """
+    contract = PARITY_CONTRACTS.get(arm, ())
+    if not contract:
+        return {
+            "status": "NOT_APPLICABLE",
+            "pass": None,
+            "reason": f"no §4.4 parity contract is listed for arm {arm!r}",
+            "checks": {},
+        }
+    values = _parity_values(raw.get("parity"))
+    tol_raw = raw.get("parity_tol")
+    checks: dict[str, dict] = {}
+    for name in contract:
+        value = values.get(name)
+        tol = _check_tol(tol_raw, name, default_tol)
+        checks[name] = {
+            "status": "MEASURED" if value is not None else "PENDING",
+            "value": None if value is None else float(value),
+            "tol": tol,
+            "pass": None if value is None else bool(float(value) <= tol),
+            "reason": None if value is not None else "train_arm did not report this parity check",
+        }
+    if any(check["status"] == "PENDING" for check in checks.values()):
+        status, passed = "PENDING", None
+    elif all(check["pass"] for check in checks.values()):
+        status, passed = "MEASURED", True
+    else:
+        status, passed = "FAIL", False
+    return {"status": status, "pass": passed, "reason": None, "checks": checks}
+
+
+def normalize_metrics(
+    raw: dict | None,
+    arm: str,
+    *,
+    tol: float = PARITY_TOL,
+    error: str | None = None,
+    steps: int | None = None,
+    tokens: int | None = None,
+    tokens_capped: bool = False,
+    device: str = "cpu",
+) -> dict:
+    """One arm's record: all metric fields (PENDING marked), parity, provenance."""
+    raw = dict(raw or {})
+    if error is not None:
+        train_status = "FAILED"
+    elif raw:
+        train_status = "MEASURED"
+    else:
+        train_status = "PENDING"
+
+    entry: dict = {
+        "arm": arm,
+        "label": ARM_LABELS.get(arm, arm),
+        "train_status": train_status,
+        "error": error,
+        "steps": steps,
+        "tokens": tokens,
+        "tokens_capped": bool(tokens_capped),
+        "checkpoint_tags": list(raw.get("checkpoint_tags") or []),
+        "reported_keys": sorted(str(key) for key in raw),
+    }
+
+    missing_reason = "train_arm did not report it"
+    if error is not None:
+        missing_reason = f"the arm failed before reporting it ({error})"
+    for name in METRIC_FIELDS:
+        value = _raw_value(raw, name)
+        if name in MX150_FIELDS:
+            pending_reason = (
+                f"{missing_reason}; MX150 fields come from the rima host"
+                if value is None
+                else None
+            )
+            if value is None and device == "mx150":
+                pending_reason = f"{missing_reason} on this MX150 host either"
+            entry[name] = _metric(
+                value, reason=pending_reason, command=mx150_command((arm,))
+            )
+        else:
+            entry[name] = _metric(value, reason=None if value is not None else missing_reason)
+
+    entry["parity"] = normalize_parity(raw, arm, default_tol=tol)
+    entry["parity_pass"] = entry["parity"]["pass"]
+    return entry
+
+
+# ---------------------------------------------------------------------------
+# throughput guard
+# ---------------------------------------------------------------------------
+def probe_arm(
+    arm: str, base: PretrainConfig, data, steps: int, sync_hook=None
+) -> dict:
+    """One short timed run of an arm; records tok/s (reported or wall-clock)."""
+    cfg = replace(base, arm=arm, steps=int(steps))
+    tokens = int(steps) * cfg.batch_size * cfg.seq_len
+    start = time.perf_counter()
+    try:
+        raw = pretrain.train_arm(cfg, data, sync_hook=sync_hook) or {}
+        wall_s = time.perf_counter() - start
+        reported = raw.get("train_tok_s")
+        if reported is not None and float(reported) > 0:
+            tok_s, source = float(reported), "train_tok_s"
+        elif wall_s > 0:
+            tok_s, source = tokens / wall_s, "wall_clock"
+        else:  # pragma: no cover - a clock is always positive
+            tok_s, source = None, None
+        return {
+            "status": "MEASURED",
+            "reason": None,
+            "steps": int(steps),
+            "tokens": tokens,
+            "wall_s": wall_s,
+            "tok_s": tok_s,
+            "tok_s_source": source,
+        }
+    except Exception as exc:  # noqa: BLE001 - recorded, never swallowed silently
+        return {
+            "status": "FAILED",
+            "reason": f"{type(exc).__name__}: {exc}",
+            "steps": int(steps),
+            "tokens": tokens,
+            "wall_s": time.perf_counter() - start,
+            "tok_s": None,
+            "tok_s_source": None,
+        }
+
+
+def probe_arms(settings: BakeoffSettings, base: PretrainConfig, matched_steps: int,
+               sync_hook=None) -> dict:
+    """Probe every arm (short timed run) before the matched-token commitment."""
+    steps = max(1, min(int(settings.probe_steps), int(matched_steps)))
+    probes = {
+        arm: probe_arm(arm, base, settings.data, steps, sync_hook=sync_hook)
+        for arm in settings.arms
+    }
+    probes["_meta"] = {
+        "probe_steps": steps,
+        "probe_tokens_per_arm": steps * base.batch_size * base.seq_len,
+        "probe_wall_s": sum(p.get("wall_s") or 0.0 for p in probes.values() if isinstance(p, dict)),
+        "note": "short timed measurement; the guard uses the projected full-budget wall clock",
+    }
+    return probes
+
+
+def plan_budget(
+    probes: dict,
+    matched_tokens: int,
+    tokens_per_step: int,
+    *,
+    cap_ratio: float = THROUGHPUT_CAP_RATIO,
+    guard_arm: str = GUARD_ARM,
+) -> dict:
+    """Apply the throughput guard: cap the guard arm at cap_ratio x the slowest other.
+
+    The cap is wall-clock seconds for the matched-token budget, measured from
+    the probes. When projected guard-arm time exceeds it, the guard arm runs
+    fewer tokens (a whole number of steps), marked ``tokens_capped``.
+    """
+    matched_steps = max(1, int(matched_tokens) // int(tokens_per_step))
+    result = {
+        "guard_arm": guard_arm,
+        "cap_ratio": float(cap_ratio),
+        "matched_tokens": int(matched_tokens),
+        "matched_steps": matched_steps,
+        "status": "PENDING",
+        "triggered": None,
+        "cap_s": None,
+        "reason": None,
+        "arm_c": {
+            "steps": matched_steps,
+            "tokens": matched_steps * int(tokens_per_step),
+            "truncated": False,
+            "tok_s": None,
+            "projected_s": None,
+            "reason": "guard not evaluated",
+        },
+    }
+    if guard_arm not in probes or not isinstance(probes.get(guard_arm), dict):
+        result["reason"] = f"guard arm {guard_arm!r} is not in this run"
+        result["status"] = "NOT_APPLICABLE"
+        return result
+
+    guard = probes[guard_arm]
+    others = {
+        arm: probe
+        for arm, probe in probes.items()
+        if arm != guard_arm
+        and isinstance(probe, dict)
+        and probe.get("status") == "MEASURED"
+        and probe.get("tok_s")
+    }
+    if not others or not guard.get("tok_s") or guard.get("status") != "MEASURED":
+        result["reason"] = (
+            "the guard arm or every other arm needs a measured tok/s first "
+            f"(guard: {guard.get('status')}, others measured: {sorted(others)})"
+        )
+        result["arm_c"]["reason"] = result["reason"]
+        return result
+
+    slowest_arm = max(others, key=lambda arm: matched_tokens / others[arm]["tok_s"])
+    slowest_s = matched_tokens / others[slowest_arm]["tok_s"]
+    cap_s = cap_ratio * slowest_s
+    guard_tok_s = float(guard["tok_s"])
+    projected_s = matched_tokens / guard_tok_s
+    triggered = projected_s > cap_s
+
+    steps = matched_steps
+    if triggered:
+        allowed_tokens = cap_s * guard_tok_s
+        steps = min(matched_steps, max(1, int(allowed_tokens // tokens_per_step)))
+
+    result.update(
+        {
+            "status": "MEASURED",
+            "triggered": bool(triggered),
+            "cap_s": cap_s,
+            "slowest_other_arm": slowest_arm,
+            "slowest_other_projected_s": slowest_s,
+            "reason": None,
+        }
+    )
+    result["arm_c"] = {
+        "steps": steps,
+        "tokens": steps * int(tokens_per_step),
+        "truncated": steps < matched_steps,
+        "tok_s": guard_tok_s,
+        "projected_s": projected_s,
+        "reason": (
+            f"cap {cap_s:.1f}s = {cap_ratio:g}x the slowest other arm "
+            f"({slowest_arm}, {slowest_s:.1f}s projected); Arm C at "
+            f"{guard_tok_s:.0f} tok/s would need {projected_s:.1f}s -> "
+            f"ran {steps}/{matched_steps} steps "
+            f"({steps * tokens_per_step}/{matched_tokens} tokens)"
+            if triggered
+            else (
+                f"{projected_s:.1f}s projected <= cap {cap_s:.1f}s "
+                f"({cap_ratio:g}x the slowest other arm, {slowest_arm})"
+            )
+        ),
+    }
+    return result
+
+
+# ---------------------------------------------------------------------------
+# decision rule (§8 Phase 2) - applied by code, never by prose
+# ---------------------------------------------------------------------------
+def arm_eligibility(
+    entry: dict,
+    *,
+    min_inference_tok_s: float = MIN_INFERENCE_TOK_S,
+    max_inference_p99_ms: float = MAX_INFERENCE_P99_MS,
+) -> dict:
+    """Whether one arm satisfies the decision constraints, and why not."""
+    reasons: list[str] = []
+    pending = False
+
+    if entry["bpb"]["value"] is None:
+        reasons.append("bpb PENDING")
+        pending = True
+
+    inference = entry["inference_tok_s"]["value"]
+    if inference is None:
+        reasons.append("MX150 inference tok/s PENDING")
+        pending = True
+    elif inference < min_inference_tok_s:
+        reasons.append(
+            f"MX150 inference {inference:g} tok/s < {min_inference_tok_s:g} tok/s floor"
+        )
+
+    p99 = entry["inference_p99_ms"]["value"]
+    if p99 is None:
+        reasons.append("MX150 p99 PENDING")
+        pending = True
+    elif p99 > max_inference_p99_ms:
+        reasons.append(f"MX150 p99 {p99:g} ms > {max_inference_p99_ms:g} ms cap")
+
+    parity = entry["parity"]
+    if parity["status"] == "PENDING":
+        reasons.append("parity PENDING")
+        pending = True
+    elif parity["status"] == "FAIL":
+        failed = ", ".join(
+            f"{name}={check['value']:.3g}>{check['tol']:g}"
+            for name, check in parity["checks"].items()
+            if check["pass"] is False
+        )
+        reasons.append(f"parity FAIL ({failed})")
+    # NOT_APPLICABLE (window attention) is not a failure: nothing is contracted.
+
+    return {"eligible": not reasons, "reasons": reasons, "pending": pending}
+
+
+def decide(
+    arms: dict[str, dict],
+    *,
+    min_inference_tok_s: float = MIN_INFERENCE_TOK_S,
+    max_inference_p99_ms: float = MAX_INFERENCE_P99_MS,
+) -> dict:
+    """Apply the locked decision rule to normalized arm entries.
+
+    best bpb subject to MX150 >= min tok/s (p99 <= max) and parity pass;
+    tie -> faster arm (train tok/s). Pure function: the gate exercises it.
+    """
+    order = [arm for arm in BAKEOFF_ARMS if arm in arms]
+    order += sorted(arm for arm in arms if arm not in order)
+    rows = {
+        arm: arm_eligibility(
+            arms[arm],
+            min_inference_tok_s=min_inference_tok_s,
+            max_inference_p99_ms=max_inference_p99_ms,
+        )
+        for arm in order
+    }
+    eligible = [arm for arm in order if rows[arm]["eligible"]]
+
+    def speed(arm: str) -> float:
+        value = arms[arm]["train_tok_s"]["value"]
+        return float(value) if value is not None else float("-inf")
+
+    tied: list[str] = []
+    tie_broken = False
+    if eligible:
+        best_bpb = min(arms[arm]["bpb"]["value"] for arm in eligible)
+        tied = [
+            arm
+            for arm in eligible
+            if math.isclose(
+                arms[arm]["bpb"]["value"], best_bpb, rel_tol=1e-9, abs_tol=0.0
+            )
+        ]
+        winner = max(tied, key=lambda arm: (speed(arm), -order.index(arm)))
+        tie_broken = len(tied) > 1
+        status = "DECIDED"
+        reason = (
+            f"best bpb among eligible arms: {winner} "
+            f"(bpb {arms[winner]['bpb']['value']:.4f})"
+        )
+        if tie_broken:
+            reason += f"; {len(tied)}-way bpb tie broken by train tok/s"
+    else:
+        winner = None
+        status = "PENDING" if any(rows[arm]["pending"] for arm in order) else "NO_ELIGIBLE_ARM"
+        reason = "no arm satisfies the decision constraints"
+
+    rejected: dict[str, dict] = {}
+    for arm in order:
+        if arm == winner:
+            continue
+        if rows[arm]["eligible"]:
+            if winner is not None and arm in tied:
+                why = (
+                    f"tied on bpb, slower ({speed(arm):g} vs {speed(winner):g} tok/s)"
+                )
+            else:
+                why = (
+                    f"higher bpb ({arms[arm]['bpb']['value']:.4f} vs "
+                    f"{arms[winner]['bpb']['value']:.4f})"
+                )
+        else:
+            why = "ineligible: " + "; ".join(rows[arm]["reasons"])
+        rejected[arm] = {
+            "bpb": arms[arm]["bpb"]["value"],
+            "train_tok_s": arms[arm]["train_tok_s"]["value"],
+            "eligible": rows[arm]["eligible"],
+            "reasons": rows[arm]["reasons"],
+            "why_not_winner": why,
+        }
+
+    return {
+        "rule": DECISION_RULE,
+        "constraints": {
+            "min_inference_tok_s": min_inference_tok_s,
+            "max_inference_p99_ms": max_inference_p99_ms,
+        },
+        "status": status,
+        "reason": reason,
+        "winner": winner,
+        "winner_label": ARM_LABELS.get(winner) if winner else None,
+        "tie_broken_by_speed": tie_broken,
+        "tied_on_bpb": tied,
+        "eligible": eligible,
+        "rejected": rejected,
+    }
+
+
+def confirm_rerun(
+    screening: dict, rerun: dict, *, fallback_tol: float = SEED2_BPB_TOL
+) -> dict:
+    """Compare the winner's seed-2 rerun with its screening number.
+
+    CONFIRMED only when the rerun still satisfies every decision constraint
+    AND its bpb is within 2 x combined SE of the screening bpb (fallback: the
+    0.02 nats/byte §7.1 default when SEs are unavailable).
+    """
+    first, second = screening["bpb"]["value"], rerun["bpb"]["value"]
+    delta = abs(second - first) if (first is not None and second is not None) else None
+    se_first, se_second = screening["bpb_se"]["value"], rerun["bpb_se"]["value"]
+    if se_first is not None and se_second is not None:
+        tol = 2.0 * math.hypot(se_first, se_second)
+        tol_source = "2 x combined SE"
+    else:
+        tol = fallback_tol
+        tol_source = "default 0.02 nats/byte (§7.1 NO-REGRESSION default; SE unavailable)"
+    constraints = arm_eligibility(rerun)
+    if delta is None or constraints["pending"]:
+        status = "PENDING"
+    elif constraints["eligible"] and delta <= tol:
+        status = "CONFIRMED"
+    else:
+        status = "NOT_CONFIRMED"
+    reasons = list(constraints["reasons"])
+    if delta is not None and delta > tol:
+        reasons.append(f"bpb moved {delta:.4f} > tolerance {tol:.4f}")
+    return {
+        "status": status,
+        "confirmed": status == "CONFIRMED",
+        "screening_bpb": first,
+        "rerun_bpb": second,
+        "bpb_delta": delta,
+        "tolerance": tol,
+        "tolerance_source": tol_source,
+        "constraints": constraints,
+        "reasons": reasons,
+    }
+
+
+# ---------------------------------------------------------------------------
+# one real arm run
+# ---------------------------------------------------------------------------
+def run_arm(cfg: PretrainConfig, data, sync_hook=None) -> tuple[dict, str | None]:
+    """Run train_arm once; an arm failure is returned, not raised."""
+    try:
+        raw = pretrain.train_arm(cfg, data, sync_hook=sync_hook)
+        return dict(raw or {}), None
+    except Exception as exc:  # noqa: BLE001 - one arm must not lose the others' results
+        return {}, f"{type(exc).__name__}: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# matching (tokens/bytes)
+# ---------------------------------------------------------------------------
+def matching_report(entries: dict[str, dict]) -> dict:
+    """Matched-budget audit: tokens (and bytes when reported) per arm."""
+    tokens = {arm: entry["tokens"] for arm, entry in entries.items()}
+    bytes_seen = {arm: entry["bytes_seen"]["value"] for arm, entry in entries.items()}
+    guard = GUARD_ARM if GUARD_ARM in entries else None
+    non_guard = {arm: tok for arm, tok in tokens.items() if arm != guard}
+    tokens_matched = len(set(non_guard.values())) <= 1
+    reported_bytes = {arm: value for arm, value in bytes_seen.items() if value is not None}
+    bytes_matched = (
+        len(set(reported_bytes.values())) <= 1 if len(reported_bytes) == len(bytes_seen) else None
+    )
+    return {
+        "tokens": tokens,
+        "tokens_matched_except_guard": tokens_matched,
+        "bytes": bytes_seen,
+        "bytes_matched": bytes_matched,
+        "arm_c_capped": bool(guard and entries[guard]["tokens_capped"]),
+        "note": (
+            "all arms run at matched tokens; Arm C may run fewer tokens by the "
+            "throughput guard (marked tokens_capped)"
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# orchestration
+# ---------------------------------------------------------------------------
+def base_config(settings: BakeoffSettings) -> PretrainConfig:
+    """The shared PretrainConfig every arm is derived from (matched shape)."""
+    return PretrainConfig(
+        arm=settings.arms[0],
+        batch_size=settings.batch_size,
+        seq_len=settings.seq_len,
+        seed=settings.screening_seed,
+        sync=settings.sync,
+        out_dir=settings.run_dir,
+        extras={"device": settings.device, "bakeoff": True},
+    )
+
+
+def _open_sync_hook(settings: BakeoffSettings):
+    if not settings.sync:
+        return None
+    from tmt3.train import sync_hook
+
+    return sync_hook.open_sync_hook(settings.run_dir)
+
+
+def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
+    """Probe -> guard -> screening -> decision -> seed-2 rerun; returns the artefact."""
+    settings = DEFAULT if settings is None else settings
+    settings.validate()
+    base = base_config(settings)
+    tokens_per_step = settings.tokens_per_step
+    matched_steps = max(1, int(settings.tokens) // tokens_per_step)
+    matched_tokens = matched_steps * tokens_per_step
+
+    hook = _open_sync_hook(settings)
+    try:
+        probes = probe_arms(settings, base, matched_steps, sync_hook=hook)
+        guard = plan_budget(
+            probes,
+            matched_tokens,
+            tokens_per_step,
+            cap_ratio=settings.cap_ratio,
+        )
+
+        screening: dict[str, dict] = {}
+        for arm in settings.arms:
+            steps = guard["arm_c"]["steps"] if arm == GUARD_ARM else matched_steps
+            cfg = replace(base, arm=arm, steps=steps, seed=settings.screening_seed)
+            raw, error = run_arm(cfg, settings.data, hook)
+            screening[arm] = normalize_metrics(
+                raw,
+                arm,
+                tol=settings.parity_tol,
+                error=error,
+                steps=steps,
+                tokens=steps * tokens_per_step,
+                tokens_capped=steps < matched_steps,
+                device=settings.device,
+            )
+
+        decision = decide(
+            screening,
+            min_inference_tok_s=settings.min_inference_tok_s,
+            max_inference_p99_ms=settings.max_inference_p99_ms,
+        )
+
+        rerun = None
+        if decision["winner"] is not None:
+            winner = decision["winner"]
+            steps = screening[winner]["steps"]
+            cfg = replace(base, arm=winner, steps=steps, seed=settings.winner_seed)
+            raw, error = run_arm(cfg, settings.data, hook)
+            entry = normalize_metrics(
+                raw,
+                winner,
+                tol=settings.parity_tol,
+                error=error,
+                steps=steps,
+                tokens=steps * tokens_per_step,
+                tokens_capped=steps < matched_steps,
+                device=settings.device,
+            )
+            rerun = {
+                "seed": settings.winner_seed,
+                "arm": winner,
+                "metrics": entry,
+                "confirmation": confirm_rerun(screening[winner], entry),
+            }
+    finally:
+        if hook is not None:
+            hook.drain_at_exit()
+
+    decision_status = "PENDING"
+    if decision["status"] == "DECIDED":
+        if rerun is None:  # pragma: no cover - a winner always gets rerun
+            decision_status = "PROVISIONAL"
+        elif rerun["confirmation"]["status"] == "CONFIRMED":
+            decision_status = "LOCKED"
+        else:  # PENDING or NOT_CONFIRMED: the winner is not locked yet
+            decision_status = "PROVISIONAL"
+
+    matching = matching_report(screening)
+    artifact = {
+        "tool": "run_bakeoff",
+        "plan": (
+            "TMT-UNIFIED-PLAN.md §8 Phase 2 (substrate + speed bake-off) + "
+            "§7.1 ruler 3 + §4.4 parity contracts; D1"
+        ),
+        "date": _timestamp(),
+        "provenance": {
+            "git_sha": git_sha(),
+            "git_sha_available": git_sha() is not None,
+            "host": platform.node(),
+            "platform": platform.platform(),
+            "python": platform.python_version(),
+            "device": settings.device,
+            "mx150_host": MX150_SSH_HOST,
+            "mx150_command": mx150_command(),
+            "seeds": {
+                "screening": settings.screening_seed,
+                "winner_rerun": settings.winner_seed,
+            },
+            "arms": list(settings.arms),
+            "labels": {arm: ARM_LABELS.get(arm, arm) for arm in settings.arms},
+        },
+        "budget": {
+            "requested_tokens": int(settings.tokens),
+            "matched_tokens": matched_tokens,
+            "matched_steps": matched_steps,
+            "tokens_per_step": tokens_per_step,
+            "batch_size": settings.batch_size,
+            "seq_len": settings.seq_len,
+            "probe_steps": probes["_meta"]["probe_steps"],
+            "probe_tokens_per_arm": probes["_meta"]["probe_tokens_per_arm"],
+        },
+        "throughput_guard": guard,
+        "screening": {"seed": settings.screening_seed, "arms": screening},
+        "matching": matching,
+        "decision": decision,
+        "seed2_rerun": rerun,
+        "decision_status": decision_status,
+    }
+    if settings.write:
+        write_artifact(artifact, settings.out)
+    return artifact
+
+
+# ---------------------------------------------------------------------------
+# printing
+# ---------------------------------------------------------------------------
+def _fmt_metric(metric: dict, digits: int = 3) -> str:
+    if metric["status"] != "MEASURED":
+        return "PENDING"
+    return f"{metric['value']:.{digits}f}"
+
+
+def _fmt_parity(entry: dict) -> str:
+    parity = entry["parity"]
+    if parity["status"] == "NOT_APPLICABLE":
+        return "n/a"
+    if parity["status"] == "PENDING":
+        return "PENDING"
+    if parity["status"] == "FAIL":
+        return "FAIL"
+    return "pass"
+
+
+def format_table(artifact: dict) -> str:
+    """Compact one-line-per-arm table of the screening run."""
+    entries = artifact["screening"]["arms"]
+    constraints = artifact["decision"]["constraints"]
+    header = (
+        f"{'arm':<7} {'lbl':<4} {'tokens':>8} {'bpb':>9} {'se':>8} {'train':>10} "
+        f"{'inf':>8} {'p99':>8} {'vram':>8}  {'parity':<7} eligible"
+    )
+    lines = [header]
+    for arm, entry in entries.items():
+        bpb = entry["bpb"]
+        bpb_text = (
+            f"{bpb['value']:.4f}" if bpb["status"] == "MEASURED" else "PENDING"
+        )
+        reasons = arm_eligibility(
+            entry,
+            min_inference_tok_s=constraints["min_inference_tok_s"],
+            max_inference_p99_ms=constraints["max_inference_p99_ms"],
+        )["reasons"]
+        eligible = "yes" if not reasons else "no"
+        lines.append(
+            f"{arm:<7} {entry['label']:<4} {str(entry['tokens']):>8} {bpb_text:>9} "
+            f"{_fmt_metric(entry['bpb_se'], 4):>8} {_fmt_metric(entry['train_tok_s'], 0):>10} "
+            f"{_fmt_metric(entry['inference_tok_s'], 1):>8} "
+            f"{_fmt_metric(entry['inference_p99_ms'], 1):>8} "
+            f"{_fmt_metric(entry['vram_mb'], 0):>8}  {_fmt_parity(entry):<7} {eligible}"
+        )
+    return "\n".join(lines)
+
+
+def format_decision(artifact: dict) -> str:
+    """Decision block: rule, winner, rejected alternatives, seed-2 confirmation."""
+    decision = artifact["decision"]
+    guard = artifact["throughput_guard"]
+    lines = ["", "=== decision (unified plan §8 Phase 2) ==="]
+    lines.append(f"rule: {decision['rule']}")
+    if guard["status"] == "MEASURED":
+        lines.append(
+            f"throughput guard: cap {guard['cap_s']:.1f}s "
+            f"({guard['cap_ratio']:g}x slowest other arm); "
+            f"Arm C {'CAPPED' if guard['triggered'] else 'within cap'}: "
+            f"{guard['arm_c']['tokens']}/{guard['matched_tokens']} tokens"
+        )
+    else:
+        lines.append(f"throughput guard: {guard['status']} ({guard['reason']})")
+    lines.append(
+        f"SCREENING seed {artifact['screening']['seed']}: {decision['status']} - "
+        f"{'winner ' + str(decision['winner']) if decision['winner'] else decision['reason']}"
+    )
+    for arm, rejected in decision["rejected"].items():
+        label = ARM_LABELS.get(arm, arm)
+        lines.append(f"  rejected {arm:<7} ({label}): {rejected['why_not_winner']}")
+    rerun = artifact["seed2_rerun"]
+    if rerun is None:
+        lines.append("seed-2 rerun: none (no winner)")
+    else:
+        confirmation = rerun["confirmation"]
+        lines.append(
+            f"seed-2 rerun: {rerun['arm']} {confirmation['status']} "
+            f"(bpb {confirmation['screening_bpb']} -> {confirmation['rerun_bpb']}, "
+            f"delta {confirmation['bpb_delta']}, tol {confirmation['tolerance']:.4f})"
+        )
+        for reason in confirmation["reasons"]:
+            lines.append(f"  {reason}")
+    lines.append(f"DECISION STATUS: {artifact['decision_status']}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--quick", action="store_true", help="gate-sized budget")
+    parser.add_argument("--tokens", type=int, default=None, help="matched token budget")
+    parser.add_argument("--arms", nargs="+", default=None, choices=BAKEOFF_ARMS)
+    parser.add_argument("--seeds", type=int, nargs=2, default=None,
+                        metavar=("SCREENING", "WINNER"),
+                        help="screening seed and winner rerun seed")
+    parser.add_argument("--probe-steps", type=int, default=None)
+    parser.add_argument("--cap-ratio", type=float, default=None,
+                        help="Arm C wall-clock cap relative to the slowest other arm")
+    parser.add_argument("--device", default=None,
+                        help="recorded device label (cpu | t4 | mx150)")
+    parser.add_argument("--sync", action="store_true", help="mirror checkpoints to HuggingFace")
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--json", action="store_true", help="also print the full JSON")
+    parser.add_argument("--no-write", action="store_true", help="do not write the artefact")
+    args = parser.parse_args(argv)
+
+    settings = QUICK if args.quick else DEFAULT
+    overrides: dict = {}
+    if args.tokens is not None:
+        overrides["tokens"] = args.tokens
+    if args.arms:
+        overrides["arms"] = tuple(args.arms)
+    if args.seeds:
+        overrides["screening_seed"], overrides["winner_seed"] = args.seeds
+    if args.probe_steps is not None:
+        overrides["probe_steps"] = args.probe_steps
+    if args.cap_ratio is not None:
+        overrides["cap_ratio"] = args.cap_ratio
+    if args.device:
+        overrides["device"] = args.device
+    if args.sync:
+        overrides["sync"] = True
+    if args.out is not None:
+        overrides["out"] = args.out
+    if args.no_write:
+        overrides["write"] = False
+    if overrides:
+        settings = replace(settings, **overrides)
+
+    artifact = run_bakeoff(settings)
+    print(format_table(artifact))
+    print(format_decision(artifact))
+    if args.json:
+        print(json.dumps(_jsonable(artifact), indent=2))
+    if settings.write:
+        print(f"\nwrote {settings.out}")
+    return 0 if artifact["decision_status"] != "PENDING" else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
