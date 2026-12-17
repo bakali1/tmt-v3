@@ -1,4 +1,4 @@
-"""Delta-rule linear layer, chunkwise-parallel training form (frozen interface).
+"""Delta-rule linear layer, chunkwise-parallel training form.
 
 Reference: unified plan §4.1 - state is a key->value matrix written by a
 one-step online gradient (delta rule), consuming the PREVIOUS layer's output,
@@ -7,13 +7,91 @@ Parity contract (§4.4): chunkwise-parallel vs sequential-recurrent outputs and
 gradients, rel-err <= 1e-4 against an fp32 reference (fp16 runs are judged at
 1e-3, see tools/bench_kernel.py).
 
-Filled in Phase 2 Wave 1 (W-C1).
+Convention (per batch, head): the state is ``S`` of shape ``[K, V]`` with
+``K = V = head_dim``. For token ``t`` with L2-normalized key ``k_t``, value
+``v_t``, write strength ``beta_t`` and query ``q_t``::
+
+    S_t = (I - beta_t k_t k_t^T) S_{t-1} + beta_t k_t v_t^T
+    o_t = q_t^T S_t
+
+i.e. the output reads the state *after* the token's own write (post-update),
+which is causal: ``S_t`` depends only on tokens ``<= t``.
+
+Two forms, one function:
+* :meth:`DeltaBlock.chunkwise` - training form. Inside a chunk the recurrence
+  is re-expressed in the WY representation: with ``u_t`` defined by
+  ``S_t = S_0 + sum_{j<=t} k_j u_j^T``, the chunk solves
+  ``(I + tril(diag(beta) K K^T, -1)) U = diag(beta) (V - K S_0)`` (FP32
+  triangular solve = the intra-chunk inversion), then
+  ``S_C = S_0 + K^T U`` and ``O = Q S_0 + tril(Q K^T) U``.
+* :meth:`DeltaBlock.recurrent` - inference form, the token-by-token recurrence.
+
+All block math runs in float32 (state, L2-normalized keys and the intra-chunk
+inversion are FP32 by contract, even when the input activations are half
+precision); the output is cast back to the input dtype.
+
+torch is not a repo dependency: the module imports without it, and the block
+constructs only when torch is importable (or ``$TMT_TORCH_SITE`` points at an
+offline torch site-packages).
 """
 
 from __future__ import annotations
 
+import os
+import sys
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
+
+
+# ---------------------------------------------------------------------------
+# optional torch (same convention as train/tracer.py and core/window_attn.py)
+# ---------------------------------------------------------------------------
+def _load_torch():
+    """Import torch, falling back to the offline CPU build at $TMT_TORCH_SITE."""
+    try:
+        import torch  # noqa: F401  (re-imported below for the return value)
+        return torch
+    except ModuleNotFoundError:
+        site = os.environ.get("TMT_TORCH_SITE")
+        if not site:
+            return None
+        if site not in sys.path:
+            sys.path.append(site)
+        try:
+            import torch
+            return torch
+        except ModuleNotFoundError:
+            return None
+
+
+#: The torch module (or None). Tests may monkeypatch this to simulate absence.
+torch = _load_torch()
+
+
+def _require_torch():
+    if torch is None:
+        raise RuntimeError(
+            "DeltaBlock needs torch; install it or point TMT_TORCH_SITE at the "
+            "offline CPU build."
+        )
+    return torch
+
+
+def _autocast_off(device):
+    """Keep the delta core in FP32 even under an outer AMP autocast region."""
+    t = _require_torch()
+    autocast = getattr(t, "autocast", None)
+    if autocast is None or device is None:
+        return nullcontext()
+    try:
+        return autocast(device_type=device.type, enabled=False)
+    except (TypeError, RuntimeError):
+        return nullcontext()
+
+
+#: Lower bound for the key norm before L2 normalization (never divide by 0).
+_KEY_EPS = 1e-6
 
 
 @dataclass
@@ -24,19 +102,200 @@ class DeltaState:
 
 
 class DeltaBlock:
+    """Gated delta-rule layer (chunkwise training form + recurrent inference)."""
+
     def __init__(self, d_model: int = 640, n_heads: int = 8, chunk: int = 64) -> None:
-        raise NotImplementedError
+        t = _require_torch()
+        if n_heads < 1:
+            raise ValueError(f"n_heads must be >= 1, got {n_heads}")
+        if d_model < 1 or d_model % n_heads:
+            raise ValueError(
+                f"d_model ({d_model}) must be divisible by n_heads ({n_heads})"
+            )
+        if chunk < 1:
+            raise ValueError(f"chunk must be >= 1, got {chunk}")
 
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.d_model // self.n_heads
+        self.chunk = int(chunk)
+
+        self.q_proj = t.nn.Linear(self.d_model, self.d_model, bias=False)
+        self.k_proj = t.nn.Linear(self.d_model, self.d_model, bias=False)
+        self.v_proj = t.nn.Linear(self.d_model, self.d_model, bias=False)
+        self.o_proj = t.nn.Linear(self.d_model, self.d_model, bias=False)
+        self.beta_proj = t.nn.Linear(self.d_model, self.n_heads)  # write strength
+        self.gate_proj = t.nn.Linear(self.d_model, self.n_heads)  # output gate
+
+        for lin in (self.q_proj, self.k_proj, self.v_proj, self.o_proj):
+            t.nn.init.xavier_uniform_(lin.weight)
+        t.nn.init.xavier_uniform_(self.beta_proj.weight)
+        t.nn.init.zeros_(self.beta_proj.bias)
+        t.nn.init.xavier_uniform_(self.gate_proj.weight)
+        t.nn.init.zeros_(self.gate_proj.bias)
+
+    # -- state -------------------------------------------------------------
     def init_state(self, batch: int, device: Any = None, dtype: Any = None) -> DeltaState:
-        raise NotImplementedError
+        """Zero state ``[batch, H, K, V]``.
 
+        ``dtype`` is accepted for interface compatibility but the state is
+        always float32: the FP32-state contract holds under AMP (plan §5).
+        """
+        t = _require_torch()
+        if batch < 0:
+            raise ValueError(f"batch must be >= 0, got {batch}")
+        return DeltaState(
+            s=t.zeros(
+                batch,
+                self.n_heads,
+                self.head_dim,
+                self.head_dim,
+                device=device,
+                dtype=t.float32,
+            )
+        )
+
+    def _state_tensor(self, state, batch: int, device) -> Any:
+        """Coerce ``state`` (DeltaState, raw tensor or None) to FP32 ``[B,H,K,V]``."""
+        t = _require_torch()
+        if state is None:
+            return t.zeros(
+                batch, self.n_heads, self.head_dim, self.head_dim,
+                device=device, dtype=t.float32,
+            )
+        if isinstance(state, DeltaState):
+            s = state.s
+            if s is None:
+                return t.zeros(
+                    batch, self.n_heads, self.head_dim, self.head_dim,
+                    device=device, dtype=t.float32,
+                )
+        elif isinstance(state, t.Tensor):
+            s = state
+        else:
+            raise TypeError(f"state must be a DeltaState or None, got {type(state)!r}")
+        expected = (batch, self.n_heads, self.head_dim, self.head_dim)
+        if tuple(s.shape) != expected:
+            raise ValueError(f"state shape mismatch: expected {expected}, got {tuple(s.shape)}")
+        return s.float().to(device)
+
+    # -- internals ---------------------------------------------------------
+    def _project(self, x):
+        """Project ``x`` [B, T, d_model] to the per-head delta-rule inputs.
+
+        Returns ``(q, k, v, beta, gate)``: ``q``/``k``/``v`` are FP32
+        ``[B, H, T, head_dim]`` (keys L2-normalized), ``beta`` FP32 ``[B, H, T]``
+        and ``gate`` FP32 ``[B, T, H]``.
+        """
+        t = _require_torch()
+        if x.dim() != 3:
+            raise ValueError(f"x must be [B, T, d_model], got shape {tuple(x.shape)}")
+        b, seq, d = x.shape
+        if d != self.d_model:
+            raise ValueError(f"expected d_model={self.d_model}, got {d}")
+        if seq < 1:
+            raise ValueError("x must contain at least one token")
+        h, dh = self.n_heads, self.head_dim
+
+        xf = x.float()
+        q = self.q_proj(xf).view(b, seq, h, dh).transpose(1, 2)
+        k = self.k_proj(xf).view(b, seq, h, dh).transpose(1, 2)
+        v = self.v_proj(xf).view(b, seq, h, dh).transpose(1, 2)
+        beta = t.sigmoid(self.beta_proj(xf).float()).transpose(1, 2)  # [B, H, T]
+        gate = t.sigmoid(self.gate_proj(xf).float())  # [B, T, H]
+
+        q, k, v = q.float(), k.float(), v.float()
+        # L2-normalized keys, always FP32 (plan §5).
+        k = k / k.norm(dim=-1, keepdim=True).clamp_min(_KEY_EPS)
+        return q, k, v, beta.float(), gate
+
+    def _finish(self, out_bhtd, gate, x_dtype):
+        """Gated output projection: [B, H, T, D] FP32 -> [B, T, d_model]."""
+        b, h, seq, dh = out_bhtd.shape
+        out = out_bhtd.transpose(1, 2) * gate[..., None]  # [B, T, H, D]
+        out = self.o_proj(out.reshape(b, seq, h * dh))
+        return out.to(x_dtype)
+
+    # -- public interface --------------------------------------------------
     def chunkwise(self, x, state: DeltaState | None = None):
-        """Training form (chunkwise-parallel). Returns (out, new_state)."""
-        raise NotImplementedError
+        """Training form (chunkwise-parallel). Returns (out, new_state).
+
+        ``x`` is ``[B, T, d_model]``; the sequence is processed in chunks of
+        ``self.chunk`` (the tail chunk is zero-padded and sliced back off).
+        """
+        t = _require_torch()
+        q, k, v, beta, gate = self._project(x)
+        b, h, seq, dh = q.shape
+        s = self._state_tensor(state, b, q.device)
+
+        with _autocast_off(q.device):
+            c = self.chunk
+            n_chunks = (seq + c - 1) // c
+            pad = n_chunks * c - seq
+            if pad:
+                q = t.nn.functional.pad(q, (0, 0, 0, pad))
+                k = t.nn.functional.pad(k, (0, 0, 0, pad))
+                v = t.nn.functional.pad(v, (0, 0, 0, pad))
+                beta = t.nn.functional.pad(beta, (0, pad))
+
+            eye = t.eye(c, dtype=t.float32, device=q.device)
+            outs = []
+            for ci in range(n_chunks):
+                sl = slice(ci * c, (ci + 1) * c)
+                qc, kc, vc = q[:, :, sl], k[:, :, sl], v[:, :, sl]
+                bc = beta[:, :, sl]
+
+                # Intra-chunk inversion (FP32): (I + tril(diag(beta) K K^T, -1))
+                # is unit lower triangular; solve it against diag(beta) [V; K].
+                kk = kc @ kc.transpose(-1, -2)
+                a = eye + t.tril(kk * bc[..., :, None], diagonal=-1)
+                rhs = t.cat((vc, kc), dim=-1) * bc[..., None]
+                sol = t.linalg.solve_triangular(
+                    a, rhs, upper=False, unitriangular=True
+                )
+                w, u = sol.split((dh, dh), dim=-1)
+
+                v_new = w - u @ s                       # corrected values
+                o = qc @ s + t.tril(qc @ kc.transpose(-1, -2)) @ v_new
+                s = s + kc.transpose(-1, -2) @ v_new     # state at chunk end
+                outs.append(o)
+
+            out = t.cat(outs, dim=2)[:, :, :seq]
+
+        return self._finish(out, gate, x.dtype), DeltaState(s=s)
 
     def recurrent(self, x, state: DeltaState | None = None):
         """Inference form (sequential recurrence). Returns (out, new_state)."""
-        raise NotImplementedError
+        t = _require_torch()
+        q, k, v, beta, gate = self._project(x)
+        b, _, seq, _ = q.shape
+        s = self._state_tensor(state, b, q.device)
+
+        with _autocast_off(q.device):
+            outs = []
+            for i in range(seq):
+                qi, ki, vi, bi = q[:, :, i], k[:, :, i], v[:, :, i], beta[:, :, i]
+                err = vi - t.einsum("bhk,bhkv->bhv", ki, s)
+                s = s + bi[..., None, None] * ki[..., :, None] * err[..., None, :]
+                outs.append(t.einsum("bhk,bhkv->bhv", qi, s))
+            out = t.stack(outs, dim=2)
+
+        return self._finish(out, gate, x.dtype), DeltaState(s=s)
 
     def parameters(self):
-        raise NotImplementedError
+        """Trainable tensors, in a stable order: q, k, v, o, beta, gate."""
+        out = []
+        for lin in (
+            self.q_proj, self.k_proj, self.v_proj, self.o_proj,
+            self.beta_proj, self.gate_proj,
+        ):
+            out.extend(lin.parameters())
+        return out
+
+    def named_parameters(self) -> dict[str, Any]:
+        """``name -> tensor`` view for the optimizer parameter-role API."""
+        return {
+            f"{mod}.{name}": p
+            for mod in ("q_proj", "k_proj", "v_proj", "o_proj", "beta_proj", "gate_proj")
+            for name, p in getattr(self, mod).named_parameters()
+        }
