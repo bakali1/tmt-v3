@@ -8,9 +8,11 @@ import inspect
 
 from tmt3 import checkpoint_hub, config
 from tmt3 import consolidate, core, experts, serve, store, train  # empty packages import
-from tmt3.data import contamination
+from tmt3.data import contamination, synthetic
 from tmt3.eval import ce_ruler, cl_ruler, ngram, retrieval
 from tmt3.formats import expert_package, lifelog
+from tmt3.store import embedding, read_path, slot_store
+from tmt3.train import tracer
 
 
 def test_config_interface():
@@ -48,3 +50,20 @@ def test_formats_interface():
 def test_contamination_interface():
     assert callable(contamination.check_overlap)
     assert hasattr(contamination, "Report")
+
+
+def test_phase1_interfaces():
+    assert callable(slot_store.SlotStore)
+    assert callable(slot_store.SurpriseBuffer)
+    assert hasattr(slot_store, "RetrievedSlot")
+    assert hasattr(slot_store, "RetrievabilityViolation")
+    assert callable(embedding.HashingEmbedder)
+    assert hasattr(embedding, "EmbedderProtocol")
+    assert read_path.READ_ARMS == ("dense", "bm25", "hybrid_rrf", "no_store")
+    assert callable(read_path.pack_context)
+    assert hasattr(read_path, "PackedContext")
+    assert synthetic.DOMAINS == ("A", "B", "C")
+    assert callable(synthetic.generate_stream)
+    assert callable(synthetic.recall_queries)
+    assert callable(tracer.run_trace)
+    assert hasattr(tracer, "TraceResult")

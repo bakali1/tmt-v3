@@ -126,6 +126,8 @@ nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader && PYTHONPATH=<t4-
 - Phase-2 consequence: Arm B (if reinstated) must run the compiled FLA
   Triton chunkwise kernel (`scale=1.0`, FP32 state) - never the sequential
   PyTorch form, which is 7.3k tok/s on T4.
+- Phase-2 Arm B is therefore: compiled FLA Triton chunkwise delta, `scale=1.0`,
+  FP32 state, with a `head_dim=64` sweep - not pure sequential PyTorch.
 - Phase-2 input (recorded, not decided): `head_dim=80` is not a power of two;
   `heads=10, head_dim=64` keeps `d_model=640`, fits Tensor-Core tiles and
   shrinks delta state by 20% - re-measure in Phase 2, do not change the
