@@ -236,6 +236,12 @@ def test_select_providers_never_labels_cpu_as_mx150():
     assert sel["device_label"] == "cpu"
 
 
+def test_mx150_host_defaults_to_rima():
+    import os
+
+    assert check_embedder.MX150_SSH_HOST == os.environ.get("TMT_MX150_SSH", "baku@rima")
+
+
 def test_resolve_device_label_requires_initialized_cuda():
     """Gate: an available-but-broken CUDA provider must not keep a GPU label."""
     available = ["CUDAExecutionProvider", "CPUExecutionProvider"]

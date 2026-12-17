@@ -55,7 +55,8 @@ MODEL_ID = "sentence-transformers/all-MiniLM-L6-v2"
 #: Upstream licence per the model card (must still be verified in a snapshot).
 KNOWN_UPSTREAM_LICENSE = "Apache-2.0"
 
-MX150_SSH_HOST = os.environ.get("TMT_MX150_SSH", "mx150")
+#: The MX150 host is named ``rima`` (Tailscale; user baku, root via root@rima).
+MX150_SSH_HOST = os.environ.get("TMT_MX150_SSH", "baku@rima")
 
 _SEARCH_ROOTS = (
     "~/.cache/huggingface/hub",
