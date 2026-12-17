@@ -148,8 +148,10 @@ def probe_t4(local):
     }
 
 
-def precision_profiles(mx150):
-    """§5 precision matrix, resolved against the pinned MX150 profile."""
+def precision_profiles(mx150, t4=None):
+    """§5 precision matrix, resolved against the probed devices."""
+    t4 = t4 or {}
+    t4_measured = t4.get("status") == "MEASURED"
     profiles = {
         "cpu": {
             "device": "cpu",
@@ -172,8 +174,12 @@ def precision_profiles(mx150):
                 "delta_inversions",
                 "gates",
             ],
-            "vram_gb": 16,
-            "status": "PENDING(T4)",
+            "vram_gb": (
+                round(t4["memory_total_mib"] / 1024)
+                if t4_measured and t4.get("memory_total_mib")
+                else 16
+            ),
+            "status": "MEASURED" if t4_measured else "PENDING(T4)",
             "note": "FP16 AMP + GradScaler; no BF16/TF32 on Turing; SDPA mem-efficient",
         },
     }
@@ -197,7 +203,7 @@ def build_profile(with_ssh=True):
         "command": MX150_PROBE_COMMAND,
     }
     t4 = probe_t4(local)
-    profiles = precision_profiles(mx150)
+    profiles = precision_profiles(mx150, t4)
     return {
         "tool": "probe_hardware",
         "plan": (

@@ -171,8 +171,28 @@ def test_hardware_profile_pins_exactly_one_mx150_profile():
     assert mx150["memory_total_mib"] >= 0
     # the T4 profile is recorded even when the GPU is not here
     assert profile["precision_profiles"]["t4"]["precision"] == "fp16-amp"
-    assert profile["precision_profiles"]["t4"]["status"] == "PENDING(T4)"
+    t4_measured = profile["devices"]["t4"]["status"] == "MEASURED"
+    assert profile["precision_profiles"]["t4"]["status"] == (
+        "MEASURED" if t4_measured else "PENDING(T4)"
+    )
     assert profile["precision_profiles"]["cpu"]["precision"] == "fp32"
+
+
+def test_t4_profile_status_follows_probe():
+    """The t4 precision profile must reflect the probe, not a hardcoded PENDING."""
+    import probe_hardware
+
+    pending = probe_hardware.precision_profiles(
+        {"pinned_profile": None}, {"status": "PENDING"}
+    )
+    assert pending["t4"]["status"] == "PENDING(T4)"
+    assert pending["t4"]["vram_gb"] == 16
+    measured = probe_hardware.precision_profiles(
+        {"pinned_profile": None},
+        {"status": "MEASURED", "memory_total_mib": 15360},
+    )
+    assert measured["t4"]["status"] == "MEASURED"
+    assert measured["t4"]["vram_gb"] == 15  # 15360 MiB, not the nominal 16 GB
 
 
 # ---------------------------------------------------------------------------
