@@ -50,3 +50,32 @@ bpb subject to the MX150 floor and parity gate; tie goes to the faster arm.
 ## Evidence
 
 None yet - Phase 2 has not run; `results/kernel_bench.json` is pending.
+
+### Addendum 2026-12-17 (W9 integration): Phase 0 kernel gate recorded
+
+The CPU proxy has now run and `results/kernel_bench.json` is recorded (gitignored
+artefact; this addendum is the committed summary). Final verdict: **PENDING(T4)** -
+no sm75 GPU is available in this environment, so the flip rule has **NOT** been
+executed. The CPU proxy ratio is informational only and does not flip the
+dream-core default; D1 stays hybrid delta+window until the T4 measurement.
+
+Shape: one block at reference scale (`d_model=640`, 8 heads x 80, seq 1024,
+batch 2, delta chunk 64, window 512), FP32 on CPU. Parity is relative L2 error
+against float64 references; the §4.4 tolerance is 1e-4.
+
+| arm | tok/s | parity rel-err | parity |
+|---|---|---|---|
+| chunkwise delta, pure-PyTorch proxy (NOT the FLA kernel) | 102,710.4 | 2.92e-07 | within the 1e-4 tolerance |
+| sequential-recurrent delta, pure PyTorch | 11,555.7 | 3.02e-07 | within the 1e-4 tolerance |
+| SDPA sliding-window attention | 65,138.8 | 1.63e-07 | within the 1e-4 tolerance |
+
+- FLA Triton arm: PENDING - `ModuleNotFoundError: No module named 'fla'`; neither
+  `fla` nor `triton` exists anywhere offline on this machine (checked in the torch
+  site-packages and on disk). Nothing is ever installed here.
+- CPU proxy window/chunkwise slowdown factor: 0.634 - would not flip even if a T4
+  matched the CPU ratio; informational only.
+- Exact T4 command (run it on the T4 box; it records FP16 tok/s and parity):
+
+```
+nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader && PYTHONPATH=<t4-env-site-packages-with-fla+triton> python tools/bench_kernel.py --device cuda --dtype float16 --out results/kernel_bench_t4.json
+```
