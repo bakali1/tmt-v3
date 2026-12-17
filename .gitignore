@@ -1,5 +1,5 @@
 # Data & artefacts (never commit corpora, checkpoints, weights)
-data/
+/data/
 runs/
 checkpoints/
 results/*.json
