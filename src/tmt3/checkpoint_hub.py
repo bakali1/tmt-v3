@@ -98,6 +98,10 @@ class HubStateMismatchError(HubError):
     """A manifest's pinned store state disagrees with the checkpoint."""
 
 
+class HfTokenMissingError(HubError):
+    """No HuggingFace token was found (checked at use time, never at import)."""
+
+
 @dataclass(frozen=True)
 class Manifest:
     """Content-addressed checkpoint manifest.
@@ -632,13 +636,44 @@ def _manifest_payload(manifest: Manifest) -> bytes:
     return (json.dumps(manifest.to_dict(), indent=2, sort_keys=True) + "\n").encode()
 
 
+def _checked_manifest_payload(
+    manifest_json: str | Path | bytes, manifest: Manifest
+) -> bytes:
+    """Bytes of ``manifest_json`` after checking they describe ``manifest``."""
+    try:
+        payload = (
+            bytes(manifest_json)
+            if isinstance(manifest_json, (bytes, bytearray))
+            else Path(manifest_json).read_bytes()
+        )
+    except OSError as exc:
+        raise HubError(
+            f"{manifest.tag}: cannot read the manifest record ({type(exc).__name__})"
+        ) from None
+    try:
+        parsed = Manifest.from_dict(json.loads(payload))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HubError(f"{manifest.tag}: manifest record is invalid: {exc}") from None
+    if parsed.sha256 != manifest.sha256:
+        raise HubCorruptionError(
+            f"{manifest.tag}: manifest record describes {parsed.sha256[:12]}, "
+            f"not {manifest.sha256[:12]}"
+        )
+    return payload
+
+
 @runtime_checkable
 class RemoteBackend(Protocol):
     """What the sync queue needs from a remote mirror."""
 
     repo_id: str
 
-    def upload(self, manifest: Manifest, source: str | Path) -> None: ...
+    def upload(
+        self,
+        manifest: Manifest,
+        blob: str | Path,
+        manifest_json: str | Path | bytes | None = None,
+    ) -> str: ...
 
     def verify(self, manifest: Manifest) -> bool: ...
 
@@ -648,9 +683,15 @@ class RemoteBackend(Protocol):
 
     def download_manifest(self, sha256: str) -> Manifest: ...
 
+    def download_latest(self, dest: str | Path) -> Manifest | None: ...
+
     def latest(self) -> Manifest | None: ...
 
     def set_latest(self, manifest: Manifest) -> None: ...
+
+    def remote_sha256(self, tag: str) -> str | None: ...
+
+    def list_tags(self) -> list[str]: ...
 
 
 class HfRemote:
@@ -681,6 +722,7 @@ class HfRemote:
         self._token = hf_token() if token is None else token
         self._hf = hf
         self._api_obj: Any = None
+        self._manifests_cache: list[Manifest] | None = None
 
     def __repr__(self) -> str:  # never the token
         return f"HfRemote(repo_id={self.repo_id!r})"
@@ -697,7 +739,7 @@ class HfRemote:
 
     def _require_token(self) -> None:
         if not self._token:
-            raise HubError(
+            raise HfTokenMissingError(
                 f"no HuggingFace token: set ${HF_TOKEN_ENV} or run `hf auth login` "
                 "(writes ~/.cache/huggingface/token)"
             )
@@ -738,35 +780,52 @@ class HfRemote:
 
     # -- RemoteBackend ------------------------------------------------
 
-    def upload(self, manifest: Manifest, source: str | Path) -> None:
-        """Upload one checkpoint (blob + manifest record); idempotent per bytes."""
+    def upload(
+        self,
+        manifest: Manifest,
+        blob: str | Path,
+        manifest_json: str | Path | bytes | None = None,
+    ) -> str:
+        """Upload one checkpoint (blob + manifest record); idempotent per bytes.
+
+        ``manifest_json`` overrides the serialized manifest record (a path or
+        the raw bytes); it must describe the same content as ``manifest``.
+        Returns the revision/commit id reported by the manifest upload (``""``
+        when the backend reports none) - the blob is addressed by its sha256,
+        so the revision is informational, never the lookup key.
+        """
         _validate_manifest(manifest)
-        source = Path(source)
-        if not source.is_file():
-            raise ManifestNotFoundError(f"{manifest.tag}: no checkpoint at {source}")
-        if sha256_file(source) != manifest.sha256:
+        blob = Path(blob)
+        if not blob.is_file():
+            raise ManifestNotFoundError(f"{manifest.tag}: no checkpoint at {blob}")
+        if sha256_file(blob) != manifest.sha256:
             raise HubCorruptionError(
-                f"{manifest.tag}: {source} does not match the manifest sha256"
+                f"{manifest.tag}: {blob} does not match the manifest sha256"
             )
+        payload = _manifest_payload(manifest)
+        if manifest_json is not None:
+            payload = _checked_manifest_payload(manifest_json, manifest)
         self._require_token()
         self._call(
             "upload blob",
             self._module().upload_file,
-            path_or_fileobj=str(source),
+            path_or_fileobj=str(blob),
             path_in_repo=_blob_key(manifest.sha256),
             repo_id=self.repo_id,
             revision=self.revision,
             token=self._token,
         )
-        self._call(
+        info = self._call(
             "upload manifest",
             self._module().upload_file,
-            path_or_fileobj=_manifest_payload(manifest),
+            path_or_fileobj=payload,
             path_in_repo=_manifest_key(manifest.sha256),
             repo_id=self.repo_id,
             revision=self.revision,
             token=self._token,
         )
+        self._manifests_cache = None
+        return str(getattr(info, "oid", "") or "")
 
     def set_latest(self, manifest: Manifest) -> None:
         """Point ``refs/latest.json`` at the newest promoted manifest."""
@@ -803,8 +862,23 @@ class HfRemote:
         except (KeyError, TypeError, ValueError) as exc:
             raise HubError(f"remote {_LATEST_REF} is not a manifest: {exc}") from None
 
-    def remote_sha256(self, path_in_repo: str) -> str | None:
-        """Server-side sha256 of a stored file when the hub reports one (LFS)."""
+    def remote_sha256(self, tag: str) -> str | None:
+        """Content sha256 the remote stores for ``tag``, or None if absent.
+
+        ``tag`` is a manifest tag (``Manifest.tag``) and resolves by scanning
+        the mirrored manifest records; a remote path (``blobs/...``,
+        ``manifests/...``, ``refs/...``) keeps the low-level meaning: the
+        server-side sha256 of that stored file when the hub reports one (LFS).
+        """
+        tag = str(tag)
+        if tag.startswith((_MANIFEST_PREFIX, _BLOB_PREFIX, "refs/")):
+            return self._path_sha256(tag)
+        for manifest in self._remote_manifests():
+            if manifest.tag == tag:
+                return manifest.sha256
+        return None
+
+    def _path_sha256(self, path_in_repo: str) -> str | None:
         self._require_token()
         infos = self._call(
             f"inspect {path_in_repo}",
@@ -819,6 +893,44 @@ class HfRemote:
             if digest:
                 return str(digest)
         return None
+
+    def _remote_manifests(self) -> list[Manifest]:
+        """Every readable manifest record on the remote (cached per instance)."""
+        if self._manifests_cache is None:
+            manifests = []
+            for digest in self.list_manifests():
+                try:
+                    manifests.append(self.download_manifest(digest))
+                except HubError:
+                    continue  # unreadable record: not a tag we can trust
+            self._manifests_cache = manifests
+        return self._manifests_cache
+
+    def list_tags(self) -> list[str]:
+        """Manifest tags present on the remote, sorted (one per checkpoint)."""
+        return sorted({manifest.tag for manifest in self._remote_manifests()})
+
+    def download_latest(self, dest: str | Path) -> Manifest | None:
+        """Pull the checkpoint behind ``refs/latest.json`` into ``dest``.
+
+        The ref is only a pointer: the blob is downloaded, re-hashed against
+        the manifest's sha256 and cross-checked (size + pinned store fields)
+        before ``dest`` is handed back.  Returns None when the remote has no
+        latest ref.  Raises :class:`HubCorruptionError` on a hash mismatch -
+        never a silent resume from unverified bytes.
+        """
+        manifest = self.latest()
+        if manifest is None:
+            return None
+        verified = self.download_blob(manifest.sha256)
+        dest = Path(dest)
+        _atomic_copy(verified, dest)
+        if not verify(dest, manifest):
+            raise HubCorruptionError(
+                f"{manifest.tag}: downloaded checkpoint at {dest} does not match "
+                "its manifest"
+            )
+        return manifest
 
     def verify(self, manifest: Manifest) -> bool:
         """True iff the remote bytes hash to ``manifest.sha256``.

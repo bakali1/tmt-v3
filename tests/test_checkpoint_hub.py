@@ -401,6 +401,7 @@ class FakeHF:
         self.corrupt_downloads: set[str] = set()
         self.lfs_sha256: dict[str, str] = {}
         self.upload_error: str | None = None
+        self.download_error: str | None = None
 
     def upload_file(self, *, path_or_fileobj, path_in_repo, repo_id, token=None, **kwargs):
         self.tokens.append(token)
@@ -416,11 +417,14 @@ class FakeHF:
         )
         self.files[path_in_repo] = payload
         self.uploaded.append(path_in_repo)
+        return SimpleNamespace(oid=f"oid-{len(self.uploaded)}")
 
     def hf_hub_download(
         self, repo_id, filename, *, revision=None, local_dir, token=None, **kwargs
     ):
         self.tokens.append(token)
+        if self.download_error is not None:
+            raise RuntimeError(self.download_error)
         if filename not in self.files:
             raise FileNotFoundError(f"Entry not found: {filename}")
         payload = self.files[filename]
@@ -558,3 +562,144 @@ def test_hf_remote_never_leaks_token(hf_remote, fake_hf, hub_dir, tmp_path):
     # Nothing the adapter wrote to the remote carries the token either.
     assert all(FAKE_TOKEN not in payload.decode(errors="ignore")
                for payload in fake_hf.files.values())
+
+
+# ---------------------------------------------------------------------------
+# HfRemote: tag-oriented surface (upload revision, tags, verified latest pull)
+# ---------------------------------------------------------------------------
+
+
+def test_hf_remote_upload_returns_a_revision_and_accepts_manifest_json(
+    hf_remote, fake_hf, hub_dir, tmp_path
+):
+    ckpt = _make_checkpoint(tmp_path / "ck.npz")
+    manifest = hub.push(ckpt)
+    record = tmp_path / "record.json"
+    record.write_bytes(hub._manifest_payload(manifest))
+
+    revision = hf_remote.upload(manifest, ckpt, record)
+
+    assert revision == f"oid-{len(fake_hf.uploaded)}"  # the manifest commit
+    assert set(fake_hf.files) == {
+        f"blobs/{manifest.sha256}",
+        f"manifests/{manifest.sha256}.json",
+    }
+    assert json.loads(fake_hf.files[f"manifests/{manifest.sha256}.json"]) == (
+        manifest.to_dict()
+    )
+
+
+def test_hf_remote_upload_rejects_a_mismatched_manifest_json(
+    hf_remote, fake_hf, hub_dir, tmp_path
+):
+    ckpt = _make_checkpoint(tmp_path / "ck.npz")
+    manifest = hub.push(ckpt)
+    other = hub.push(_make_checkpoint(tmp_path / "other.npz", seed=1))
+    record = tmp_path / "record.json"
+    record.write_bytes(hub._manifest_payload(other))
+
+    with pytest.raises(hub.HubCorruptionError):
+        hf_remote.upload(manifest, ckpt, record)
+    assert fake_hf.uploaded == []
+
+
+def test_hf_remote_remote_sha256_resolves_tags(hf_remote, fake_hf, hub_dir, tmp_path):
+    manifest = hub.push(_make_checkpoint(tmp_path / "ck.npz"))
+    hf_remote.upload(manifest, hub.blob_path(manifest.sha256))
+
+    assert hf_remote.remote_sha256(manifest.tag) == manifest.sha256
+    assert hf_remote.remote_sha256("no-such-tag") is None
+    # Path form keeps the low-level meaning (server-side LFS digest).
+    assert hf_remote.remote_sha256(f"blobs/{manifest.sha256}") is None
+    fake_hf.lfs_sha256[f"blobs/{manifest.sha256}"] = manifest.sha256
+    assert hf_remote.remote_sha256(f"blobs/{manifest.sha256}") == manifest.sha256
+
+
+def test_hf_remote_list_tags(hf_remote, fake_hf, hub_dir, tmp_path):
+    assert hf_remote.list_tags() == []
+    first = hub.push(_make_checkpoint(tmp_path / "a.npz", seed=1))
+    second = hub.push(_make_checkpoint(tmp_path / "b.npz", seed=2))
+    hf_remote.upload(first, hub.blob_path(first.sha256))
+    hf_remote.upload(second, hub.blob_path(second.sha256))
+    assert hf_remote.list_tags() == sorted([first.tag, second.tag])
+
+
+def test_hf_remote_download_latest_roundtrip(hf_remote, fake_hf, hub_dir, tmp_path):
+    assert hf_remote.download_latest(tmp_path / "nothing.npz") is None
+
+    ckpt = _make_checkpoint(tmp_path / "ck.npz")
+    manifest = hub.push(ckpt)
+    hf_remote.upload(manifest, ckpt)
+    hf_remote.set_latest(manifest)
+
+    dest = tmp_path / "resumed.npz"
+    assert hf_remote.download_latest(dest) == manifest
+    assert dest.read_bytes() == ckpt.read_bytes()
+
+
+def test_hf_remote_download_latest_rejects_corrupted_bytes(
+    hf_remote, fake_hf, hub_dir, tmp_path
+):
+    ckpt = _make_checkpoint(tmp_path / "ck.npz")
+    manifest = hub.push(ckpt)
+    hf_remote.upload(manifest, ckpt)
+    hf_remote.set_latest(manifest)
+    fake_hf.corrupt_downloads.add(f"blobs/{manifest.sha256}")
+
+    with pytest.raises(hub.HubCorruptionError):
+        hf_remote.download_latest(tmp_path / "bad.npz")
+
+
+def test_hf_remote_download_latest_rejects_pinned_mismatch(
+    hf_remote, fake_hf, hub_dir, tmp_path
+):
+    ckpt = _make_checkpoint(tmp_path / "ck.npz", store_hwm=5)
+    manifest = hub.push(ckpt)
+    hf_remote.upload(manifest, ckpt)
+    hf_remote.set_latest(replace(manifest, store_hwm=6))
+
+    with pytest.raises(hub.HubCorruptionError):
+        hf_remote.download_latest(tmp_path / "bad.npz")
+
+
+def test_hf_remote_token_resolution_order(tmp_path, monkeypatch, fake_hf):
+    home = tmp_path / "home"
+    token_file = home / ".cache" / "huggingface" / "token"
+    token_file.parent.mkdir(parents=True)
+    token_file.write_text("file-token\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv(hub.HF_TOKEN_ENV, "env-token")
+
+    # explicit arg > $HF_TOKEN > ~/.cache/huggingface/token
+    assert hub.hf_token() == "env-token"
+    assert hub.HfRemote(hf=fake_hf)._token == "env-token"
+    monkeypatch.delenv(hub.HF_TOKEN_ENV)
+    assert hub.hf_token() == "file-token"
+    assert hub.HfRemote(hf=fake_hf)._token == "file-token"
+    assert hub.HfRemote(token="explicit", hf=fake_hf)._token == "explicit"
+
+
+def test_hf_remote_missing_token_is_named_and_raised_at_use(
+    tmp_path, monkeypatch, fake_hf
+):
+    monkeypatch.delenv(hub.HF_TOKEN_ENV, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+
+    remote = hub.HfRemote(hf=fake_hf)  # construction never needs a token
+    assert issubclass(hub.HfTokenMissingError, hub.HubError)
+    with pytest.raises(hub.HfTokenMissingError):
+        remote.list_manifests()
+
+
+def test_hf_remote_download_errors_are_redacted(hf_remote, fake_hf, hub_dir, tmp_path):
+    ckpt = _make_checkpoint(tmp_path / "ck.npz")
+    manifest = hub.push(ckpt)
+    hf_remote.upload(manifest, ckpt)
+    fake_hf.download_error = f"403 forbidden for {FAKE_TOKEN}"
+
+    with pytest.raises(hub.HubError) as caught:
+        hf_remote.download_manifest(manifest.sha256)
+
+    message = str(caught.value)
+    assert FAKE_TOKEN not in message
+    assert hub._REDACTED in message

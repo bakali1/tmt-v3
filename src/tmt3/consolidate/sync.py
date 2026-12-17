@@ -7,8 +7,8 @@ training never blocks on the network.
 
 Policy (:class:`SyncPolicy`)
     A checkpoint is uploadable only when it passed its promotion rulers -
-    RETAIN >= ``retain_min`` (default 0.90) *and* a measured NO-REGRESSION
-    PASS - or when it is the final checkpoint of the run.  ``None``
+    RETAIN >= ``retain_threshold`` (default 0.90) *and* a measured
+    NO-REGRESSION PASS - or when it is the final checkpoint of the run.  ``None``
     (UNMEASURED) is never a pass.  Losers are archived locally (their manifest
     is pinned by ``archive_manifest_hash``) and never uploaded.  The last
     ``keep_last_n`` checkpoints stay *held* as future final candidates;
@@ -59,11 +59,25 @@ from tmt3 import checkpoint_hub as hub
 
 #: Queue entry states.  Only PENDING entries are ever uploaded.
 PENDING = "PENDING"
+UPLOADING = "UPLOADING"
 SYNCED = "SYNCED"
 FAILED = "FAILED"
 CORRUPT = "CORRUPT"
 HELD = "HELD"
 ARCHIVED = "ARCHIVED"
+
+ALL_STATES = (PENDING, UPLOADING, SYNCED, FAILED, CORRUPT, HELD, ARCHIVED)
+
+#: Lower-case status names exposed to reports (the plan's vocabulary).
+_STATUS_NAMES = {
+    PENDING: "queued",
+    UPLOADING: "uploading",
+    SYNCED: "synced",
+    FAILED: "failed",
+    CORRUPT: "corrupt",
+    HELD: "held",
+    ARCHIVED: "archived",
+}
 
 
 class SyncError(RuntimeError):
@@ -87,23 +101,55 @@ def _now_iso() -> str:
 class SyncPolicy:
     """Which checkpoints may leave the machine.
 
-    ``retain_min`` is the RETAIN ratio a promotion must reach (unified plan
-    §7.1 ruler 2) and ``no_regression`` must be a measured PASS - UNMEASURED
-    (None) is never a pass.  ``keep_last_n`` is the rolling window of recent
-    checkpoints kept as future final candidates (HELD); older non-promoted
-    checkpoints are ARCHIVED and never uploaded.  The final checkpoint of a
-    run is always uploadable (``upload_final``).
+    ``retain_threshold`` is the RETAIN ratio a promotion must reach (unified
+    plan §7.1 ruler 2) and ``no_regression`` must be a measured PASS -
+    UNMEASURED (None) is never a pass.  ``keep_last_n`` is the rolling window
+    of recent checkpoints kept as future final candidates (HELD); older
+    non-promoted checkpoints are ARCHIVED and never uploaded.  The final
+    checkpoint of a run is always uploadable (``upload_final``).
+
+    :meth:`select` answers the per-checkpoint upload question; the rolling
+    window needs history, so it is applied by :class:`SyncQueue` when entries
+    are rebalanced.
     """
 
-    retain_min: float = 0.90
-    keep_last_n: int = 3
+    retain_threshold: float = 0.90
+    keep_last_n: int = 1
     upload_final: bool = True
 
+    @property
+    def retain_min(self) -> float:
+        """Backwards-compatible alias for :attr:`retain_threshold`."""
+        return self.retain_threshold
+
     def promoted(self, *, retain: float | None, no_regression: bool | None) -> bool:
-        """A promotion ruler verdict: RETAIN >= retain_min AND NO-REGRESSION PASS."""
+        """A promotion ruler verdict: RETAIN >= threshold AND NO-REGRESSION PASS."""
         if retain is None or no_regression is not True:
             return False
-        return float(retain) >= float(self.retain_min)
+        return float(retain) >= float(self.retain_threshold)
+
+    def select(
+        self,
+        manifest: hub.Manifest,
+        validation_card: Mapping[str, Any] | None = None,
+        is_final: bool = False,
+    ) -> bool:
+        """True iff this checkpoint may be uploaded.
+
+        ``validation_card`` carries the measured rulers (``retain``,
+        ``no_regression``); a missing verdict is UNMEASURED, never a pass.
+        ``is_final`` marks the last checkpoint of the run, which is always
+        kept.  The ``keep_last_n`` window is a queue concern (see the class
+        docstring), so it is not decided here.
+        """
+        if not isinstance(manifest, hub.Manifest):
+            raise TypeError(f"expected Manifest, got {type(manifest).__name__}")
+        if is_final:
+            return bool(self.upload_final)
+        card = validation_card or {}
+        return self.promoted(
+            retain=card.get("retain"), no_regression=card.get("no_regression")
+        )
 
     def admits(self, entry: SyncEntry) -> bool:
         """True iff the entry may be uploaded (the final, or a passing promotion)."""
@@ -148,6 +194,20 @@ class SyncEntry:
     @property
     def tag(self) -> str:
         return str(self.manifest["tag"])
+
+    @property
+    def manifest_tag(self) -> str:
+        """The manifest's tag (alias of :attr:`tag`)."""
+        return self.tag
+
+    @property
+    def status(self) -> str:
+        """Lower-case state: queued, uploading, synced, failed, corrupt, held or archived.
+
+        ``uploading`` is only visible while an upload is in flight; a replay
+        after a crash maps it back to ``queued`` so the upload is retried.
+        """
+        return _STATUS_NAMES.get(self.state, self.state.lower())
 
     def to_manifest(self) -> hub.Manifest:
         return hub.Manifest.from_dict(self.manifest)
@@ -251,6 +311,10 @@ class SyncQueue:
             # out a deadline that means nothing outside the old process.
             if entry.next_attempt_at is not None:
                 entry = replace(entry, next_attempt_at=None)
+            # An UPLOADING record means the process died mid-upload: the
+            # content-addressed upload is safely retried.
+            if entry.state == UPLOADING:
+                entry = replace(entry, state=PENDING)
             self._entries[entry.sha256] = entry
 
     def _append(self, entry: SyncEntry) -> SyncEntry:
@@ -371,13 +435,56 @@ class SyncQueue:
             self._rebalance()
             return self._entries[sha256]
 
+    def mark(
+        self,
+        sha256: str,
+        *,
+        state: str | None = None,
+        attempts: int | None = None,
+        last_error: str | None = None,
+        synced_at: str | None = None,
+        next_attempt_at: float | None = None,
+        final: bool | None = None,
+    ) -> SyncEntry:
+        """Apply an explicit transition to one entry (persisted, append-only).
+
+        This is the low-level escape hatch used by tooling and tests; the drain
+        itself goes through :meth:`drain`.  Unknown digests raise ``KeyError``
+        and unknown states ``ValueError``.
+        """
+        with self._lock:
+            entry = self._entries.get(sha256)
+            if entry is None:
+                raise KeyError(f"unknown checkpoint {sha256!r}")
+            if state is not None and state not in ALL_STATES:
+                raise ValueError(
+                    f"unknown state {state!r}; expected one of {ALL_STATES}"
+                )
+            changes: dict[str, Any] = {}
+            for name, value in (
+                ("state", state),
+                ("attempts", attempts),
+                ("last_error", last_error),
+                ("synced_at", synced_at),
+                ("next_attempt_at", next_attempt_at),
+                ("final", final),
+            ):
+                if value is not None:
+                    changes[name] = value
+            if attempts is not None:
+                changes["attempts"] = int(attempts)
+            updated = replace(entry, **changes)
+            if updated == entry:
+                return entry
+            return self._append(updated)
+
     def _rebalance(self) -> None:
         """Apply the rolling window: recent non-uploadable entries HELD, older ARCHIVED."""
         ordered = self.entries()
         window = max(int(self.policy.keep_last_n), 0)
         recent = {entry.sha256 for entry in ordered[-window:]} if window else set()
         for entry in ordered:
-            if entry.state in (SYNCED, FAILED, CORRUPT):
+            if entry.state in (SYNCED, FAILED, CORRUPT, UPLOADING):
                 continue
             if self.policy.admits(entry):
                 wanted = PENDING
@@ -478,11 +585,12 @@ class SyncQueue:
         manifest = entry.to_manifest()
         try:
             source = self._source(entry, hub_dir)
+            self._begin_upload(entry.sha256)
             remote.upload(manifest, source)
             if remote.verify(manifest):
                 self._append(
                     replace(
-                        entry,
+                        self._entries[entry.sha256],
                         state=SYNCED,
                         synced_at=_now_iso(),
                         last_error=None,
@@ -493,12 +601,13 @@ class SyncQueue:
             # Remote hash mismatch: CORRUPT, one re-upload, then stop.
             self._append(
                 replace(
-                    entry,
+                    self._entries[entry.sha256],
                     state=CORRUPT,
                     attempts=entry.attempts + 1,
                     last_error="remote bytes do not match the manifest sha256",
                 )
             )
+            self._begin_upload(entry.sha256)
             remote.upload(manifest, source)
             if remote.verify(manifest):
                 current = self._entries[entry.sha256]
@@ -517,6 +626,12 @@ class SyncQueue:
             )
         except Exception as exc:
             return self._record_failure(entry.sha256, exc, clock=clock)
+
+    def _begin_upload(self, sha256: str) -> None:
+        """Persist the in-flight state (replayed as PENDING after a crash)."""
+        entry = self._entries[sha256]
+        if entry.state != UPLOADING:
+            self._append(replace(entry, state=UPLOADING))
 
     def _record_failure(self, sha256: str, exc: BaseException, *, clock) -> str:
         with self._lock:
@@ -581,6 +696,59 @@ class SyncQueue:
         except Exception as exc:
             return hub.redact(f"{type(exc).__name__}: {exc}")
         return None
+
+
+# ---------------------------------------------------------------------------
+# one-call drain: the plan's drain(remote, queue, hub, ...) summary
+# ---------------------------------------------------------------------------
+
+
+def drain(
+    remote: hub.RemoteBackend | None,
+    queue: SyncQueue,
+    hub: Any = None,
+    *,
+    budget_s: float = 600.0,
+    max_attempts: int = 5,
+    backoff_s: float = 2.0,
+    clock=time.monotonic,
+) -> dict[str, Any]:
+    """Drain ``queue`` against ``remote`` and return a summary dict.
+
+    ``hub`` is the local hub directory (or the :mod:`tmt3.checkpoint_hub`
+    module / None for the default ``$TMT_HUB_DIR``); queued entries are
+    uploaded from it when no explicit source path exists.  ``max_attempts``
+    and ``backoff_s`` configure this drain's retry envelope.
+
+    The summary mirrors :class:`DrainReport` as plain data - ``synced``,
+    ``failed``, ``deferred``, ``pending``, ``stopped_budget``, ``elapsed_s``,
+    ``latest_error`` and ``ok``.  A non-empty ``failed`` list (``ok`` False)
+    is the fail-safe signal: the caller must stop training rather than let an
+    ephemeral disk lose a checkpoint.
+    """
+    hub_dir: str | Path | None
+    if hub is None or hasattr(hub, "hub_root"):  # None or the checkpoint_hub module
+        hub_dir = None
+    elif isinstance(hub, (str, Path)):
+        hub_dir = hub
+    else:
+        raise TypeError(
+            "hub must be a path, the checkpoint_hub module or None, "
+            f"got {type(hub).__name__}"
+        )
+    queue.max_attempts = int(max_attempts)
+    queue.backoff_base_s = float(backoff_s)
+    report = queue.drain(remote, budget_s=budget_s, hub_dir=hub_dir, clock=clock)
+    return {
+        "synced": list(report.synced),
+        "failed": list(report.failed),
+        "deferred": list(report.deferred),
+        "pending": list(report.pending),
+        "stopped_budget": report.stopped_budget,
+        "elapsed_s": report.elapsed_s,
+        "latest_error": report.latest_error,
+        "ok": report.ok,
+    }
 
 
 # ---------------------------------------------------------------------------

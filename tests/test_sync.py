@@ -23,6 +23,7 @@ import pytest
 
 from tmt3 import checkpoint_hub as hub
 from tmt3.consolidate import sync
+from tmt3.train import sync_hook
 
 
 # ---------------------------------------------------------------------------
@@ -496,5 +497,202 @@ def test_bootstrap_redacts_the_token_from_errors(tmp_path, monkeypatch):
     api = _BootstrapApi(error=f"401 for token {BOOT_TOKEN}")
     assert _bootstrap().main([], api=api, print_=lines.append) == 1
     output = "\n".join(lines)
+    assert BOOT_TOKEN not in output
+    assert hub._REDACTED in output
+
+
+# ---------------------------------------------------------------------------
+# convenience surface: policy.select / entry.status / queue.mark / drain()
+# ---------------------------------------------------------------------------
+
+
+def test_policy_select_matches_the_promotion_rulers(queue_path, hub_dir, tmp_path):
+    policy = sync.SyncPolicy()
+    manifest = hub.push(_make_checkpoint(tmp_path / "ck.npz"))
+
+    assert policy.retain_threshold == 0.90
+    assert policy.retain_min == policy.retain_threshold  # backwards-compatible alias
+    assert policy.keep_last_n == 1
+    assert policy.select(manifest, {"retain": 0.95, "no_regression": True})
+    assert not policy.select(manifest, {"retain": 0.89, "no_regression": True})
+    assert not policy.select(manifest, {"retain": 0.99, "no_regression": False})
+    assert not policy.select(manifest, {"retain": 0.99, "no_regression": None})
+    assert not policy.select(manifest, {"retain": None, "no_regression": True})
+    assert not policy.select(manifest, None)  # UNMEASURED is never a pass
+    assert policy.select(manifest, None, is_final=True)  # the final is always kept
+    with pytest.raises(TypeError):
+        policy.select({"tag": "not-a-manifest"}, {"retain": 0.99, "no_regression": True})
+
+
+def test_entry_status_and_manifest_tag(queue_path, hub_dir, tmp_path, remote):
+    queue = sync.SyncQueue(queue_path)
+    manifest = hub.push(_make_checkpoint(tmp_path / "ck.npz"))
+    entry = _promote(queue, manifest)
+
+    assert entry.manifest_tag == manifest.tag
+    assert entry.status == "queued"
+    queue.drain(remote)
+    assert queue.entry(manifest.sha256).status == "synced"
+
+
+def test_mark_persists_an_explicit_transition(queue_path, hub_dir, tmp_path):
+    queue = sync.SyncQueue(queue_path)
+    manifest = hub.push(_make_checkpoint(tmp_path / "ck.npz"))
+    _promote(queue, manifest)
+
+    marked = queue.mark(manifest.sha256, state=sync.HELD, attempts=2, last_error="boom")
+
+    assert (marked.state, marked.attempts, marked.last_error) == (sync.HELD, 2, "boom")
+    assert sync.SyncQueue(queue_path).entry(manifest.sha256).attempts == 2
+    with pytest.raises(KeyError):
+        queue.mark("0" * 64, attempts=1)
+    with pytest.raises(ValueError):
+        queue.mark(manifest.sha256, state="BOGUS")
+
+
+def test_module_drain_summary(queue_path, hub_dir, tmp_path, remote):
+    queue = sync.SyncQueue(queue_path)
+    manifests = [
+        hub.push(_make_checkpoint(tmp_path / f"ck{i}.npz", seed=i)) for i in range(2)
+    ]
+    for manifest in manifests:
+        _promote(queue, manifest)
+
+    summary = sync.drain(remote, queue, hub_dir, budget_s=30.0)
+
+    assert summary["ok"] is True
+    assert summary["synced"] == [manifest.sha256 for manifest in manifests]
+    assert summary["failed"] == []
+    assert summary["pending"] == []
+    assert summary["stopped_budget"] is False
+
+
+def test_module_drain_surfaces_failures(queue_path, hub_dir, tmp_path, remote):
+    queue = sync.SyncQueue(queue_path)
+    manifest = hub.push(_make_checkpoint(tmp_path / "ck.npz"))
+    _promote(queue, manifest)
+    remote.fail_uploads = 99
+
+    summary = sync.drain(
+        remote, queue, hub_dir, budget_s=30.0, max_attempts=2, backoff_s=0.0
+    )
+
+    assert summary["ok"] is False
+    assert summary["failed"] == [manifest.sha256]
+    assert queue.entry(manifest.sha256).state == sync.FAILED
+
+
+# ---------------------------------------------------------------------------
+# train/sync_hook.py: enqueue at promotion, daemon drain, fail-safe exit
+# ---------------------------------------------------------------------------
+
+
+def test_hook_enqueues_at_promotion_and_drains_in_background(
+    queue_path, hub_dir, tmp_path, remote
+):
+    queue = sync.SyncQueue(queue_path)
+    hook = sync_hook.SyncHook(queue, remote, budget_s=5.0, interval_s=0.01)
+    hook.start()
+    manifest = hub.push(_make_checkpoint(tmp_path / "ck.npz"))
+    try:
+        hook.enqueue(manifest, promoted=True, retain=0.95, no_regression=True)
+        deadline = time.time() + 5
+        while remote.uploads != [manifest.sha256] and time.time() < deadline:
+            time.sleep(0.01)
+    finally:
+        report = hook.drain_at_exit(budget_s=5.0)
+
+    assert remote.uploads == [manifest.sha256]
+    assert report.ok
+    hook.check()  # no failure
+
+
+def test_drain_at_exit_flushes_a_pending_entry(queue_path, hub_dir, tmp_path, remote):
+    queue = sync.SyncQueue(queue_path)
+    hook = sync_hook.SyncHook(queue, remote, budget_s=5.0, interval_s=60.0)
+    manifest = hub.push(_make_checkpoint(tmp_path / "ck.npz"))
+    hook.enqueue(manifest, promoted=True, retain=0.95, no_regression=True)
+
+    report = hook.drain_at_exit(budget_s=5.0)  # not started: still flushes
+
+    assert report.synced == [manifest.sha256]
+    assert queue.entry(manifest.sha256).state == sync.SYNCED
+
+
+def test_hook_stop_on_failure_surfaces(queue_path, hub_dir, tmp_path, remote):
+    queue = sync.SyncQueue(queue_path, max_attempts=1, backoff_base_s=0.0)
+    hook = sync_hook.SyncHook(
+        queue, remote, budget_s=5.0, interval_s=0.01, stop_on_failure=True
+    )
+    hook.start()
+    manifest = hub.push(_make_checkpoint(tmp_path / "ck.npz"))
+    remote.fail_uploads = 99
+    hook.enqueue(manifest, promoted=True, retain=0.95, no_regression=True)
+    deadline = time.time() + 5
+    while not queue.failed() and time.time() < deadline:
+        time.sleep(0.01)
+
+    with pytest.raises(sync.SyncFailedError):
+        hook.drain_at_exit(budget_s=5.0)
+    with pytest.raises(sync.SyncFailedError):
+        hook.check()
+
+
+def test_hook_without_stop_on_failure_reports_instead(
+    queue_path, hub_dir, tmp_path, remote
+):
+    queue = sync.SyncQueue(queue_path, max_attempts=1, backoff_base_s=0.0)
+    hook = sync_hook.SyncHook(
+        queue, remote, budget_s=5.0, interval_s=0.01, stop_on_failure=False
+    )
+    manifest = hub.push(_make_checkpoint(tmp_path / "ck.npz"))
+    remote.fail_uploads = 99
+    hook.enqueue(manifest, promoted=True, retain=0.95, no_regression=True)
+
+    report = hook.drain_at_exit(budget_s=5.0)
+
+    assert report.failed == [manifest.sha256]
+    hook.check()  # stop_on_failure=False: reported, not raised
+
+
+def test_replayed_uploading_entry_is_retried(queue_path, hub_dir, tmp_path, remote):
+    queue = sync.SyncQueue(queue_path)
+    manifest = hub.push(_make_checkpoint(tmp_path / "ck.npz"))
+    _promote(queue, manifest)
+    queue.mark(manifest.sha256, state=sync.UPLOADING)
+    assert queue.entry(manifest.sha256).status == "uploading"
+
+    # A crash mid-upload leaves UPLOADING on disk; the next session retries.
+    replay = sync.SyncQueue(queue_path)
+    assert replay.entry(manifest.sha256).state == sync.PENDING
+    assert replay.drain(remote).synced == [manifest.sha256]
+
+
+def test_bootstrap_check_is_a_dry_run(tmp_path, monkeypatch):
+    monkeypatch.setenv(hub.HF_TOKEN_ENV, BOOT_TOKEN)
+    bootstrap = _bootstrap()
+    quiet = lambda line: None  # noqa: E731
+
+    healthy = _BootstrapApi(exists=True)
+    assert bootstrap.main(["--check"], api=healthy, print_=quiet) == 0
+    assert healthy.created == []
+
+    missing = _BootstrapApi(exists=False)
+    assert bootstrap.main(["--check"], api=missing, print_=quiet) == 1
+    assert missing.created == []
+
+    assert bootstrap.main(["--check", "--apply"], api=missing, print_=quiet) == 0
+    assert missing.created == [hub.DEFAULT_HF_REPO]
+
+
+def test_bootstrap_check_fails_gracefully(tmp_path, monkeypatch):
+    monkeypatch.setenv(hub.HF_TOKEN_ENV, BOOT_TOKEN)
+    lines: list[str] = []
+    api = _BootstrapApi(error=f"401 for token {BOOT_TOKEN}")
+
+    assert _bootstrap().main(["--check"], api=api, print_=lines.append) == 1
+
+    output = "\n".join(lines)
+    assert "check failed" in output
     assert BOOT_TOKEN not in output
     assert hub._REDACTED in output
