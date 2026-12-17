@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import math
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -393,3 +395,121 @@ def test_fp16_amp_on_cpu_is_an_error_not_a_silent_downgrade(tmp_path, hub_dir, f
 def test_unknown_arm_is_rejected(tmp_path, hub_dir, fakes):
     with pytest.raises(ValueError, match="unknown arm"):
         pretrain.train_arm(tiny_cfg(tmp_path, arm="mamba"), DATA)
+
+
+# ---------------------------------------------------------------------------
+# §4.4 parity contracts reported by train_arm (W-C9)
+# ---------------------------------------------------------------------------
+
+#: Contracted parity checks per arm, and the kind each entry must carry.
+PARITY_KINDS = {
+    "window": {"window": "window"},
+    "hybrid": {"chunkwise_vs_sequential": "delta_chunkwise_vs_sequential"},
+    "tmt0": {
+        "trace_vs_bptt_within_layer": "tmt0_trace_within_layer",
+        "trace_vs_bptt_end_to_end": "tmt0_trace_end_to_end",
+    },
+}
+
+
+@requires_torch
+def test_every_arm_reports_its_parity_checks(tmp_path, hub_dir):
+    """Real assembled blocks (no fakes): every parity kind is present."""
+    for arm, expected in PARITY_KINDS.items():
+        metrics = pretrain.train_arm(
+            tiny_cfg(tmp_path, arm=arm, out_dir=str(tmp_path / arm)), DATA
+        )
+        parity = metrics["parity"]
+        assert set(parity) == set(expected), arm
+        for name, kind in expected.items():
+            entry = parity[name]
+            assert entry["kind"] == kind
+            if kind == "window":
+                # no recurrent parity contract: recorded as n/a, never omitted
+                assert entry == {
+                    "kind": "window",
+                    "pass": None,
+                    "reason": "n/a - no recurrent parity contract",
+                }
+                assert metrics["parity_pass"] is None
+                assert metrics["parity_tol"] == {}
+                continue
+            assert entry["tol"] == 1e-4  # fp32
+            assert isinstance(entry["value"], float) and math.isfinite(entry["value"])
+            assert entry["pass"] == (entry["value"] <= entry["tol"])
+            assert metrics["parity_tol"][name] == entry["tol"]
+
+        outcomes = [entry["pass"] for entry in parity.values()]
+        expected_pass = None if any(o is None for o in outcomes) else all(outcomes)
+        assert metrics["parity_pass"] == expected_pass, arm
+
+    # TMT0 split (F7): within-layer exactness is gated and passes; the
+    # cross-layer gap is reported as a larger, separate number - not hidden.
+    tmt0 = pretrain.train_arm(
+        tiny_cfg(tmp_path, arm="tmt0", out_dir=str(tmp_path / "tmt0_split")), DATA
+    )["parity"]
+    assert tmt0["trace_vs_bptt_within_layer"]["pass"] is True
+    assert (
+        tmt0["trace_vs_bptt_end_to_end"]["value"]
+        > tmt0["trace_vs_bptt_within_layer"]["value"]
+    )
+
+
+@requires_torch
+def test_broken_delta_fails_parity_and_parity_pass(tmp_path, hub_dir, monkeypatch):
+    """A wrong chunkwise scale must fail the check - never swallowed."""
+    from tmt3.core.delta_block import DeltaBlock
+
+    original = DeltaBlock.chunkwise
+
+    def wrong_scale(self, x, state=None):
+        out, new_state = original(self, x, state)
+        return out * 2.0, new_state
+
+    monkeypatch.setattr(DeltaBlock, "chunkwise", wrong_scale)
+    metrics = pretrain.train_arm(tiny_cfg(tmp_path), DATA)
+
+    entry = metrics["parity"]["chunkwise_vs_sequential"]
+    assert entry["pass"] is False
+    assert entry["value"] > entry["tol"]
+    assert metrics["parity_pass"] is False
+    # reported, not raised: the arm still trained and checkpointed
+    assert metrics["checkpoints"]
+
+
+@requires_torch
+def test_parity_tolerance_is_dtype_aware(tmp_path, hub_dir):
+    """fp32 is judged at 1e-4, fp16/bfloat16 at 1e-3 (§4.4, bench_kernel rule)."""
+    assert pretrain.parity_tolerance("fp32") == 1e-4
+    assert pretrain.parity_tolerance("float32") == 1e-4
+    assert pretrain.parity_tolerance("fp16-amp") == 1e-3
+    assert pretrain.parity_tolerance("float16") == 1e-3
+    assert pretrain.parity_tolerance("bfloat16") == 1e-3
+
+    fp32 = pretrain.train_arm(tiny_cfg(tmp_path), DATA)
+    assert fp32["parity"]["chunkwise_vs_sequential"]["tol"] == 1e-4
+
+    # fp16-amp is a T4-only profile (CPU rejects it before parity runs), so
+    # the report is exercised directly with the fp16 precision: the same
+    # assembled block is judged at 1e-3.
+    cfg = tiny_cfg(tmp_path, precision="fp16-amp", out_dir=str(tmp_path / "fp16"))
+    model = pretrain.ArmModel(cfg)
+    report = pretrain._parity_report(model, cfg, torch.device("cpu"), use_amp=False)
+    assert report["chunkwise_vs_sequential"]["tol"] == 1e-3
+
+
+@requires_torch
+def test_bakeoff_runner_consumes_the_reported_parity(tmp_path, hub_dir):
+    """The runner's normalize_parity reads the entries (float bridge) + tol."""
+    tools = Path(__file__).resolve().parents[1] / "tools"
+    if str(tools) not in sys.path:
+        sys.path.insert(0, str(tools))
+    import run_bakeoff
+
+    metrics = pretrain.train_arm(tiny_cfg(tmp_path), DATA)
+    parity = run_bakeoff.normalize_parity(metrics, "hybrid")
+    assert parity["status"] == "MEASURED"
+    assert parity["pass"] is True
+    check = parity["checks"]["chunkwise_vs_sequential"]
+    assert check["tol_source"].startswith("arm override")
+    assert check["value"] == metrics["parity"]["chunkwise_vs_sequential"]["value"]

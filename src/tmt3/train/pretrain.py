@@ -22,6 +22,36 @@ next-token target) and batches are drawn over windows - no padding, and each
 window is an independent span, so recurrent state resets per window (bounded
 working state, §4.0).
 
+Delta RoPE - an explicit decision, not an omission
+--------------------------------------------------
+Delta layers are assembled with ``use_rope=False`` (the :class:`DeltaBlock`
+default): their keys are L2-normalized and content-addressed, and the delta
+state is already order-sensitive through its sequential key->value writes, so
+no positional rotation is applied there. RoPE applies to window attention,
+where exact local copy/recall needs positions. This is a recorded decision -
+the default is not flipped without a parity + bpb measurement.
+
+Parity contracts (§4.4)
+-----------------------
+:func:`train_arm` runs the contracted checks on a small fixed probe batch
+against the REAL blocks it assembled (never fakes):
+
+* delta layers - chunkwise-parallel vs sequential-recurrent outputs and
+  carried state (``delta_chunkwise_vs_sequential``);
+* TMT0 layers - trace vs full BPTT, reported SPLIT as
+  ``tmt0_trace_within_layer`` (exactness, gated) and
+  ``tmt0_trace_end_to_end`` (the cross-layer feedback gap F7 asks to measure
+  and price - reported, never hidden);
+* window attention - no recurrent parity contract, recorded as
+  ``{"kind": "window", "pass": None, "reason": "n/a - no recurrent parity contract"}``,
+  never omitted.
+
+Every check is one ``parity`` entry ``{kind, value, tol, pass}``, with a
+per-check ``parity_tol``; a failed check makes ``parity_pass`` false (the
+bake-off runner then rejects the arm's eligibility). Tolerances are
+dtype-aware: 1e-4 for fp32 and 1e-3 for fp16/bfloat16 - the same rule as
+``tools/bench_kernel.py`` and ``tools/run_bakeoff.py``.
+
 Precision comes from :attr:`PretrainConfig.precision`: ``fp32`` everywhere, or
 ``fp16-amp`` (CUDA only) = autocast FP16 forward/backward + GradScaler while the
 parameters stay FP32 master weights (§5). Requesting ``fp16-amp`` on CPU is an
@@ -52,7 +82,7 @@ import math
 import os
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -75,6 +105,194 @@ BAKEOFF_ARMS = ("window", "hybrid", "tmt0")
 HYBRID_PATTERN = ("delta", "delta", "delta", "window")
 
 _LN2 = math.log(2.0)
+
+# ---------------------------------------------------------------------------
+# §4.4 parity contracts (dtype-aware; the same rule as tools/bench_kernel.py
+# and tools/run_bakeoff.py)
+# ---------------------------------------------------------------------------
+
+#: Parity tolerance for fp32: the contract is an fp32-vs-fp32 claim (algorithm
+#: exactness), so 1e-4 (§4.4).
+PARITY_TOL = 1e-4
+
+#: Parity tolerance for fp16/bfloat16: half precision carries ~3 decimal
+#: digits, so a half-precision arm is judged at 1e-3.
+PARITY_TOL_HALF = 1e-3
+
+#: Canonical dtype name -> parity tolerance.
+PARITY_TOL_BY_DTYPE = {
+    "float32": PARITY_TOL,
+    "float16": PARITY_TOL_HALF,
+    "bfloat16": PARITY_TOL_HALF,
+}
+
+#: :attr:`PretrainConfig.precision` -> the dtype that precision computes in (§5).
+PRECISION_DTYPES = {"fp32": "float32", "fp16-amp": "float16"}
+
+#: Probe shape of the in-trainer parity checks: a small fixed batch, drawn from
+#: its own generator so the training stream is never perturbed.
+PARITY_BATCH = 2
+PARITY_SEED = 20261217
+
+
+def parity_tolerance(dtype: str = "float32") -> float:
+    """Dtype-aware §4.4 tolerance: fp32 -> 1e-4, fp16/bfloat16 -> 1e-3.
+
+    Accepts a canonical dtype (``float32``/``float16``/``bfloat16``) or a
+    :class:`PretrainConfig` precision (``fp32``/``fp16-amp``). An unknown name
+    falls back to the fp32 default, exactly like
+    ``tools/run_bakeoff.parity_tolerance``.
+    """
+    name = str(dtype).lower()
+    canonical = PRECISION_DTYPES.get(name, name)
+    return PARITY_TOL_BY_DTYPE.get(canonical, PARITY_TOL)
+
+
+class ParityEntry(dict):
+    """One §4.4 parity check: a mapping that still reads as its value.
+
+    The metrics contract records per-check entries
+    ``{kind, value, tol, pass}``; ``tools/run_bakeoff.normalize_parity``
+    consumes a parity value as a number (``float(value)``). This entry is both:
+    it is the mapping, and ``float(entry)`` is its relative error.
+    """
+
+    def __float__(self) -> float:
+        return float(self["value"])
+
+
+def _parity_entry(kind: str, value=None, tol=None, reason: str | None = None) -> ParityEntry:
+    """One parity entry; ``pass`` is computed from value/tol, never supplied."""
+    if value is None:
+        return ParityEntry(
+            {"kind": kind, "pass": None, "reason": reason or "not measured"}
+        )
+    return ParityEntry(
+        {
+            "kind": kind,
+            "value": float(value),
+            "tol": float(tol),
+            "pass": bool(float(value) <= float(tol)),
+        }
+    )
+
+
+def _rel_err(got, exact) -> float:
+    """Relative L2 (Frobenius) error ``||got - exact|| / ||exact||`` in float64."""
+    got = got.detach().double()
+    exact = exact.detach().double()
+    return float((got - exact).norm() / exact.norm().clamp_min(1e-30))
+
+
+def _state_of(state):
+    """The tensor inside a block state (``DeltaState``/``TMT0State`` expose ``.s``)."""
+    return getattr(state, "s", state)
+
+
+def _parity_probe(cfg: PretrainConfig, device):
+    """``(x, readout)`` fixed probe batch ``[B, T, d_model]`` for the checks.
+
+    ``T`` spans more than one chunk when the config allows it, so the delta
+    check exercises the cross-chunk state path; the generator is local and
+    seeded, so the probe never touches the training RNG.
+    """
+    batch = max(1, min(int(cfg.batch_size), PARITY_BATCH))
+    steps = max(2, min(int(cfg.seq_len), int(cfg.chunk) + 1))
+    generator = torch.Generator().manual_seed(PARITY_SEED)
+    x = torch.randn(batch, steps, int(cfg.d_model), generator=generator)
+    readout = torch.randn(batch, steps, int(cfg.d_model), generator=generator)
+    return x.to(device), readout.to(device)
+
+
+def _clear_grads(block) -> None:
+    for param in block.parameters():
+        param.grad = None
+
+
+def _delta_parity(blocks, x, tol: float) -> ParityEntry:
+    """Chunkwise-parallel vs sequential-recurrent outputs + carried state."""
+    worst = 0.0
+    with torch.no_grad():
+        for block in blocks:
+            out_chunk, state_chunk = block.chunkwise(x)
+            out_seq, state_seq = block.recurrent(x)
+            worst = max(worst, _rel_err(out_chunk, out_seq))
+            s_chunk, s_seq = _state_of(state_chunk), _state_of(state_seq)
+            if s_chunk is not None and s_seq is not None:
+                worst = max(worst, _rel_err(s_chunk, s_seq))
+    return _parity_entry("delta_chunkwise_vs_sequential", worst, tol)
+
+
+def _tmt0_within_layer(blocks, x, readout, tol: float) -> ParityEntry:
+    """Trace decay-gradient vs full BPTT, per block, worst over the stack."""
+    worst = 0.0
+    for block in blocks:
+        out, _ = block.forward(x)
+        (out * readout).sum().backward()
+        exact = block.decay.grad.detach().clone()
+        _clear_grads(block)
+        got = block.trace(x).backward(readout)["decay"]
+        worst = max(worst, _rel_err(got, exact))
+    return _parity_entry("tmt0_trace_within_layer", worst, tol)
+
+
+def _tmt0_end_to_end(blocks, x, readout, tol: float) -> ParityEntry:
+    """Trace-based vs BPTT decay gradients through the whole block stack.
+
+    Each block's trace receives the trace-based ``dL/dx`` of the block after
+    it, so the cross-layer feedback chain is lost - the F7 gap, measured here
+    (worst block) instead of hidden.
+    """
+    hidden = x
+    for block in blocks:
+        hidden, _ = block.forward(hidden)
+    (hidden * readout).sum().backward()
+    exact = [block.decay.grad.detach().clone() for block in blocks]
+    for block in blocks:
+        _clear_grads(block)
+
+    traces = [blocks[0].trace(x)]
+    for block in blocks[1:]:
+        traces.append(block.trace(traces[-1].out))
+    incoming = readout
+    got: list = [None] * len(traces)
+    for index in reversed(range(len(traces))):
+        result = traces[index].backward(incoming)
+        got[index] = result["decay"]
+        incoming = result["x"]
+
+    worst = max(_rel_err(a, b) for a, b in zip(got, exact))
+    return _parity_entry("tmt0_trace_end_to_end", worst, tol)
+
+
+def _parity_report(model, cfg: PretrainConfig, device, use_amp: bool) -> dict:
+    """§4.4 contracted checks for the assembled arm, one entry per check.
+
+    Runs against the REAL blocks in ``model`` on the fixed probe batch. The
+    window arm has no recurrent parity contract: it records the n/a entry
+    (pass None + reason) instead of omitting the field.
+    """
+    tol = parity_tolerance(cfg.precision)
+    x, readout = _parity_probe(cfg, device)
+    delta_blocks = [holder.block for holder in model.blocks if holder.kind == "delta"]
+    tmt0_blocks = [holder.block for holder in model.blocks if holder.kind == "tmt0"]
+
+    checks: dict[str, ParityEntry] = {}
+    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+        if delta_blocks:
+            checks["chunkwise_vs_sequential"] = _delta_parity(delta_blocks, x, tol)
+        if tmt0_blocks:
+            checks["trace_vs_bptt_within_layer"] = _tmt0_within_layer(
+                tmt0_blocks, x, readout, tol
+            )
+            checks["trace_vs_bptt_end_to_end"] = _tmt0_end_to_end(
+                tmt0_blocks, x, readout, tol
+            )
+        if not checks:
+            checks["window"] = _parity_entry(
+                "window", reason="n/a - no recurrent parity contract"
+            )
+    return checks
 
 
 def _load_torch():
@@ -134,6 +352,92 @@ def _layer_kinds(arm: str, n_layers: int) -> list[str]:
     raise ValueError(f"unknown arm {arm!r}; expected one of {BAKEOFF_ARMS}")
 
 
+def _declared_block_roles(block):
+    """The block's own role declaration (ADR-0011), or None."""
+    for attr in ("parameter_roles", "param_roles", "role_map"):
+        declared = getattr(block, attr, None)
+        if callable(declared):
+            roles = declared()
+            if isinstance(roles, Mapping):
+                return roles
+    params = getattr(block, "parameters", None)
+    if callable(params) and not (torch is not None and isinstance(block, torch.nn.Module)):
+        roles = params()
+        if isinstance(roles, Mapping):
+            return roles
+    return None
+
+
+def _named_block_parameters(block) -> list:
+    """``(name, parameter)`` pairs for one block, in a stable order."""
+    named = getattr(block, "named_parameters", None)
+    if callable(named):
+        result = named()
+        items = list(result.items()) if isinstance(result, Mapping) else list(result)
+        if items and all(isinstance(item, tuple) and len(item) == 2 for item in items):
+            return [(str(name), param) for name, param in items]
+    params = block.parameters()
+    items = list(params.items()) if isinstance(params, Mapping) else list(params)
+    return [(f"param{index}", param) for index, param in enumerate(items)]
+
+
+def _block_role_map(block):
+    """``(role -> [parameters], names defaulted to 'weight')`` for one block.
+
+    ADR-0011 resolution order:
+
+    1. the block's own declaration (``parameter_roles()`` / ``param_roles()`` /
+       ``role_map()``, or a ``parameters()`` mapping);
+    2. the frozen :func:`tmt3.core.param_roles.tag_parameters` contract
+       (per-parameter and per-module ``param_role`` tags);
+    3. a plain block that declares nothing: each parameter's own tag, else
+       ``weight`` - a plain projection block has no memory/gate/router
+       parameter. Every defaulted name is returned so the run records it: a
+       default is never silent.
+    """
+    declared = _declared_block_roles(block)
+    defaulted: list[str] = []
+    if declared is not None:
+        pairs = [
+            (str(role), param)
+            for role, params in declared.items()
+            for param in params
+        ]
+    else:
+        try:
+            tagged = param_roles.tag_parameters(block)
+        except ValueError:
+            tagged = None
+        if tagged is not None:
+            pairs = [
+                (role, param)
+                for role in param_roles.ROLES
+                for param in tagged[role]
+            ]
+        else:
+            pairs = []
+            for name, param in _named_block_parameters(block):
+                role = getattr(param, "param_role", None)
+                if role is None:
+                    role = "weight"
+                    defaulted.append(name)
+                pairs.append((str(role), param))
+
+    roles: dict[str, list] = {role: [] for role in param_roles.ROLES}
+    seen: set[int] = set()
+    for role, param in pairs:
+        if role not in roles:
+            raise ValueError(
+                f"{type(block).__name__}: unknown parameter role {role!r}; "
+                f"expected one of {param_roles.ROLES}"
+            )
+        if id(param) in seen:  # tied parameters are reported once
+            continue
+        seen.add(id(param))
+        roles[role].append(param)
+    return roles, defaulted
+
+
 # ---------------------------------------------------------------------------
 # model pieces (defined only when torch is importable)
 # ---------------------------------------------------------------------------
@@ -168,18 +472,20 @@ if torch is not None:
     class _BlockHolder(torch.nn.Module):
         """Registers a (plain) block's role-tagged parameters in the module tree.
 
-        The frozen block interface exposes its parameters through
-        ``parameters()``; :func:`tmt3.core.param_roles.tag_parameters` resolves
-        their roles (a block that forgets one fails here, ADR-0011). Registering
-        them as real ``nn.Parameter`` attributes is what makes the whole arm one
-        ``nn.Module`` for ``.to(device)``, the optimizer and checkpoint naming.
+        Roles are resolved by :func:`_block_role_map` (ADR-0011): the block's
+        own declaration, then the ``param_role`` tag contract, then ``weight``
+        for a plain parameter - with every defaulted name recorded on
+        ``defaulted_role_names`` so the run can report it. Registering the
+        parameters as real ``nn.Parameter`` attributes is what makes the whole
+        arm one ``nn.Module`` for ``.to(device)``, the optimizer and checkpoint
+        naming.
         """
 
         def __init__(self, block: Any, kind: str) -> None:
             super().__init__()
             self.block = block
             self.kind = kind
-            tagged = param_roles.tag_parameters(block)
+            tagged, self.defaulted_role_names = _block_role_map(block)
             index = 0
             for role in param_roles.ROLES:
                 for param in tagged[role]:
@@ -213,7 +519,9 @@ if torch is not None:
             self.blocks = torch.nn.ModuleList()
             self.norms = torch.nn.ModuleList()
             self.mlps = torch.nn.ModuleList()
-            for kind in self.kinds:
+            #: Parameters whose block declared no role and defaulted to weight.
+            self.role_defaults: list[str] = []
+            for index, kind in enumerate(self.kinds):
                 if kind == "delta":
                     block = DeltaBlock(
                         d_model=cfg.d_model, n_heads=n_heads, chunk=cfg.chunk
@@ -224,7 +532,11 @@ if torch is not None:
                     )
                 else:
                     block = TMT0Block(d_model=cfg.d_model, n_heads=n_heads)
-                self.blocks.append(_BlockHolder(block, kind))
+                holder = _BlockHolder(block, kind)
+                self.role_defaults.extend(
+                    f"layers.{index}.{name}" for name in holder.defaulted_role_names
+                )
+                self.blocks.append(holder)
                 self.norms.append(RMSNorm(cfg.d_model))
                 self.mlps.append(SwiGLU(cfg.d_model, cfg.d_ff))
             self.final_norm = RMSNorm(cfg.d_model)
@@ -338,6 +650,20 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
     params_by_role = param_roles.tag_parameters(model)
     optimizer = param_roles.build_optimizer(params_by_role, lr=cfg.lr, wd=cfg.wd)
     param_names = {id(p): name for name, p in model.named_parameters()}
+
+    # -- §4.4 parity contracts on the assembled blocks ----------------------
+    # A fixed probe batch, the real blocks, dtype-aware tolerances. A failed
+    # check is reported (parity_pass false), never swallowed - the bake-off
+    # runner rejects the arm's eligibility on it.
+    parity = _parity_report(model, cfg, device, use_amp)
+    parity_outcomes = [entry.get("pass") for entry in parity.values()]
+    parity_pass = (
+        None if any(outcome is None for outcome in parity_outcomes)
+        else all(parity_outcomes)
+    )
+    parity_tol = {
+        name: entry["tol"] for name, entry in parity.items() if "tol" in entry
+    }
 
     hook = sync_hook
     if hook is None and cfg.sync:
@@ -497,11 +823,15 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
         "precision": cfg.precision,
         "device": str(device),
         "bytes_per_token": bytes_per_token,
+        "parity": parity,
+        "parity_tol": parity_tol,
+        "parity_pass": parity_pass,
         "checkpoints": checkpoints,
         "final_manifest": None if last_manifest is None else last_manifest.to_dict(),
         "parameter_roles": {
             role: len(params) for role, params in params_by_role.items() if params
         },
+        "parameter_role_defaults": list(model.role_defaults),
     }
     (out_dir / "metrics.json").write_text(
         json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8"
