@@ -4,12 +4,20 @@ Each test targets one Phase-0 exit requirement from the unified plan:
 a tampered checkpoint is rejected, a mid-run resume reproduces the next step
 bit-identically, and a promotion manifest pinning a wrong store high-water
 mark is rejected (so a rollback cannot restore weights without store state).
+
+The second half extends the same gates to the optional remote backend
+(``HfRemote``) against an in-memory fake ``huggingface_hub``: the local
+backend is unchanged, the mirror is content-addressed, and the token never
+appears in a manifest, an error, or a repr.
 """
 
 from __future__ import annotations
 
 import copy
+import json
 from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -347,3 +355,206 @@ def test_manifest_with_mismatched_store_hashes_rejected(hub_dir, tmp_path, field
     assert not hub.verify(ckpt, wrong)
     with pytest.raises(hub.HubStateMismatchError):
         hub.pull(wrong)
+
+
+# ---------------------------------------------------------------------------
+# optional remote backend: HfRemote against a fake huggingface_hub
+# ---------------------------------------------------------------------------
+
+#: Built at runtime so this file never contains a literal token pattern.
+FAKE_TOKEN = "hf_" + "fake" * 10
+
+
+class _FakeApi:
+    """The slice of HfApi the adapter uses: path metadata (LFS sha256)."""
+
+    def __init__(self, hf, token):
+        self.hf = hf
+        self.token = token
+
+    def get_paths_info(self, repo_id, paths, *, revision=None):
+        paths = [paths] if isinstance(paths, str) else paths
+        infos = []
+        for path in paths:
+            if path not in self.hf.files:
+                continue
+            digest = self.hf.lfs_sha256.get(path)
+            lfs = None if digest is None else SimpleNamespace(sha256=digest)
+            infos.append(
+                SimpleNamespace(path=path, size=len(self.hf.files[path]), lfs=lfs)
+            )
+        return infos
+
+
+class FakeHF:
+    """In-memory stand-in for the ``huggingface_hub`` module.
+
+    Records every token it is handed so a test can assert the adapter passes
+    one, and can fail uploads or corrupt downloads on demand.
+    """
+
+    def __init__(self):
+        self.files: dict[str, bytes] = {}
+        self.uploaded: list[str] = []
+        self.tokens: list[str | None] = []
+        self.fail_uploads = 0
+        self.corrupt_downloads: set[str] = set()
+        self.lfs_sha256: dict[str, str] = {}
+        self.upload_error: str | None = None
+
+    def upload_file(self, *, path_or_fileobj, path_in_repo, repo_id, token=None, **kwargs):
+        self.tokens.append(token)
+        if self.upload_error is not None:
+            raise RuntimeError(self.upload_error)
+        if self.fail_uploads:
+            self.fail_uploads -= 1
+            raise RuntimeError("503 service unavailable")
+        payload = (
+            path_or_fileobj
+            if isinstance(path_or_fileobj, bytes)
+            else Path(path_or_fileobj).read_bytes()
+        )
+        self.files[path_in_repo] = payload
+        self.uploaded.append(path_in_repo)
+
+    def hf_hub_download(
+        self, repo_id, filename, *, revision=None, local_dir, token=None, **kwargs
+    ):
+        self.tokens.append(token)
+        if filename not in self.files:
+            raise FileNotFoundError(f"Entry not found: {filename}")
+        payload = self.files[filename]
+        if filename in self.corrupt_downloads:
+            payload = bytes([payload[0] ^ 0xFF]) + payload[1:]
+        dest = Path(local_dir) / filename
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payload)
+        return str(dest)
+
+    def list_repo_files(self, repo_id, *, revision=None, token=None, **kwargs):
+        self.tokens.append(token)
+        return sorted(self.files)
+
+    def file_exists(self, repo_id, filename, *, revision=None, token=None, **kwargs):
+        self.tokens.append(token)
+        return filename in self.files
+
+    def HfApi(self, token=None, **kwargs):  # a method standing in for the class
+        return _FakeApi(self, token)
+
+
+@pytest.fixture()
+def fake_hf():
+    return FakeHF()
+
+
+@pytest.fixture()
+def hf_remote(hub_dir, fake_hf, monkeypatch):
+    """An HfRemote over the fake module, token from the environment."""
+    monkeypatch.setenv(hub.HF_TOKEN_ENV, FAKE_TOKEN)
+    monkeypatch.delenv(hub.HF_REPO_ENV, raising=False)
+    monkeypatch.setattr(hub, "_huggingface_hub", lambda: fake_hf)
+    return hub.HfRemote()
+
+
+def test_remote_switch_defaults_to_local(monkeypatch):
+    monkeypatch.delenv(hub.REMOTE_ENV, raising=False)
+    assert hub.remote_kind() == "local"
+    assert hub.open_remote() is None
+    monkeypatch.setenv(hub.REMOTE_ENV, "hf")
+    assert hub.remote_kind() == "hf"
+    assert isinstance(hub.open_remote(hf=FakeHF()), hub.HfRemote)
+    with pytest.raises(hub.HubError):
+        hub.remote_kind("s3")
+
+
+def test_hf_remote_upload_download_roundtrip(hub_dir, hf_remote, fake_hf, tmp_path):
+    ckpt = _make_checkpoint(tmp_path / "ck.npz")
+    manifest = hub.push(ckpt)
+
+    hf_remote.upload(manifest, ckpt)
+
+    assert set(fake_hf.files) == {
+        f"blobs/{manifest.sha256}",
+        f"manifests/{manifest.sha256}.json",
+    }
+    assert json.loads(fake_hf.files[f"manifests/{manifest.sha256}.json"]) == (
+        manifest.to_dict()
+    )
+    assert hf_remote.verify(manifest)
+
+    # The mirror can rebuild the local hub on a fresh machine.
+    hub.blob_path(manifest.sha256).unlink()
+    pulled = hf_remote.download_blob(manifest.sha256)
+    assert pulled == hub.blob_path(manifest.sha256)
+    assert pulled.read_bytes() == ckpt.read_bytes()
+    assert hf_remote.download_manifest(manifest.sha256) == manifest
+    assert hf_remote.list_manifests() == [manifest.sha256]
+    assert hub.verify(hub.pull(manifest), manifest)
+
+
+def test_hf_remote_latest_ref(hf_remote, fake_hf, tmp_path):
+    assert hf_remote.latest() is None
+    manifest = hub.push(_make_checkpoint(tmp_path / "ck.npz"))
+    hf_remote.set_latest(manifest)
+    assert hf_remote.latest() == manifest
+
+
+def test_hf_remote_verify_catches_corruption(hub_dir, hf_remote, fake_hf, tmp_path):
+    ckpt = _make_checkpoint(tmp_path / "ck.npz")
+    manifest = hub.push(ckpt)
+    hf_remote.upload(manifest, ckpt)
+    assert hf_remote.verify(manifest)
+
+    # Downloaded bytes differ from the manifest -> caught by hashing.
+    fake_hf.corrupt_downloads.add(f"blobs/{manifest.sha256}")
+    assert not hf_remote.verify(manifest)
+    with pytest.raises(hub.HubCorruptionError):
+        hf_remote.download_blob(manifest.sha256)
+
+    # Server metadata that lies about the stored bytes is caught too.
+    fake_hf.corrupt_downloads.clear()
+    fake_hf.lfs_sha256[f"blobs/{manifest.sha256}"] = "0" * 64
+    assert not hf_remote.verify(manifest)
+
+
+def test_hf_remote_upload_rejects_local_corruption(hf_remote, fake_hf, tmp_path):
+    ckpt = _make_checkpoint(tmp_path / "ck.npz")
+    manifest = hub.push(ckpt)
+    _flip_byte(ckpt)
+    with pytest.raises(hub.HubCorruptionError):
+        hf_remote.upload(manifest, ckpt)
+    assert fake_hf.uploaded == []
+
+
+def test_hf_remote_token_from_env_and_file(hf_remote, fake_hf, hub_dir, tmp_path,
+                                          monkeypatch):
+    ckpt = _make_checkpoint(tmp_path / "ck.npz")
+    manifest = hub.push(ckpt)
+    hf_remote.upload(manifest, ckpt)
+    assert set(fake_hf.tokens) == {FAKE_TOKEN}
+    assert FAKE_TOKEN not in repr(hf_remote)
+
+    # The CLI's token file is the second source.
+    monkeypatch.delenv(hub.HF_TOKEN_ENV)
+    token_file = tmp_path / "home" / ".cache" / "huggingface" / "token"
+    token_file.parent.mkdir(parents=True)
+    token_file.write_text(FAKE_TOKEN + "\n")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    assert hub.hf_token() == FAKE_TOKEN
+
+
+def test_hf_remote_never_leaks_token(hf_remote, fake_hf, hub_dir, tmp_path):
+    ckpt = _make_checkpoint(tmp_path / "ck.npz")
+    manifest = hub.push(ckpt)
+    fake_hf.upload_error = f"invalid credentials: {FAKE_TOKEN}"
+
+    with pytest.raises(hub.HubError) as caught:
+        hf_remote.upload(manifest, ckpt)
+
+    message = str(caught.value)
+    assert FAKE_TOKEN not in message
+    assert hub._REDACTED in message
+    # Nothing the adapter wrote to the remote carries the token either.
+    assert all(FAKE_TOKEN not in payload.decode(errors="ignore")
+               for payload in fake_hf.files.values())

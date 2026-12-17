@@ -17,9 +17,12 @@ Kept from the fork:
 
 Trimmed (documented, not hidden):
 
-* The HuggingFace transport is **deleted**: no ``huggingface_hub`` import, no
-  ``TMT_HUB_URL``/``TMT_TOKEN``, no network in the gate. The hub is a local
-  directory - ``$TMT_HUB_DIR``, default ``runs/checkpoint_hub``::
+* The HuggingFace transport is an **optional remote backend** now
+  (:class:`HfRemote`, selected by the ``remote: hf | local`` config switch),
+  not part of ``push``/``pull``: the local hub stays the source of truth and
+  the gate stays network-free. ``huggingface_hub`` is imported lazily, only
+  when a remote is opened. The hub is a local directory - ``$TMT_HUB_DIR``,
+  default ``runs/checkpoint_hub``::
 
       blobs/<sha256>              checkpoint bytes (content-addressed)
       manifests/<sha256>.json     manifest for that content
@@ -44,10 +47,11 @@ import json
 import os
 import re
 import shutil
+import tempfile
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -536,3 +540,367 @@ def load_manifest(tag: str, *, hub_dir: str | Path | None = None) -> Manifest:
             f"tag {tag!r} points at {digest[:12]} but its manifest is missing"
         ) from exc
     return Manifest.from_dict(raw)
+
+
+# ---------------------------------------------------------------------------
+# optional remote backend: the HuggingFace mirror
+# ---------------------------------------------------------------------------
+#
+# The local hub above stays the source of truth.  The remote is the same
+# content-addressed store, off the machine, so a recycled Colab runtime loses
+# nothing that was verified:
+#
+#     manifests/<sha256>.json   the Manifest record
+#     blobs/<sha256>            the checkpoint bytes
+#     refs/latest.json          the newest promoted manifest
+#
+# The token is a credential: it is handed to huggingface_hub and nothing else.
+# It is never part of a Manifest, a run card, a checkpoint, or a log line, and
+# every error string that leaves this module is redacted.
+
+#: Config switch: ``local`` (default) or ``hf``.
+REMOTE_ENV = "TMT_HUB_REMOTE"
+#: HuggingFace repo id override (default :data:`DEFAULT_HF_REPO`).
+HF_REPO_ENV = "TMT_HF_REPO"
+#: HuggingFace token environment variable (also read by the ``hf`` CLI).
+HF_TOKEN_ENV = "HF_TOKEN"
+#: The private checkpoint mirror.
+DEFAULT_HF_REPO = "bakali1/tmt3-check-points"
+REMOTE_KINDS = ("local", "hf")
+
+_TOKEN_FILE = Path(".cache") / "huggingface" / "token"
+_REDACTED = "***"
+_MANIFEST_PREFIX = "manifests/"
+_BLOB_PREFIX = "blobs/"
+_LATEST_REF = "refs/latest.json"
+
+
+def remote_kind(remote: str | None = None) -> str:
+    """The configured remote backend: argument, else ``$TMT_HUB_REMOTE``, else local."""
+    kind = str(remote if remote is not None else os.environ.get(REMOTE_ENV, "local"))
+    if kind not in REMOTE_KINDS:
+        raise HubError(f"unknown remote backend {kind!r}; expected one of {REMOTE_KINDS}")
+    return kind
+
+
+def hf_repo_id(repo_id: str | None = None) -> str:
+    """Remote repo id: argument, else ``$TMT_HF_REPO``, else :data:`DEFAULT_HF_REPO`."""
+    return str(repo_id or os.environ.get(HF_REPO_ENV) or DEFAULT_HF_REPO)
+
+
+def hf_token() -> str | None:
+    """The HuggingFace token: ``$HF_TOKEN`` first, then the CLI cache file.
+
+    ``~/.cache/huggingface/token`` is where ``hf auth login`` stores it.  The
+    value is a credential: callers hand it to huggingface_hub and never record
+    or print it.
+    """
+    token = os.environ.get(HF_TOKEN_ENV, "").strip()
+    if token:
+        return token
+    try:
+        token = (Path.home() / _TOKEN_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return token or None
+
+
+def redact(text: Any, token: str | None = None) -> str:
+    """``text`` with the token (when known) replaced by ``***``."""
+    text = str(text)
+    if token:
+        text = text.replace(token, _REDACTED)
+    return text
+
+
+def _huggingface_hub():
+    """Import the optional dependency lazily (tests monkeypatch this seam)."""
+    import huggingface_hub
+
+    return huggingface_hub
+
+
+def _manifest_key(sha256: str) -> str:
+    return f"{_MANIFEST_PREFIX}{_check_sha(sha256)}.json"
+
+
+def _blob_key(sha256: str) -> str:
+    return f"{_BLOB_PREFIX}{_check_sha(sha256)}"
+
+
+def _manifest_payload(manifest: Manifest) -> bytes:
+    return (json.dumps(manifest.to_dict(), indent=2, sort_keys=True) + "\n").encode()
+
+
+@runtime_checkable
+class RemoteBackend(Protocol):
+    """What the sync queue needs from a remote mirror."""
+
+    repo_id: str
+
+    def upload(self, manifest: Manifest, source: str | Path) -> None: ...
+
+    def verify(self, manifest: Manifest) -> bool: ...
+
+    def download_blob(
+        self, sha256: str, *, hub_dir: str | Path | None = None
+    ) -> Path: ...
+
+    def download_manifest(self, sha256: str) -> Manifest: ...
+
+    def latest(self) -> Manifest | None: ...
+
+    def set_latest(self, manifest: Manifest) -> None: ...
+
+
+class HfRemote:
+    """Thin ``huggingface_hub`` adapter for the content-addressed mirror.
+
+    Implements :class:`RemoteBackend` over the same sha256 manifest as the
+    local hub: a blob is stored under the hash of its bytes, so an identical
+    re-upload commits nothing and a partial upload is safely retried.
+    ``upload_file`` (not ``upload_folder``) is deliberate: the store is
+    content-addressed, so only the new blob, its manifest and the latest ref
+    ever need to move - a folder upload would rescan and re-commit the whole
+    mirror on every promotion.
+
+    ``hf`` is a test seam: pass a stand-in module to avoid the network.  When
+    it is omitted the real ``huggingface_hub`` is imported lazily.
+    """
+
+    def __init__(
+        self,
+        repo_id: str | None = None,
+        *,
+        token: str | None = None,
+        revision: str | None = None,
+        hf: Any = None,
+    ) -> None:
+        self.repo_id = hf_repo_id(repo_id)
+        self.revision = revision
+        self._token = hf_token() if token is None else token
+        self._hf = hf
+        self._api_obj: Any = None
+
+    def __repr__(self) -> str:  # never the token
+        return f"HfRemote(repo_id={self.repo_id!r})"
+
+    # -- plumbing -----------------------------------------------------
+
+    def _module(self):
+        return self._hf if self._hf is not None else _huggingface_hub()
+
+    def _api(self):
+        if self._api_obj is None:
+            self._api_obj = self._module().HfApi(token=self._token)
+        return self._api_obj
+
+    def _require_token(self) -> None:
+        if not self._token:
+            raise HubError(
+                f"no HuggingFace token: set ${HF_TOKEN_ENV} or run `hf auth login` "
+                "(writes ~/.cache/huggingface/token)"
+            )
+
+    def _call(self, what: str, fn, *args, **kwargs):
+        """Call huggingface_hub, turning every failure into a redacted HubError."""
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            message = redact(f"{what} failed: {type(exc).__name__}: {exc}", self._token)
+            raise HubError(message) from None
+
+    def _download(self, path_in_repo: str, scratch: Path) -> Path:
+        self._require_token()
+        got = self._call(
+            f"download {path_in_repo}",
+            self._module().hf_hub_download,
+            repo_id=self.repo_id,
+            filename=path_in_repo,
+            revision=self.revision,
+            local_dir=str(scratch),
+            token=self._token,
+        )
+        return Path(got)
+
+    def _exists(self, path_in_repo: str) -> bool:
+        self._require_token()
+        return bool(
+            self._call(
+                f"check {path_in_repo}",
+                self._module().file_exists,
+                self.repo_id,
+                path_in_repo,
+                revision=self.revision,
+                token=self._token,
+            )
+        )
+
+    # -- RemoteBackend ------------------------------------------------
+
+    def upload(self, manifest: Manifest, source: str | Path) -> None:
+        """Upload one checkpoint (blob + manifest record); idempotent per bytes."""
+        _validate_manifest(manifest)
+        source = Path(source)
+        if not source.is_file():
+            raise ManifestNotFoundError(f"{manifest.tag}: no checkpoint at {source}")
+        if sha256_file(source) != manifest.sha256:
+            raise HubCorruptionError(
+                f"{manifest.tag}: {source} does not match the manifest sha256"
+            )
+        self._require_token()
+        self._call(
+            "upload blob",
+            self._module().upload_file,
+            path_or_fileobj=str(source),
+            path_in_repo=_blob_key(manifest.sha256),
+            repo_id=self.repo_id,
+            revision=self.revision,
+            token=self._token,
+        )
+        self._call(
+            "upload manifest",
+            self._module().upload_file,
+            path_or_fileobj=_manifest_payload(manifest),
+            path_in_repo=_manifest_key(manifest.sha256),
+            repo_id=self.repo_id,
+            revision=self.revision,
+            token=self._token,
+        )
+
+    def set_latest(self, manifest: Manifest) -> None:
+        """Point ``refs/latest.json`` at the newest promoted manifest."""
+        _validate_manifest(manifest)
+        self._require_token()
+        self._call(
+            "upload latest ref",
+            self._module().upload_file,
+            path_or_fileobj=_manifest_payload(manifest),
+            path_in_repo=_LATEST_REF,
+            repo_id=self.repo_id,
+            revision=self.revision,
+            token=self._token,
+        )
+
+    def latest(self) -> Manifest | None:
+        """The manifest behind ``refs/latest.json``, or None when no ref exists.
+
+        Only a pointer: callers must still pull, re-hash and cross-check the
+        pinned store fields before resuming (see ``sync.resume_manifest``).
+        """
+        if not self._exists(_LATEST_REF):
+            return None
+        with tempfile.TemporaryDirectory(prefix="tmt3-hf-") as scratch:
+            path = self._download(_LATEST_REF, Path(scratch))
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise HubError(
+                    f"remote {_LATEST_REF} is unreadable: {type(exc).__name__}"
+                ) from None
+        try:
+            return Manifest.from_dict(raw)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HubError(f"remote {_LATEST_REF} is not a manifest: {exc}") from None
+
+    def remote_sha256(self, path_in_repo: str) -> str | None:
+        """Server-side sha256 of a stored file when the hub reports one (LFS)."""
+        self._require_token()
+        infos = self._call(
+            f"inspect {path_in_repo}",
+            self._api().get_paths_info,
+            repo_id=self.repo_id,
+            paths=[path_in_repo],
+            revision=self.revision,
+        )
+        for info in infos or []:
+            lfs = getattr(info, "lfs", None)
+            digest = getattr(lfs, "sha256", None) if lfs is not None else None
+            if digest:
+                return str(digest)
+        return None
+
+    def verify(self, manifest: Manifest) -> bool:
+        """True iff the remote bytes hash to ``manifest.sha256``.
+
+        Prefers the server-reported LFS sha256; when the hub reports none the
+        blob is downloaded and hashed locally, so missing metadata can only
+        make the check stricter, never weaker.
+        """
+        _validate_manifest(manifest)
+        try:
+            remote = self.remote_sha256(_blob_key(manifest.sha256))
+        except HubError:
+            remote = None
+        if remote is not None:
+            return remote == manifest.sha256
+        with tempfile.TemporaryDirectory(prefix="tmt3-hf-") as scratch:
+            path = self._download(_blob_key(manifest.sha256), Path(scratch))
+            return (
+                path.stat().st_size == manifest.size_bytes
+                and sha256_file(path) == manifest.sha256
+            )
+
+    def download_blob(
+        self, sha256: str, *, hub_dir: str | Path | None = None
+    ) -> Path:
+        """Fetch one blob and place it, hash-verified, in the local hub."""
+        _check_sha(sha256)
+        with tempfile.TemporaryDirectory(prefix="tmt3-hf-") as scratch:
+            got = self._download(_blob_key(sha256), Path(scratch))
+            digest = sha256_file(got)
+            if digest != sha256:
+                raise HubCorruptionError(
+                    f"remote blob {sha256[:12]} hashes to {digest[:12]}"
+                )
+            dest = blob_path(sha256, hub_dir)
+            _atomic_copy(got, dest)
+            return dest
+
+    def download_manifest(self, sha256: str) -> Manifest:
+        """Fetch one manifest record by content digest and check it is self-consistent."""
+        _check_sha(sha256)
+        with tempfile.TemporaryDirectory(prefix="tmt3-hf-") as scratch:
+            path = self._download(_manifest_key(sha256), Path(scratch))
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise HubError(
+                    f"remote manifest {sha256[:12]} is unreadable: {type(exc).__name__}"
+                ) from None
+        manifest = Manifest.from_dict(raw)
+        if manifest.sha256 != sha256:
+            raise HubCorruptionError(
+                f"remote manifest {sha256[:12]} describes {manifest.sha256[:12]}"
+            )
+        return manifest
+
+    def list_manifests(self) -> list[str]:
+        """Every manifest digest stored on the remote."""
+        self._require_token()
+        files = self._call(
+            "list repo files",
+            self._module().list_repo_files,
+            self.repo_id,
+            revision=self.revision,
+            token=self._token,
+        )
+        return sorted(
+            name[len(_MANIFEST_PREFIX):-len(".json")]
+            for name in files
+            if name.startswith(_MANIFEST_PREFIX) and name.endswith(".json")
+        )
+
+
+def open_remote(
+    remote: str | None = None,
+    *,
+    repo_id: str | None = None,
+    token: str | None = None,
+    revision: str | None = None,
+    hf: Any = None,
+) -> HfRemote | None:
+    """The configured remote backend: None for ``local``, an HfRemote for ``hf``."""
+    if remote_kind(remote) == "local":
+        return None
+    return HfRemote(repo_id, token=token, revision=revision, hf=hf)

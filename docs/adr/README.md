@@ -50,3 +50,4 @@ measurement-claim heuristic.
 | ADR-0025 | D7 RL v1: calibrated RFT only | proposed | Phase 5 pass-band instrumentation |
 | ADR-0026 | D8 Repo: new tmt3 codebase, ported instruments, zero corpus lines | proposed | Phase 0 |
 | ADR-0027 | D9 Experts: rank-16 LoRA, ≤16 live, top-1 per episode | proposed | config checksum + Phase 2/4 |
+| ADR-0028 | Checkpoint remote mirror: HuggingFace content-addressed sync | proposed | CPU fake-remote gates; Colab end-to-end pending |
