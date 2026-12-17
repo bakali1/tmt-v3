@@ -8,11 +8,12 @@ import inspect
 
 from tmt3 import checkpoint_hub, config
 from tmt3 import consolidate, core, experts, serve, store, train  # empty packages import
-from tmt3.data import contamination, synthetic
+from tmt3.core import delta_block, frontend, param_roles, tmt0_block, window_attn
+from tmt3.data import contamination, corpus, synthetic
 from tmt3.eval import ce_ruler, cl_ruler, ngram, retrieval
 from tmt3.formats import expert_package, lifelog
 from tmt3.store import embedding, read_path, slot_store
-from tmt3.train import tracer
+from tmt3.train import pretrain, tracer
 
 
 def test_config_interface():
@@ -67,3 +68,19 @@ def test_phase1_interfaces():
     assert callable(synthetic.recall_queries)
     assert callable(tracer.run_trace)
     assert hasattr(tracer, "TraceResult")
+
+
+def test_phase2_interfaces():
+    assert frontend.VOCAB_SIZES == {"byte": 256, "bpe8k": 8000}
+    assert callable(delta_block.DeltaBlock)
+    assert hasattr(delta_block, "DeltaState")
+    assert callable(window_attn.WindowAttention)
+    assert callable(tmt0_block.TMT0Block)
+    assert param_roles.ROLES == ("weight", "decay", "gate", "memory", "router")
+    assert callable(param_roles.tag_parameters)
+    assert callable(param_roles.build_optimizer)
+    assert pretrain.BAKEOFF_ARMS == ("window", "hybrid", "tmt0")
+    assert callable(pretrain.train_arm)
+    assert hasattr(pretrain, "PretrainConfig")
+    assert callable(corpus.build_sample)
+    assert hasattr(corpus, "SampleManifest")
