@@ -241,6 +241,10 @@ class BakeoffSettings:
     parity_tol: float | dict | None = None
     #: Fallback precision when an arm does not report its dtype.
     dtype: str = "float32"
+    #: Delta chunkwise kernel request for the hybrid arm (D1: compiled FLA
+    #: Triton). Resolves to the reference path with a recorded reason when fla
+    #: is unavailable; arms without delta layers report used=None.
+    delta_kernel: str = "fla"
     #: Model shape every arm is built at (recorded in the artefact too).
     d_model: int = 640
     n_layers: int = 12
@@ -1589,6 +1593,7 @@ def base_config(settings: BakeoffSettings) -> PretrainConfig:
             "device": settings.device,
             "bakeoff": True,
             "n_heads": settings.n_heads,
+            "delta_kernel": settings.delta_kernel,
         },
     )
 
