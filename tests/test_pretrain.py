@@ -554,3 +554,44 @@ def test_bakeoff_runner_consumes_the_reported_parity(tmp_path, hub_dir):
     check = parity["checks"]["chunkwise_vs_sequential"]
     assert check["tol_source"].startswith("arm override")
     assert check["value"] == metrics["parity"]["chunkwise_vs_sequential"]["value"]
+
+
+# ---------------------------------------------------------------------------
+# delta kernel selection (Arm B: FLA Triton chunkwise, scale=1.0, FP32 state)
+# ---------------------------------------------------------------------------
+
+
+@requires_torch
+def test_delta_kernel_default_is_reported_as_reference(tmp_path, hub_dir):
+    metrics = pretrain.train_arm(tiny_cfg(tmp_path), DATA)
+    assert metrics["delta_kernel"] == {
+        "requested": "reference",
+        "used": "reference",
+        "reason": None,
+    }
+
+
+@requires_torch
+def test_fla_delta_kernel_on_cpu_falls_back_and_is_reported(tmp_path, hub_dir):
+    """Requesting the FLA kernel without CUDA records why - never silent."""
+    cfg = tiny_cfg(
+        tmp_path,
+        extras={"n_heads": 2, "promote_every": 2, "delta_kernel": "fla"},
+    )
+    metrics = pretrain.train_arm(cfg, DATA)
+
+    report = metrics["delta_kernel"]
+    assert set(report) == {"requested", "used", "reason"}
+    assert report["requested"] == "fla"
+    assert report["used"] == "reference"  # CPU cannot run the Triton kernel
+    assert report["reason"] and "CUDA" in report["reason"]
+    # the arm still trained on the reference fallback and reported its parity
+    assert metrics["checkpoints"]
+    assert metrics["parity"]["chunkwise_vs_sequential"]["pass"] is True
+
+
+@requires_torch
+def test_unknown_delta_kernel_is_rejected(tmp_path):
+    cfg = tiny_cfg(tmp_path, extras={"n_heads": 2, "delta_kernel": "triton"})
+    with pytest.raises(ValueError, match="delta_kernel"):
+        pretrain.train_arm(cfg, DATA)

@@ -26,6 +26,24 @@ Two forms, one function:
   ``S_C = S_0 + K^T U`` and ``O = Q S_0 + tril(Q K^T) U``.
 * :meth:`DeltaBlock.recurrent` - inference form, the token-by-token recurrence.
 
+Kernel dispatch (D1 Arm B)
+--------------------------
+``kernel="reference"`` (default) is the pure-PyTorch chunkwise form above -
+its numerics are unchanged. ``kernel="fla"`` opts into the compiled FLA
+Triton chunkwise kernel (``fla.ops.delta_rule.chunk_delta_rule``) with
+``scale=1.0`` and the FP32 state carried in and out - the locked D1 Arm B
+definition (ADR-0019: "compiled FLA Triton chunkwise, scale=1.0, FP32
+state"). The kernel needs CUDA and an importable ``fla``; when either is
+missing (or the kernel call raises) the block records the exact reason on
+``kernel_fallback_reason`` (see :meth:`DeltaBlock.kernel_report`) and runs the
+reference path - a fallback is never silent, and the trainer reports it as
+``delta_kernel`` in its metrics.
+
+The real FLA-kernel parity check (kernel vs the sequential recurrence, on the
+real blocks) runs one-off on the T4 during bake-off setup and is recorded in
+RESULTS: ``fla`` cannot execute without CUDA, so the CPU gate only covers the
+dispatch, the recorded fallback and the reference path.
+
 All block math runs in float32 (state, L2-normalized keys and the intra-chunk
 inversion are FP32 by contract, even when the input activations are half
 precision); the output is cast back to the input dtype.
@@ -43,6 +61,7 @@ offline torch site-packages).
 
 from __future__ import annotations
 
+import inspect
 import os
 import sys
 from contextlib import nullcontext
@@ -102,6 +121,26 @@ def _autocast_off(device):
 #: Lower bound for the key norm before L2 normalization (never divide by 0).
 _KEY_EPS = 1e-6
 
+#: Accepted values for :attr:`DeltaBlock.kernel`.
+DELTA_KERNELS = ("reference", "fla")
+
+
+def _load_fla_kernel():
+    """``(chunk_delta_rule, None)`` when the FLA Triton kernel can run, else ``(None, reason)``.
+
+    FLA is a Triton/CUDA kernel: it is only resolved when torch reports CUDA
+    and ``fla`` imports. Every failure returns the exact reason so the block
+    records it - a fallback is never silent.
+    """
+    t = _require_torch()
+    if not t.cuda.is_available():
+        return None, "CUDA is not available: the FLA Triton kernel cannot run here"
+    try:
+        from fla.ops.delta_rule import chunk_delta_rule
+    except Exception as exc:  # ImportError, or a broken offline install
+        return None, f"fla is not importable: {type(exc).__name__}: {exc}"
+    return chunk_delta_rule, None
+
 
 @dataclass
 class DeltaState:
@@ -126,6 +165,14 @@ class DeltaBlock:
     order-sensitive and the plan puts RoPE in the attention reference, so the
     original block behaviour is preserved unless an assembled stack asks for
     positional rotation explicitly.
+
+    ``kernel`` selects the chunkwise training kernel: ``"reference"`` (the
+    pure-PyTorch form, default) or ``"fla"`` (the compiled FLA Triton kernel,
+    ``scale=1.0``, FP32 state). With ``"fla"`` the resolution happens at
+    construction: :attr:`kernel_used` is ``"fla"`` only if CUDA is available
+    and ``fla`` imports, otherwise it is ``"reference"`` and
+    :attr:`kernel_fallback_reason` says why. A failing kernel call at run time
+    flips the block back the same way - always with the reason recorded.
     """
 
     #: RoPE base frequency when positional rotation is enabled.
@@ -137,6 +184,7 @@ class DeltaBlock:
         n_heads: int = 8,
         chunk: int = 64,
         use_rope: bool = False,
+        kernel: str = "reference",
     ) -> None:
         t = _require_torch()
         if n_heads < 1:
@@ -147,12 +195,27 @@ class DeltaBlock:
             )
         if chunk < 1:
             raise ValueError(f"chunk must be >= 1, got {chunk}")
+        if kernel not in DELTA_KERNELS:
+            raise ValueError(f"kernel must be one of {DELTA_KERNELS}, got {kernel!r}")
 
         self.d_model = int(d_model)
         self.n_heads = int(n_heads)
         self.head_dim = self.d_model // self.n_heads
         self.chunk = int(chunk)
         self.use_rope = bool(use_rope)
+        #: Requested chunkwise kernel (``"reference"`` or ``"fla"``).
+        self.kernel = kernel
+        #: Kernel actually used: ``"reference"`` until a requested FLA kernel resolves.
+        self.kernel_used: str | None = "reference"
+        #: Why a requested kernel fell back to the reference path (None = no fallback).
+        self.kernel_fallback_reason: str | None = None
+        self._fla_op = None
+        if kernel == "fla":
+            self._fla_op, reason = _load_fla_kernel()
+            if self._fla_op is None:
+                self.kernel_fallback_reason = reason
+            else:
+                self.kernel_used = "fla"
         if self.use_rope and self.head_dim % 2:
             raise ValueError(f"head_dim must be even for RoPE, got {self.head_dim}")
         #: The shared RoPE convention, or None when positional rotation is off.
@@ -274,55 +337,123 @@ class DeltaBlock:
         return out.to(x_dtype)
 
     # -- public interface --------------------------------------------------
+    def kernel_report(self) -> dict:
+        """Requested vs used chunkwise kernel (+ why it fell back, None if not)."""
+        return {
+            "requested": self.kernel,
+            "used": self.kernel_used,
+            "reason": self.kernel_fallback_reason,
+        }
+
     def chunkwise(self, x, state: DeltaState | None = None):
         """Training form (chunkwise-parallel). Returns (out, new_state).
 
         ``x`` is ``[B, T, d_model]``; the sequence is processed in chunks of
         ``self.chunk`` (the tail chunk is zero-padded and sliced back off).
         ``state.pos`` (RoPE only) is the absolute offset of ``x[0]``.
+
+        Dispatches on :attr:`kernel`: the pure-PyTorch reference (default) or
+        the FLA Triton kernel. A requested kernel that cannot run falls back
+        to the reference with :attr:`kernel_fallback_reason` recorded.
         """
-        t = _require_torch()
         start = int(state.pos) if isinstance(state, DeltaState) else 0
         q, k, v, beta, gate = self._project(x)
         q, k = self._rotate_qk(q, k, start)
-        b, h, seq, dh = q.shape
+        b, _, seq, _ = q.shape
         s = self._state_tensor(state, b, q.device)
 
         with _autocast_off(q.device):
-            c = self.chunk
-            n_chunks = (seq + c - 1) // c
-            pad = n_chunks * c - seq
-            if pad:
-                q = t.nn.functional.pad(q, (0, 0, 0, pad))
-                k = t.nn.functional.pad(k, (0, 0, 0, pad))
-                v = t.nn.functional.pad(v, (0, 0, 0, pad))
-                beta = t.nn.functional.pad(beta, (0, pad))
-
-            eye = t.eye(c, dtype=t.float32, device=q.device)
-            outs = []
-            for ci in range(n_chunks):
-                sl = slice(ci * c, (ci + 1) * c)
-                qc, kc, vc = q[:, :, sl], k[:, :, sl], v[:, :, sl]
-                bc = beta[:, :, sl]
-
-                # Intra-chunk inversion (FP32): (I + tril(diag(beta) K K^T, -1))
-                # is unit lower triangular; solve it against diag(beta) [V; K].
-                kk = kc @ kc.transpose(-1, -2)
-                a = eye + t.tril(kk * bc[..., :, None], diagonal=-1)
-                rhs = t.cat((vc, kc), dim=-1) * bc[..., None]
-                sol = t.linalg.solve_triangular(
-                    a, rhs, upper=False, unitriangular=True
-                )
-                w, u = sol.split((dh, dh), dim=-1)
-
-                v_new = w - u @ s                       # corrected values
-                o = qc @ s + t.tril(qc @ kc.transpose(-1, -2)) @ v_new
-                s = s + kc.transpose(-1, -2) @ v_new     # state at chunk end
-                outs.append(o)
-
-            out = t.cat(outs, dim=2)[:, :, :seq]
+            if self.kernel_used == "fla":
+                try:
+                    out, s = self._chunkwise_fla(q, k, v, beta, s)
+                except Exception as exc:  # recorded, never swallowed
+                    self.kernel_used = "reference"
+                    self.kernel_fallback_reason = (
+                        f"FLA kernel call failed: {type(exc).__name__}: {exc}"
+                    )
+                    out, s = self._chunkwise_reference(q, k, v, beta, s)
+            else:
+                out, s = self._chunkwise_reference(q, k, v, beta, s)
 
         return self._finish(out, gate, x.dtype), DeltaState(s=s, pos=start + seq)
+
+    def _chunkwise_reference(self, q, k, v, beta, s):
+        """The pure-PyTorch chunkwise form (the original block math, unchanged)."""
+        t = _require_torch()
+        seq, dh = q.shape[-2], q.shape[-1]
+        c = self.chunk
+        n_chunks = (seq + c - 1) // c
+        pad = n_chunks * c - seq
+        if pad:
+            q = t.nn.functional.pad(q, (0, 0, 0, pad))
+            k = t.nn.functional.pad(k, (0, 0, 0, pad))
+            v = t.nn.functional.pad(v, (0, 0, 0, pad))
+            beta = t.nn.functional.pad(beta, (0, pad))
+
+        eye = t.eye(c, dtype=t.float32, device=q.device)
+        outs = []
+        for ci in range(n_chunks):
+            sl = slice(ci * c, (ci + 1) * c)
+            qc, kc, vc = q[:, :, sl], k[:, :, sl], v[:, :, sl]
+            bc = beta[:, :, sl]
+
+            # Intra-chunk inversion (FP32): (I + tril(diag(beta) K K^T, -1))
+            # is unit lower triangular; solve it against diag(beta) [V; K].
+            kk = kc @ kc.transpose(-1, -2)
+            a = eye + t.tril(kk * bc[..., :, None], diagonal=-1)
+            rhs = t.cat((vc, kc), dim=-1) * bc[..., None]
+            sol = t.linalg.solve_triangular(
+                a, rhs, upper=False, unitriangular=True
+            )
+            w, u = sol.split((dh, dh), dim=-1)
+
+            v_new = w - u @ s                       # corrected values
+            o = qc @ s + t.tril(qc @ kc.transpose(-1, -2)) @ v_new
+            s = s + kc.transpose(-1, -2) @ v_new     # state at chunk end
+            outs.append(o)
+
+        return t.cat(outs, dim=2)[:, :, :seq], s
+
+    def _chunkwise_fla(self, q, k, v, beta, s):
+        """Run the FLA Triton chunkwise kernel on the projected inputs.
+
+        FLA takes ``[B, T, H, D]`` activations (``[B, T, H]`` beta) and a
+        ``[B, H, K, V]`` state. The block's math is unscaled
+        (``o_t = q_t^T S_t``), so the attention scale is pinned to 1.0 - FLA's
+        default 1/sqrt(D) is a different convention (measured on T4: rel-err
+        0.888 vs 5.6e-4 with scale=1.0). The state is FP32 in and out.
+        """
+        op = self._fla_op
+        if op is None:
+            raise RuntimeError("no FLA kernel resolved")
+        qf = q.transpose(1, 2).contiguous()
+        kf = k.transpose(1, 2).contiguous()
+        vf = v.transpose(1, 2).contiguous()
+        bf = beta.transpose(1, 2).contiguous()
+        kwargs = {"scale": 1.0, "initial_state": s, "output_final_state": True}
+        try:
+            params = inspect.signature(op).parameters
+        except (TypeError, ValueError):  # opaque callable: keep the documented kwargs
+            params = {}
+        if "head_first" in params:  # pin the [B, T, H, D] layout explicitly
+            kwargs["head_first"] = False
+        if "use_initial_state" in params:  # never let the carried state be ignored
+            kwargs["use_initial_state"] = True
+        out, final_state = op(qf, kf, vf, bf, **kwargs)
+        if final_state is None:
+            raise RuntimeError("FLA returned no final state (output_final_state=True)")
+        out = out.transpose(1, 2).float()
+        final_state = final_state.float()
+        expected = (q.shape[0], self.n_heads, self.head_dim, self.head_dim)
+        if tuple(out.shape) != tuple(q.shape):
+            raise RuntimeError(
+                f"FLA output shape {tuple(out.shape)} != expected {tuple(q.shape)}"
+            )
+        if tuple(final_state.shape) != expected:
+            raise RuntimeError(
+                f"FLA state shape {tuple(final_state.shape)} != expected {expected}"
+            )
+        return out, final_state
 
     def recurrent(self, x, state: DeltaState | None = None):
         """Inference form (sequential recurrence). Returns (out, new_state)."""

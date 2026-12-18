@@ -17,6 +17,9 @@ Covered (unified plan §4.4 delta parity contract):
 
 from __future__ import annotations
 
+import sys
+import types
+
 import pytest
 
 from tmt3.core import delta_block
@@ -172,6 +175,159 @@ def test_state_carry_matches_full_sequence():
 
     assert _rel_err(torch.cat((out_a, out_b), dim=1), out_full) <= 1e-4
     assert _rel_err(state_b.s, state_full.s) <= 1e-4
+
+
+# ---------------------------------------------------------------------------
+# kernel dispatch (D1 Arm B: compiled FLA Triton chunkwise, scale=1.0, FP32 state)
+# ---------------------------------------------------------------------------
+def _install_fake_fla(monkeypatch, calls, *, fail=None):
+    """Put a fake ``fla`` package in sys.modules and record kernel calls."""
+
+    def chunk_delta_rule(q, k, v, beta, scale=None, initial_state=None,
+                         output_final_state=False, head_first=False,
+                         use_initial_state=True):
+        calls.append(
+            {
+                "q": q, "k": k, "v": v, "beta": beta,
+                "scale": scale,
+                "initial_state": initial_state,
+                "output_final_state": output_final_state,
+                "head_first": head_first,
+                "use_initial_state": use_initial_state,
+            }
+        )
+        if fail is not None:
+            raise fail
+        return torch.zeros_like(v), initial_state + 1.0
+
+    fla = types.ModuleType("fla")
+    ops = types.ModuleType("fla.ops")
+    delta_rule = types.ModuleType("fla.ops.delta_rule")
+    delta_rule.chunk_delta_rule = chunk_delta_rule
+    fla.ops = ops
+    ops.delta_rule = delta_rule
+    for name, module in (
+        ("fla", fla), ("fla.ops", ops), ("fla.ops.delta_rule", delta_rule)
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+
+
+@requires_torch
+def test_default_kernel_is_the_reference_path():
+    block = DeltaBlock(d_model=64, n_heads=4)
+    assert block.kernel == "reference"
+    assert block.kernel_used == "reference"
+    assert block.kernel_fallback_reason is None
+    assert block.kernel_report() == {
+        "requested": "reference", "used": "reference", "reason": None,
+    }
+    with pytest.raises(ValueError, match="kernel"):
+        DeltaBlock(d_model=64, n_heads=4, kernel="triton")
+
+
+@requires_torch
+def test_default_kernel_numerics_are_bit_identical_to_reference():
+    def make(**kwargs):
+        torch.manual_seed(11)  # identical weights for every variant
+        return DeltaBlock(d_model=64, n_heads=4, chunk=8, **kwargs)
+
+    default = make()
+    explicit = make(kernel="reference")
+    fallback = make(kernel="fla")
+    torch.manual_seed(99)
+    x = torch.randn(2, 33, 64)
+
+    out_default, state_default = default.chunkwise(x)
+    out_explicit, state_explicit = explicit.chunkwise(x)
+    out_fallback, state_fallback = fallback.chunkwise(x)
+
+    # the requested-but-unavailable kernel is never silent...
+    assert fallback.kernel == "fla"
+    assert fallback.kernel_used == "reference"
+    assert fallback.kernel_fallback_reason
+    # ...and the default path is bit-identical to the explicit reference path
+    assert torch.equal(out_default, out_explicit)
+    assert torch.equal(state_default.s, state_explicit.s)
+    # the fallback runs the same reference math, not a different approximation
+    assert torch.equal(out_default, out_fallback)
+    assert torch.equal(state_default.s, state_fallback.s)
+
+
+@requires_torch
+def test_fla_request_on_cpu_falls_back_with_a_recorded_reason():
+    if torch.cuda.is_available():
+        pytest.skip("a CUDA build would resolve fla instead of the CPU fallback")
+    block = DeltaBlock(d_model=64, n_heads=4, chunk=8, kernel="fla")
+    assert block.kernel == "fla"
+    assert block.kernel_used == "reference"
+    assert block.kernel_fallback_reason
+    assert "CUDA" in block.kernel_fallback_reason
+
+
+@requires_torch
+def test_fla_missing_with_cuda_reports_the_import_error(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setitem(sys.modules, "fla.ops.delta_rule", None)
+    block = DeltaBlock(d_model=32, n_heads=2, kernel="fla")
+    assert block.kernel_used == "reference"
+    assert "fla" in block.kernel_fallback_reason
+
+
+@requires_torch
+def test_fake_fla_kernel_is_called_with_scale_one_and_fp32_state(monkeypatch):
+    calls: list = []
+    _install_fake_fla(monkeypatch, calls)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    block = DeltaBlock(d_model=32, n_heads=2, chunk=8, kernel="fla")
+    assert block.kernel_used == "fla"
+    assert block.kernel_fallback_reason is None
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 13, 32)
+    out, state = block.chunkwise(x)
+
+    assert len(calls) == 1
+    call = calls[0]
+    # scale=1.0 pins the block's unscaled convention (FLA defaults to 1/sqrt(D))
+    assert call["scale"] == 1.0
+    assert call["output_final_state"] is True
+    # layout and carried state are pinned explicitly when the op exposes them
+    assert call["head_first"] is False
+    assert call["use_initial_state"] is True
+    # FLA layout: [B, T, H, D] activations, [B, T, H] beta, [B, H, K, V] state
+    q, k, v, beta, _ = block._project(x)
+    assert torch.equal(call["q"], q.transpose(1, 2))
+    assert torch.equal(call["k"], k.transpose(1, 2))
+    assert torch.equal(call["v"], v.transpose(1, 2))
+    assert torch.equal(call["beta"], beta.transpose(1, 2))
+    assert call["initial_state"].dtype == torch.float32
+    assert call["initial_state"].shape == (2, 2, 16, 16)
+
+    # the block used the kernel's output (zeros -> zeros through the gated
+    # o_proj) and its final state (initial + 1), not the reference result
+    assert torch.equal(out, torch.zeros_like(out))
+    assert torch.equal(state.s, call["initial_state"] + 1.0)
+    assert state.s.dtype == torch.float32
+
+
+@requires_torch
+def test_failed_fla_call_falls_back_with_the_error_recorded(monkeypatch):
+    calls: list = []
+    _install_fake_fla(monkeypatch, calls, fail=RuntimeError("triton kernel unavailable"))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    block = DeltaBlock(d_model=32, n_heads=2, chunk=8, kernel="fla")
+    torch.manual_seed(5)
+    x = torch.randn(2, 9, 32)
+    out, _ = block.chunkwise(x)
+
+    assert calls  # the kernel was attempted
+    assert block.kernel_used == "reference"
+    assert "triton kernel unavailable" in block.kernel_fallback_reason
+    # the fallback is the real reference path: parity with the recurrence holds
+    out_r, _ = block.recurrent(x)
+    assert _rel_err(out, out_r) <= 1e-4
 
 
 @requires_torch

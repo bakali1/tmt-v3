@@ -31,6 +31,18 @@ no positional rotation is applied there. RoPE applies to window attention,
 where exact local copy/recall needs positions. This is a recorded decision -
 the default is not flipped without a parity + bpb measurement.
 
+Delta kernel (Arm B: compiled FLA Triton chunkwise, scale=1.0, FP32 state)
+--------------------------------------------------------------------------
+``extras["delta_kernel"]`` selects the delta chunkwise kernel: ``"reference"``
+(the pure-PyTorch form, default) or ``"fla"`` (the FLA Triton kernel - the
+locked D1 Arm B definition, ADR-0019). Every run records
+``delta_kernel: {"requested": ..., "used": ..., "reason": ...}`` in its
+metrics; when ``"fla"`` cannot run (no CUDA, ``fla`` missing, kernel error) the
+block falls back to the reference path and the exact reason is recorded -
+never silently. The real-kernel parity check runs one-off on the T4 during
+bake-off setup and is recorded in RESULTS: ``fla`` cannot execute without
+CUDA, so the CPU gate covers the dispatch and the recorded fallback only.
+
 Parity contracts (§4.4)
 -----------------------
 :func:`train_arm` runs the contracted checks on a small fixed probe batch
@@ -98,7 +110,7 @@ import numpy as np
 from tmt3 import checkpoint_hub as hub
 from tmt3.config import PRECISIONS
 from tmt3.core import param_roles
-from tmt3.core.delta_block import DeltaBlock
+from tmt3.core.delta_block import DELTA_KERNELS, DeltaBlock
 from tmt3.core.frontend import VOCAB_SIZES, FrontEnd
 from tmt3.core.tmt0_block import TMT0Block
 from tmt3.core.window_attn import WindowAttention
@@ -327,6 +339,53 @@ def _parity_report(model, cfg: PretrainConfig, device, use_amp: bool) -> dict:
     return checks
 
 
+def _delta_kernel_report(model) -> dict:
+    """Requested vs actually used delta chunkwise kernel (+ fallback reason).
+
+    ``extras['delta_kernel']`` is the request; every :class:`DeltaBlock`
+    resolves it (CUDA + ``fla`` import) and records what it used. A fallback is
+    never silent: its exact reason lands here (deduplicated over the stack) and
+    in the metrics under ``delta_kernel``. Arms without delta layers report
+    ``used=None`` with the reason instead of omitting the field.
+    """
+    holders = [
+        holder
+        for holder in getattr(model, "blocks", [])
+        if getattr(holder, "kind", None) == "delta"
+    ]
+    requested = getattr(model, "delta_kernel", "reference")
+    if not holders:
+        return {
+            "requested": requested,
+            "used": None,
+            "reason": "no delta layers in this arm",
+        }
+    used: list = []
+    reasons: list[str] = []
+    for holder in holders:
+        report = getattr(holder.block, "kernel_report", None)
+        if not callable(report):
+            used.append(None)
+            continue
+        entry = report()
+        used.append(entry.get("used"))
+        reason = entry.get("reason")
+        if reason and reason not in reasons:
+            reasons.append(reason)
+    if any(value is None for value in used):
+        used_kernel = None
+        reasons.append("kernel status not reported by the delta block")
+    elif all(value == "fla" for value in used):
+        used_kernel = "fla"
+    else:
+        used_kernel = "reference"
+    return {
+        "requested": requested,
+        "used": used_kernel,
+        "reason": "; ".join(reasons) or None,
+    }
+
+
 def _load_torch():
     """Import torch, falling back to the offline CPU build at $TMT_TORCH_SITE."""
     try:
@@ -546,6 +605,8 @@ if torch is not None:
         def __init__(self, cfg: PretrainConfig) -> None:
             super().__init__()
             n_heads = int(cfg.extras.get("n_heads", 8))
+            #: Requested delta chunkwise kernel (extras['delta_kernel']).
+            self.delta_kernel = str(cfg.extras.get("delta_kernel", "reference"))
             self.kinds = _layer_kinds(cfg.arm, cfg.n_layers)
             self.frontend = FrontEnd(cfg.vocab, cfg.d_model)
             self.blocks = torch.nn.ModuleList()
@@ -556,7 +617,10 @@ if torch is not None:
             for index, kind in enumerate(self.kinds):
                 if kind == "delta":
                     block = DeltaBlock(
-                        d_model=cfg.d_model, n_heads=n_heads, chunk=cfg.chunk
+                        d_model=cfg.d_model,
+                        n_heads=n_heads,
+                        chunk=cfg.chunk,
+                        kernel=self.delta_kernel,
                     )
                 elif kind == "window":
                     block = WindowAttention(
@@ -625,6 +689,11 @@ def _validate_config(cfg: PretrainConfig) -> None:
         raise ValueError(f"unknown vocab {cfg.vocab!r}; expected one of {tuple(VOCAB_SIZES)}")
     if cfg.precision not in PRECISIONS:
         raise ValueError(f"unknown precision {cfg.precision!r}; expected one of {PRECISIONS}")
+    delta_kernel = cfg.extras.get("delta_kernel", "reference")
+    if delta_kernel not in DELTA_KERNELS:
+        raise ValueError(
+            f"unknown delta_kernel {delta_kernel!r}; expected one of {DELTA_KERNELS}"
+        )
     for name in ("d_model", "n_layers", "d_ff", "window", "chunk", "seq_len",
                  "batch_size", "steps"):
         value = getattr(cfg, name)
@@ -861,6 +930,7 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
         "parity": parity,
         "parity_tol": parity_tol,
         "parity_pass": parity_pass,
+        "delta_kernel": _delta_kernel_report(model),
         "checkpoints": checkpoints,
         "final_manifest": None if last_manifest is None else last_manifest.to_dict(),
         "parameter_roles": {
