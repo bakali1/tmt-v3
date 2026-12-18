@@ -219,15 +219,43 @@ def _parity_entry(
 
 
 def _rel_err(got, exact) -> float:
-    """Relative L2 (Frobenius) error ``||got - exact|| / ||exact||`` in float64."""
+    """Relative L2 (Frobenius) error ``||got - exact|| / ||exact||`` in float64.
+
+    A non-finite input (a NaN/Inf block output) or a non-finite result returns
+    ``math.inf``, never NaN: a gated check compares ``value <= tol`` (so inf
+    fails), while ``max(worst, nan)`` would keep the old worst and report a
+    false PASS on a gated contract.
+    """
     got = got.detach().double()
     exact = exact.detach().double()
-    return float((got - exact).norm() / exact.norm().clamp_min(1e-30))
+    if not (bool(torch.isfinite(got).all()) and bool(torch.isfinite(exact).all())):
+        return math.inf
+    value = float((got - exact).norm() / exact.norm().clamp_min(1e-30))
+    return value if math.isfinite(value) else math.inf
 
 
 def _state_of(state):
     """The tensor inside a block state (``DeltaState``/``TMT0State`` expose ``.s``)."""
     return getattr(state, "s", state)
+
+
+def _strict_json(payload):
+    """Recursively make ``payload`` strict JSON: non-finite floats -> a marker.
+
+    ``json.dumps`` would otherwise write the non-standard ``NaN``/``Infinity``
+    literals for a non-finite parity value (e.g. inf from a NaN chunkwise
+    output). The returned metrics dict keeps the measured value; only the
+    written artefact is made strict.
+    """
+    if isinstance(payload, dict):
+        return {str(key): _strict_json(value) for key, value in payload.items()}
+    if isinstance(payload, (list, tuple)):
+        return [_strict_json(value) for value in payload]
+    if isinstance(payload, np.floating):
+        payload = float(payload)
+    if isinstance(payload, float) and not math.isfinite(payload):
+        return f"non-finite({payload!r})"
+    return payload
 
 
 def _parity_probe(cfg: PretrainConfig, device):
@@ -610,7 +638,10 @@ if torch is not None:
             self.kinds = _layer_kinds(cfg.arm, cfg.n_layers)
             self.frontend = FrontEnd(cfg.vocab, cfg.d_model)
             self.blocks = torch.nn.ModuleList()
+            #: Pre-norm of the sequence-mixing block (norm1) and of the MLP
+            #: (norm2): both residual branches read a normalized input.
             self.norms = torch.nn.ModuleList()
+            self.mlp_norms = torch.nn.ModuleList()
             self.mlps = torch.nn.ModuleList()
             #: Parameters whose block declared no role and defaulted to weight.
             self.role_defaults: list[str] = []
@@ -634,14 +665,23 @@ if torch is not None:
                 )
                 self.blocks.append(holder)
                 self.norms.append(RMSNorm(cfg.d_model))
+                self.mlp_norms.append(RMSNorm(cfg.d_model))
                 self.mlps.append(SwiGLU(cfg.d_model, cfg.d_ff))
             self.final_norm = RMSNorm(cfg.d_model)
 
         def forward(self, ids):
+            """Pre-norm transformer: both residual branches read a RMSNorm input.
+
+            Norming only the MLP input is not pre-norm: the block's raw output
+            then feeds the residual stream unnormalized, and with 12 layers the
+            hybrid delta stream grows to ~1e5 by layer 2 and NaN by layer 12.
+            """
             x = self.frontend.embed(ids)
-            for holder, norm, mlp in zip(self.blocks, self.norms, self.mlps):
-                x = x + holder(x)
-                x = x + mlp(norm(x))
+            for holder, norm, mlp_norm, mlp in zip(
+                self.blocks, self.norms, self.mlp_norms, self.mlps
+            ):
+                x = x + holder(norm(x))
+                x = x + mlp(mlp_norm(x))
             return self.frontend.logits(self.final_norm(x))
 
 else:  # pragma: no cover - exercised only where torch is not installed
@@ -939,7 +979,8 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
         "parameter_role_defaults": list(model.role_defaults),
     }
     (out_dir / "metrics.json").write_text(
-        json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        json.dumps(_strict_json(metrics), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
     )
     if hook is not None:
         # Session end: a FAILED drain raises SyncFailedError - stop loudly.

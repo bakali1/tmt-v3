@@ -460,6 +460,191 @@ def test_artifact_records_the_priced_end_to_end(monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# non-finite metrics: measured, never a pass, never a crash
+# ---------------------------------------------------------------------------
+def test_non_finite_bpb_is_ineligible_with_a_nonfinite_reason_not_pending():
+    entry = _entry("hybrid", float("nan"))
+    assert entry["bpb"]["status"] == "NONFINITE"
+    assert entry["bpb"]["value"] is None
+    assert entry["bpb"]["raw_value"] == "nan"
+    assert "non-finite" in entry["bpb"]["reason"]
+
+    eligibility = bakeoff.arm_eligibility(entry)
+    assert eligibility["eligible"] is False
+    assert eligibility["pending"] is False  # measured and non-finite: not PENDING
+    assert any("bpb non-finite" in reason for reason in eligibility["reasons"])
+
+
+def test_nan_inference_metrics_never_pass_the_floor_or_cap():
+    # nan < 15 is False and nan > 200 is False: the old code read that as PASS.
+    nan_tok_s = _entry("window", 1.20, inference_tok_s=float("nan"))
+    assert nan_tok_s["inference_tok_s"]["status"] == "NONFINITE"
+    eligibility = bakeoff.arm_eligibility(nan_tok_s)
+    assert eligibility["eligible"] is False
+    assert any("inference tok/s non-finite" in r for r in eligibility["reasons"])
+
+    nan_p99 = _entry("window", 1.20, p99_ms=float("nan"))
+    assert nan_p99["inference_p99_ms"]["status"] == "NONFINITE"
+    eligibility = bakeoff.arm_eligibility(nan_p99)
+    assert eligibility["eligible"] is False
+    assert any("p99 non-finite" in r for r in eligibility["reasons"])
+
+    # +inf is non-finite too: it would pass the floor numerically, so it must
+    # be rejected as an invalid measurement, not accepted.
+    inf_tok_s = _entry("window", 1.20, inference_tok_s=float("inf"))
+    assert inf_tok_s["inference_tok_s"]["status"] == "NONFINITE"
+    assert bakeoff.arm_eligibility(inf_tok_s)["eligible"] is False
+
+
+def test_nan_bpb_arm_never_wins_and_decide_never_raises():
+    decision = bakeoff.decide({"hybrid": _entry("hybrid", float("nan"))})
+    assert decision["winner"] is None
+    assert decision["status"] == "NO_ELIGIBLE_ARM"
+    assert decision["tied_on_bpb"] == []
+
+    # a NaN arm does not poison the other arms' decision either
+    decision = bakeoff.decide(
+        {
+            "window": _entry("window", 1.20),
+            "hybrid": _entry("hybrid", float("nan")),
+        }
+    )
+    assert decision["winner"] == "window"
+    assert decision["rejected"]["hybrid"]["eligible"] is False
+
+
+def test_overnight_smoke_nan_hybrid_is_no_eligible_arm_not_a_crash():
+    """The exact overnight case: window p99 FAIL, tmt0 tok/s FAIL, hybrid NaN bpb.
+
+    Only hybrid was left eligible under the injected MX150 floor, and its NaN
+    bpb made every ``within_combined_se`` False -> empty tied -> ``max()`` crash.
+    """
+    arms = {
+        "window": _entry("window", 1.30, inference_tok_s=45.03, p99_ms=317.6),
+        "hybrid": _entry("hybrid", float("nan"), inference_tok_s=34.48, p99_ms=105.1),
+        "tmt0": _entry("tmt0", 1.20, inference_tok_s=10.03, p99_ms=145.6),
+    }
+    decision = bakeoff.decide(arms)  # must not raise
+    assert decision["status"] in ("NO_ELIGIBLE_ARM", "PENDING")
+    assert decision["status"] == "NO_ELIGIBLE_ARM"  # every field was measured
+    assert decision["winner"] is None
+    assert decision["eligible"] == []
+    rejected = decision["rejected"]
+    assert rejected["window"]["eligible"] is False and any(
+        "p99" in r and "cap" in r for r in rejected["window"]["reasons"]
+    )
+    assert rejected["tmt0"]["eligible"] is False and any(
+        "floor" in r for r in rejected["tmt0"]["reasons"]
+    )
+    assert rejected["hybrid"]["eligible"] is False and any(
+        "bpb non-finite" in r for r in rejected["hybrid"]["reasons"]
+    )
+
+
+def test_bpb_comparison_never_builds_a_nan_combined_se():
+    entry = _entry("window", 1.10, se=float("nan"), train_tok_s=10_000.0)
+    best = _entry("hybrid", 1.10, se=float("nan"), train_tok_s=20_000.0)
+    comparison = bakeoff._bpb_comparison(entry, best)
+    assert comparison["combined_se"] is None
+    assert comparison["within_combined_se"] is True
+    assert "exact" in comparison["rule"]
+    # the decision still resolves the tie by speed, without a NaN comparison
+    decision = bakeoff.decide({"window": entry, "hybrid": best})
+    assert decision["winner"] == "hybrid"
+
+    not_comparable = bakeoff._bpb_comparison(_entry("window", float("nan")), best)
+    assert not_comparable["bpb"] is None
+    assert not_comparable["within_combined_se"] is False
+    assert "not comparable" in not_comparable["rule"]
+
+
+def test_confirm_rerun_non_finite_bpb_is_never_confirmed():
+    confirmation = bakeoff.confirm_rerun(
+        _entry("hybrid", 1.10), _entry("hybrid", float("nan"))
+    )
+    assert confirmation["status"] == "NOT_CONFIRMED"
+    assert confirmation["confirmed"] is False
+
+    confirmation = bakeoff.confirm_rerun(
+        _entry("hybrid", float("nan")), _entry("hybrid", 1.10)
+    )
+    assert confirmation["status"] == "NOT_CONFIRMED"
+    assert confirmation["confirmed"] is False
+    assert any("screening bpb non-finite" in r for r in confirmation["reasons"])
+
+
+def test_run_bakeoff_seed2_nan_rerun_is_provisional_not_confirmed(monkeypatch):
+    def hybrid(cfg):
+        return _raw(
+            "hybrid",
+            1.10 if cfg.seed == bakeoff.QUICK.screening_seed else float("nan"),
+        )
+
+    _install_fake(
+        monkeypatch,
+        {"window": _raw("window", 1.30), "hybrid": hybrid, "tmt0": _raw("tmt0", 1.20)},
+    )
+    artifact = bakeoff.run_bakeoff(_settings())
+    assert artifact["decision"]["winner"] == "hybrid"
+    assert artifact["seed2_rerun"]["confirmation"]["status"] == "NOT_CONFIRMED"
+    assert artifact["decision_status"] == "PROVISIONAL"
+
+
+def test_priced_parity_non_finite_is_visible_but_never_gates():
+    raw = _raw(
+        "tmt0",
+        1.20,
+        parity={"trace_vs_bptt": {"within_layer": 1e-6, "end_to_end": float("inf")}},
+    )
+    entry = bakeoff.normalize_metrics(raw, "tmt0")
+    priced = entry["parity"]["checks"]["trace_vs_bptt_end_to_end"]
+    assert priced["priced"] is True
+    assert priced["gated"] is False
+    assert priced["pass"] is None
+    assert priced["value"] is None
+    assert priced["raw_value"] == "inf"
+    assert "non-finite" in priced["reason"]
+    # priced never gates: within-layer still passes and the arm is eligible
+    assert entry["parity"]["pass"] is True
+    assert bakeoff.arm_eligibility(entry)["eligible"] is True
+    assert "trace_vs_bptt_end_to_end=NF(inf)" in bakeoff._fmt_priced_parity(entry)
+
+
+def test_non_finite_metrics_are_written_as_strict_json(monkeypatch, tmp_path):
+    _install_fake(
+        monkeypatch,
+        {
+            "window": _raw("window", 1.30),
+            "hybrid": _raw(
+                "hybrid",
+                float("nan"),
+                se=float("nan"),
+                inference_tok_s=float("nan"),
+            ),
+            "tmt0": _raw("tmt0", 1.20),
+        },
+    )
+    out = tmp_path / "bakeoff.json"
+    artifact = bakeoff.run_bakeoff(_settings(out=out, write=True))
+
+    def reject(constant):
+        raise AssertionError(f"non-strict JSON constant {constant!r}")
+
+    loaded = json.loads(out.read_text(encoding="utf-8"), parse_constant=reject)
+    hybrid = loaded["screening"]["arms"]["hybrid"]
+    assert hybrid["bpb"]["status"] == "NONFINITE"
+    assert hybrid["bpb"]["value"] is None
+    assert hybrid["bpb"]["raw_value"] == "nan"
+    assert hybrid["bpb_se"]["status"] == "NONFINITE"
+    assert hybrid["inference_tok_s"]["status"] == "NONFINITE"
+    # the table shows the marker instead of crashing or claiming PENDING
+    table = bakeoff.format_table(artifact)
+    assert "NF(nan)" in table
+    # and a decision is still produced
+    assert loaded["decision"]["winner"] == "tmt0"
+
+
+# ---------------------------------------------------------------------------
 # throughput guard
 # ---------------------------------------------------------------------------
 def test_throughput_guard_caps_slow_arm_c(monkeypatch):

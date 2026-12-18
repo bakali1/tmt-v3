@@ -369,23 +369,32 @@ def git_sha(root: Path = REPO_ROOT) -> str | None:
 
 
 def _jsonable(payload):
-    """Recursively convert numpy scalars/arrays so the artefact always dumps."""
+    """Recursively convert the artefact into strict JSON-compatible values.
+
+    numpy scalars/arrays become Python values, and a non-finite float becomes
+    a visible marker string (``"non-finite(nan)"``): ``json.dumps`` would
+    otherwise emit the non-standard ``NaN``/``Infinity`` literals. The marker
+    keeps the fact visible instead of silently dropping it.
+    """
     try:
         import numpy as np
     except ImportError:  # pragma: no cover - numpy is a repo dependency
-        return payload
+        np = None
     if isinstance(payload, dict):
         return {str(key): _jsonable(value) for key, value in payload.items()}
     if isinstance(payload, (list, tuple)):
         return [_jsonable(value) for value in payload]
-    if isinstance(payload, np.integer):
-        return int(payload)
-    if isinstance(payload, np.floating):
-        return float(payload)
-    if isinstance(payload, np.ndarray):
-        return payload.tolist()
-    if isinstance(payload, np.bool_):
-        return bool(payload)
+    if np is not None:
+        if isinstance(payload, np.integer):
+            return int(payload)
+        if isinstance(payload, np.floating):
+            payload = float(payload)
+        elif isinstance(payload, np.ndarray):
+            return _jsonable(payload.tolist())
+        elif isinstance(payload, np.bool_):
+            return bool(payload)
+    if isinstance(payload, float) and not math.isfinite(payload):
+        return f"non-finite({payload!r})"
     return payload
 
 
@@ -537,7 +546,13 @@ def data_block(settings: BakeoffSettings) -> dict:
 # metric normalisation: every field present, PENDING marked with a reason
 # ---------------------------------------------------------------------------
 def _metric(value, *, reason: str | None = None, command: str | None = None) -> dict:
-    """One metric field: MEASURED with a value, or PENDING with reason/command."""
+    """One metric field: MEASURED, NONFINITE (raw marker), or PENDING.
+
+    A non-finite number was measured, but it is never a valid value: it is
+    recorded as NONFINITE with its raw marker (``"nan"``/``"inf"``) and no
+    numeric value - strict JSON has no NaN/Infinity literals - so no floor or
+    cap can ever pass on it. It is NOT PENDING: the measurement happened.
+    """
     if value is None:
         return {
             "status": "PENDING",
@@ -545,7 +560,47 @@ def _metric(value, *, reason: str | None = None, command: str | None = None) -> 
             "reason": reason or "not reported by train_arm",
             "command": command,
         }
-    return {"status": "MEASURED", "value": float(value), "reason": None, "command": None}
+    number = float(value)
+    if not math.isfinite(number):
+        return {
+            "status": "NONFINITE",
+            "value": None,
+            "raw_value": repr(number),
+            "reason": f"non-finite measurement ({number!r}): not a valid value",
+            "command": None,
+        }
+    return {"status": "MEASURED", "value": number, "reason": None, "command": None}
+
+
+def _nonfinite_marker(metric: dict) -> str | None:
+    """The raw marker of a non-finite metric, else None.
+
+    Checks the recorded status first, then the value defensively (an entry
+    built outside :func:`_metric` may still carry a NaN float).
+    """
+    if metric.get("status") == "NONFINITE":
+        return str(metric.get("raw_value") or "non-finite")
+    value = metric.get("value")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        if not math.isfinite(number):
+            return repr(number)
+    return None
+
+
+def _finite_or_none(value) -> float | None:
+    """The number when finite, else None (non-finite is never a usable value)."""
+    if value is None:
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _fmt_check_value(check: dict) -> str:
+    """A parity check's value for a reason string: number, raw marker or '?'."""
+    if check.get("value") is not None:
+        return f"{float(check['value']):.3g}"
+    return str(check.get("raw_value") or "?")
 
 
 def _raw_value(raw: dict, field_name: str):
@@ -693,18 +748,31 @@ def normalize_parity(
     for name in contract:
         value = values.get(name)
         number = _parity_number(value)
+        # A non-finite relative error is a measured failure, never a pass: it
+        # is kept as a raw marker (strict JSON has no NaN/Infinity literals)
+        # and a gated check's pass is False. For a priced check it stays
+        # visible with pass None - pricing never gates.
+        marker = (
+            repr(number) if number is not None and not math.isfinite(number) else None
+        )
+        recorded = number if marker is None else None
         if name in priced_contract or _declares_priced(value):
-            measured = number is not None
+            measured = recorded is not None
             checks[name] = {
-                "status": "MEASURED" if measured else "PENDING",
-                "value": number,
+                "status": (
+                    "NONFINITE" if marker else ("MEASURED" if measured else "PENDING")
+                ),
+                "value": recorded,
+                "raw_value": marker,
                 "priced": True,
                 "gated": False,
                 "tol": None,
                 "tol_source": "priced metric (no tolerance; not gated)",
                 "pass": None,
                 "reason": (
-                    None
+                    f"non-finite priced parity value ({marker}): recorded, never a pass"
+                    if marker
+                    else None
                     if measured
                     else "train_arm did not report this priced parity check"
                 ),
@@ -714,14 +782,29 @@ def normalize_parity(
             tol_raw, name, default_tol, dtype_default, arm_dtype_name
         )
         checks[name] = {
-            "status": "MEASURED" if number is not None else "PENDING",
-            "value": number,
+            "status": (
+                "NONFINITE" if marker else ("MEASURED" if recorded is not None else "PENDING")
+            ),
+            "value": recorded,
+            "raw_value": marker,
             "priced": False,
             "gated": True,
             "tol": tol,
             "tol_source": tol_source,
-            "pass": None if number is None else bool(number <= tol),
-            "reason": None if number is not None else "train_arm did not report this parity check",
+            "pass": (
+                False
+                if marker
+                else None
+                if recorded is None
+                else bool(recorded <= tol)
+            ),
+            "reason": (
+                f"non-finite parity value ({marker}): never a pass"
+                if marker
+                else None
+                if recorded is not None
+                else "train_arm did not report this parity check"
+            ),
         }
     gated = [check for check in checks.values() if check["gated"]]
     if any(check["status"] == "PENDING" for check in gated):
@@ -964,16 +1047,28 @@ def arm_eligibility(
     min_inference_tok_s: float = MIN_INFERENCE_TOK_S,
     max_inference_p99_ms: float = MAX_INFERENCE_P99_MS,
 ) -> dict:
-    """Whether one arm satisfies the decision constraints, and why not."""
+    """Whether one arm satisfies the decision constraints, and why not.
+
+    A non-finite metric (bpb, inference tok/s, p99) makes the arm ineligible
+    with a clear reason: it never passes a floor/cap (``nan < 15`` is False,
+    which must not be read as a pass). None stays PENDING, an exceedance FAIL,
+    exactly as before. Non-finite is not PENDING - it was measured.
+    """
     reasons: list[str] = []
     pending = False
 
-    if entry["bpb"]["value"] is None:
+    bpb_marker = _nonfinite_marker(entry["bpb"])
+    if bpb_marker is not None:
+        reasons.append(f"bpb non-finite ({bpb_marker})")
+    elif entry["bpb"]["value"] is None:
         reasons.append("bpb PENDING")
         pending = True
 
+    inference_marker = _nonfinite_marker(entry["inference_tok_s"])
     inference = entry["inference_tok_s"]["value"]
-    if inference is None:
+    if inference_marker is not None:
+        reasons.append(f"MX150 inference tok/s non-finite ({inference_marker})")
+    elif inference is None:
         reasons.append("MX150 inference tok/s PENDING")
         pending = True
     elif inference < min_inference_tok_s:
@@ -981,8 +1076,11 @@ def arm_eligibility(
             f"MX150 inference {inference:g} tok/s < {min_inference_tok_s:g} tok/s floor"
         )
 
+    p99_marker = _nonfinite_marker(entry["inference_p99_ms"])
     p99 = entry["inference_p99_ms"]["value"]
-    if p99 is None:
+    if p99_marker is not None:
+        reasons.append(f"MX150 p99 non-finite ({p99_marker})")
+    elif p99 is None:
         reasons.append("MX150 p99 PENDING")
         pending = True
     elif p99 > max_inference_p99_ms:
@@ -996,7 +1094,7 @@ def arm_eligibility(
         # Only GATED checks can fail; priced checks carry pass=None and stay
         # visible in the artefact without ever making an arm ineligible.
         failed = ", ".join(
-            f"{name}={check['value']:.3g}>{check['tol']:g}"
+            f"{name}={_fmt_check_value(check)}>{check['tol']:g}"
             for name, check in parity["checks"].items()
             if check.get("gated", True) and check["pass"] is False
         )
@@ -1010,18 +1108,27 @@ def _bpb_comparison(entry: dict, best_entry: dict) -> dict:
     """SE-aware bpb comparison of one arm against the best-bpb arm.
 
     A difference within the combined SE ``sqrt(se_a^2 + se_b^2)`` is noise,
-    not a bpb win. Without SEs it degrades to the exact-tie check.
+    not a bpb win. Without SEs it degrades to the exact-tie check. A
+    non-finite SE is unavailable (same fallback), and a non-finite bpb is not
+    comparable at all - never a NaN ``combined`` that breaks :func:`decide`.
     """
-    bpb = float(entry["bpb"]["value"])
-    best = float(best_entry["bpb"]["value"])
+    se = _finite_or_none(entry["bpb_se"]["value"])
+    best_se = _finite_or_none(best_entry["bpb_se"]["value"])
+    bpb = _finite_or_none(entry["bpb"]["value"])
+    best = _finite_or_none(best_entry["bpb"]["value"])
+    if bpb is None or best is None:
+        return {
+            "bpb": bpb,
+            "bpb_se": se,
+            "best_bpb": best,
+            "best_bpb_se": best_se,
+            "bpb_diff": None,
+            "combined_se": None,
+            "within_combined_se": False,
+            "rule": "non-finite bpb: not comparable",
+        }
     diff = abs(bpb - best)
-    se = entry["bpb_se"]["value"]
-    best_se = best_entry["bpb_se"]["value"]
-    combined = (
-        None
-        if (se is None or best_se is None)
-        else math.hypot(float(se), float(best_se))
-    )
+    combined = None if (se is None or best_se is None) else math.hypot(se, best_se)
     if combined is None:
         within = math.isclose(bpb, best, rel_tol=1e-9, abs_tol=0.0)
         rule = "exact bpb tie (SE unavailable)"
@@ -1030,9 +1137,9 @@ def _bpb_comparison(entry: dict, best_entry: dict) -> dict:
         rule = "|bpb_a - bpb_b| <= sqrt(se_a^2 + se_b^2)"
     return {
         "bpb": bpb,
-        "bpb_se": None if se is None else float(se),
+        "bpb_se": se,
         "best_bpb": best,
-        "best_bpb_se": None if best_se is None else float(best_se),
+        "best_bpb_se": best_se,
         "bpb_diff": diff,
         "combined_se": combined,
         "within_combined_se": bool(within),
@@ -1064,11 +1171,19 @@ def decide(
         )
         for arm in order
     }
+    # Defensive guarantee: a non-finite bpb can never win. arm_eligibility
+    # already rejects it; this keeps the decision below on finite numbers even
+    # if an externally built entry slipped through, so ``tied`` is never empty
+    # once ``eligible`` is non-empty.
+    for arm in order:
+        if rows[arm]["eligible"] and _finite_or_none(arms[arm]["bpb"]["value"]) is None:
+            rows[arm]["eligible"] = False
+            rows[arm]["reasons"].append("bpb non-finite (defensive check)")
     eligible = [arm for arm in order if rows[arm]["eligible"]]
 
     def speed(arm: str) -> float:
-        value = arms[arm]["train_tok_s"]["value"]
-        return float(value) if value is not None else float("-inf")
+        value = _finite_or_none(arms[arm]["train_tok_s"]["value"])
+        return float("-inf") if value is None else value
 
     tied: list[str] = []
     speed_tie: list[str] = []
@@ -1085,6 +1200,10 @@ def decide(
             arm: _bpb_comparison(arms[arm], arms[best_arm]) for arm in eligible
         }
         tied = [arm for arm in eligible if comparisons[arm]["within_combined_se"]]
+        if best_arm not in tied:
+            # best_arm is eligible and finite, so it always ties with itself;
+            # never let an empty tie set reach max().
+            tied = [best_arm]
         fastest = max(speed(arm) for arm in tied)
         speed_tie = [arm for arm in tied if speed(arm) == fastest] if len(tied) > 1 else []
         winner = max(tied, key=lambda arm: (speed(arm), -order.index(arm)))
@@ -1176,11 +1295,17 @@ def confirm_rerun(
 
     CONFIRMED only when the rerun still satisfies every decision constraint
     AND its bpb is within 2 x combined SE of the screening bpb (fallback: the
-    0.02 nats/byte §7.1 default when SEs are unavailable).
+    0.02 nats/byte §7.1 default when SEs are unavailable). A non-finite bpb on
+    either side is NOT_CONFIRMED with its reason - never CONFIRMED, never a
+    crash.
     """
-    first, second = screening["bpb"]["value"], rerun["bpb"]["value"]
+    first_metric, second_metric = screening["bpb"], rerun["bpb"]
+    first, second = first_metric["value"], second_metric["value"]
+    screening_marker = _nonfinite_marker(first_metric)
+    rerun_marker = _nonfinite_marker(second_metric)
     delta = abs(second - first) if (first is not None and second is not None) else None
-    se_first, se_second = screening["bpb_se"]["value"], rerun["bpb_se"]["value"]
+    se_first = _finite_or_none(screening["bpb_se"]["value"])
+    se_second = _finite_or_none(rerun["bpb_se"]["value"])
     if se_first is not None and se_second is not None:
         tol = 2.0 * math.hypot(se_first, se_second)
         tol_source = "2 x combined SE"
@@ -1188,13 +1313,17 @@ def confirm_rerun(
         tol = fallback_tol
         tol_source = "default 0.02 nats/byte (§7.1 NO-REGRESSION default; SE unavailable)"
     constraints = arm_eligibility(rerun)
-    if delta is None or constraints["pending"]:
+    if screening_marker is not None or rerun_marker is not None:
+        status = "NOT_CONFIRMED"
+    elif delta is None or constraints["pending"]:
         status = "PENDING"
     elif constraints["eligible"] and delta <= tol:
         status = "CONFIRMED"
     else:
         status = "NOT_CONFIRMED"
     reasons = list(constraints["reasons"])
+    if screening_marker is not None:
+        reasons.append(f"screening bpb non-finite ({screening_marker})")
     if delta is not None and delta > tol:
         reasons.append(f"bpb moved {delta:.4f} > tolerance {tol:.4f}")
     return {
@@ -1764,6 +1893,8 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
 # printing
 # ---------------------------------------------------------------------------
 def _fmt_metric(metric: dict, digits: int = 3) -> str:
+    if metric["status"] == "NONFINITE":
+        return f"NF({metric.get('raw_value', '?')})"
     if metric["status"] != "MEASURED":
         return "PENDING"
     return f"{metric['value']:.{digits}f}"
@@ -1792,10 +1923,12 @@ def _fmt_priced_parity(entry: dict) -> str:
         return "-"
     parts = []
     for name, check in priced:
-        if check.get("value") is None:
-            parts.append(f"{name}=PENDING")
-        else:
+        if check.get("value") is not None:
             parts.append(f"{name}={float(check['value']):.4g}")
+        elif check.get("raw_value"):
+            parts.append(f"{name}=NF({check['raw_value']})")
+        else:
+            parts.append(f"{name}=PENDING")
     return " ".join(parts)
 
 
@@ -1810,9 +1943,12 @@ def format_table(artifact: dict) -> str:
     lines = [header]
     for arm, entry in entries.items():
         bpb = entry["bpb"]
-        bpb_text = (
-            f"{bpb['value']:.4f}" if bpb["status"] == "MEASURED" else "PENDING"
-        )
+        if bpb["status"] == "MEASURED":
+            bpb_text = f"{bpb['value']:.4f}"
+        elif bpb["status"] == "NONFINITE":
+            bpb_text = f"NF({bpb.get('raw_value', '?')})"
+        else:
+            bpb_text = "PENDING"
         reasons = arm_eligibility(
             entry,
             min_inference_tok_s=constraints["min_inference_tok_s"],

@@ -506,6 +506,108 @@ def test_broken_delta_fails_parity_and_parity_pass(tmp_path, hub_dir, monkeypatc
 
 
 @requires_torch
+def test_rel_err_non_finite_is_inf_never_nan():
+    """A NaN/Inf input or result is inf: ``max(worst, nan)`` must not keep 0.0."""
+    finite = torch.ones(3)
+    assert pretrain._rel_err(finite, finite) == 0.0
+    nan = finite.clone()
+    nan[1] = float("nan")
+    inf = finite.clone()
+    inf[0] = float("inf")
+    assert pretrain._rel_err(nan, finite) == math.inf
+    assert pretrain._rel_err(finite, nan) == math.inf
+    assert pretrain._rel_err(inf, finite) == math.inf
+
+
+@requires_torch
+def test_nan_chunkwise_output_is_a_parity_fail_not_a_pass(
+    tmp_path, hub_dir, monkeypatch
+):
+    """A NaN chunkwise output fails the gated delta parity - never a pass."""
+    from tmt3.core.delta_block import DeltaBlock
+
+    original = DeltaBlock.chunkwise
+
+    def nan_chunkwise(self, x, state=None):
+        out, new_state = original(self, x, state)
+        return out * float("nan"), new_state
+
+    monkeypatch.setattr(DeltaBlock, "chunkwise", nan_chunkwise)
+    metrics = pretrain.train_arm(tiny_cfg(tmp_path), DATA)
+
+    entry = metrics["parity"]["chunkwise_vs_sequential"]
+    assert entry["pass"] is False
+    assert entry["value"] == math.inf  # never NaN, never 0.0
+    assert metrics["parity_pass"] is False
+    # the written metrics artefact stays strict JSON (no NaN/Infinity literals)
+    saved = json.loads(
+        (tmp_path / "run" / "metrics.json").read_text(),
+        parse_constant=lambda constant: pytest.fail(f"non-strict JSON: {constant}"),
+    )
+    assert saved["parity"]["chunkwise_vs_sequential"]["value"] == "non-finite(inf)"
+
+
+def test_priced_parity_keeps_a_non_finite_value_without_gating():
+    """TMT0 end-to-end records inf as priced: no tol, no pass, never gates."""
+    entry = pretrain._parity_entry("tmt0_trace_end_to_end", math.inf, gated=False)
+    assert entry["gated"] is False
+    assert entry["pass"] is None
+    assert "tol" not in entry
+    assert entry["value"] == math.inf
+
+
+@requires_torch
+def test_prenorm_keeps_a_deep_hybrid_arm_finite(tmp_path):
+    """12 hybrid layers at a shape that NaN'd when the block input was not normed."""
+    cfg = pretrain.PretrainConfig(
+        arm="hybrid",
+        d_model=32,
+        n_layers=12,
+        d_ff=64,
+        window=16,
+        chunk=8,
+        seq_len=64,
+        batch_size=1,
+        vocab="byte",
+        precision="fp32",
+        out_dir=str(tmp_path / "prenorm"),
+        extras={"n_heads": 8},
+    )
+    torch.manual_seed(0)
+    model = pretrain.ArmModel(cfg)
+    ids = torch.randint(0, 256, (1, cfg.seq_len))
+    logits = model(ids)
+    assert bool(torch.isfinite(logits).all())
+    loss = torch.nn.functional.cross_entropy(logits.reshape(-1, 256), ids.reshape(-1))
+    assert math.isfinite(float(loss.detach()))
+    loss.backward()
+    grads = [param.grad for param in model.parameters() if param.grad is not None]
+    assert grads
+    assert all(bool(torch.isfinite(grad).all()) for grad in grads)
+
+
+@requires_torch
+def test_prenorm_feeds_the_block_a_normalized_input(tmp_path, monkeypatch):
+    """The sequence-mixing block reads RMSNorm(x), not the raw residual stream."""
+    cfg = tiny_cfg(tmp_path)
+    torch.manual_seed(0)
+    model = pretrain.ArmModel(cfg)
+    ids = torch.randint(0, 256, (1, cfg.seq_len))
+    captured = {}
+    original = pretrain._BlockHolder.forward
+
+    def recording(self, x):
+        captured.setdefault("first_block_input", x.detach().clone())
+        return original(self, x)
+
+    monkeypatch.setattr(pretrain._BlockHolder, "forward", recording)
+    model(ids)
+
+    expected = model.norms[0](model.frontend.embed(ids))
+    assert torch.allclose(captured["first_block_input"], expected)
+
+
+@requires_torch
 def test_parity_tolerance_is_dtype_aware(tmp_path, hub_dir):
     """fp32 is judged at 1e-4, fp16/bfloat16 at 1e-3 (§4.4, bench_kernel rule)."""
     assert pretrain.parity_tolerance("fp32") == 1e-4
