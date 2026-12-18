@@ -62,6 +62,7 @@ from __future__ import annotations
 import math
 import os
 import sys
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -107,6 +108,23 @@ def _require_torch():
             "offline CPU build"
         )
     return torch
+
+
+def _autocast_off(device):
+    """Keep the FP32 readout in FP32 even under an outer AMP autocast region.
+
+    Without this the readout matmul is autocast-eligible: every timestep casts
+    the FP32 ``[d_model, d_model]`` weight to FP16 and autograd keeps each cast
+    for the backward pass (≈9.4 GiB at 12 layers x 1024 steps x 640 dims).
+    """
+    t = _require_torch()
+    autocast = getattr(t, "autocast", None)
+    if autocast is None or device is None:
+        return nullcontext()
+    try:
+        return autocast(device_type=device.type, enabled=False)
+    except (TypeError, RuntimeError):
+        return nullcontext()
 
 
 # ---------------------------------------------------------------------------
@@ -350,7 +368,8 @@ class TMT0Block:
     def _readout(self, s, W, ln_g, ln_b):
         torch = _require_torch()
         h = torch.nn.functional.layer_norm(s, (self.d_model,), ln_g, ln_b, LAYER_NORM_EPS)
-        z = h @ W.t()
+        with _autocast_off(s.device):
+            z = h @ W.t()
         return z * torch.sigmoid(z)
 
     # -- forward (full BPTT reference) ---------------------------------------

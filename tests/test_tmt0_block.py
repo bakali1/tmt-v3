@@ -7,6 +7,9 @@ Covers what the arm exists for:
   (unified plan §1.1);
 - log-spaced multi-timescale decay init (F2), ratios asserted;
 - decay logits tagged wd-exempt via the param-role taxonomy (F3);
+- FP32 readout under AMP autocast: no per-timestep FP16 weight casts are
+  retained in the graph (saved-tensor accounting), with FP32 output parity,
+  finite gradients and the stateful path intact;
 - trace-vs-BPTT parity, reported SPLIT: within-layer exactness (gated,
   rel-err <= 1e-6 or cosine ~ 1.0) and end-to-end error (documented, the
   priced trade-off of F7). Both numbers are emitted as warnings so they
@@ -158,6 +161,125 @@ def test_state_carry_matches_full_sequence():
     state = block.init_state(2)
     assert state.s.shape == (2, 8)
     assert int(torch.count_nonzero(state.s)) == 0
+
+
+# ---------------------------------------------------------------------------
+# AMP: the readout is FP32, so autocast must not retain per-step weight casts
+# ---------------------------------------------------------------------------
+def _saved_tensors(fn):
+    """Metadata of every tensor autograd saves while running ``fn``.
+
+    Each entry is ``(dtype, shape, storage data_ptr, nbytes)``: deduplicating
+    by storage pointer is what distinguishes one shared FP32 weight from a
+    fresh FP16 cast per timestep.
+    """
+    torch = TORCH
+    saved = []
+
+    def pack(t):
+        saved.append(
+            (t.dtype, tuple(t.shape), t.untyped_storage().data_ptr(),
+             t.numel() * t.element_size())
+        )
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        fn()
+    return saved
+
+
+@requires_torch
+@pytest.mark.parametrize("amp_dtype", ["float16", "bfloat16"])
+def test_readout_fp32_under_autocast_retains_no_per_step_weight_casts(amp_dtype):
+    """The FP32 readout contract: autocast must not cast W once per timestep.
+
+    Under fp16/bf16 autocast the readout matmul is autocast-eligible unless it
+    is run with autocast disabled: each of T steps then casts the FP32
+    ``[d_model, d_model]`` weight and autograd keeps every cast, which is the
+    tmt0 AMP OOM (12 layers x 1024 steps x 800 KiB ~ 9.375 GiB).
+    """
+    torch = TORCH
+    torch.manual_seed(0)
+    dim, batch = 16, 2
+    block = TMT0Block(d_model=dim, halflives=(1, 8))
+    dtype = getattr(torch, amp_dtype)
+    x = torch.randn(batch, 8, dim)
+    s = torch.randn(batch, dim)
+
+    # the readout output itself is FP32, never the autocast dtype
+    with torch.autocast(device_type="cpu", dtype=dtype):
+        readout = block._readout(s, block.W, block.ln_g, block.ln_b)
+    assert readout.dtype == torch.float32
+
+    def saved_weight_operands(steps):
+        def run():
+            with torch.autocast(device_type="cpu", dtype=dtype):
+                block.forward(x[:, :steps])
+
+        # the readout weight operand is the only saved tensor shaped [D, D]
+        return [e for e in _saved_tensors(run) if e[1] == (dim, dim)]
+
+    short = saved_weight_operands(4)
+    long = saved_weight_operands(8)
+
+    # 1) no half-precision weight-cast storages at all
+    for entries in (short, long):
+        assert entries, "the readout matmul must save its weight operand"
+        assert all(e[0] == torch.float32 for e in entries), (
+            "autocast retained an FP16/bf16 cast of the readout weight"
+        )
+
+    # 2) every save is the same FP32 storage (W.t() is a view of W), so the
+    #    retained bytes do not scale with the number of timesteps
+    for entries in (short, long):
+        unique = {(e[0], e[2]): e[3] for e in entries}
+        assert len(unique) == 1
+        assert sum(unique.values()) == dim * dim * 4
+    assert len(short) == 4 and len(long) == 8  # one operand per step, one storage
+    assert sum({(e[0], e[2]): e[3] for e in short}.values()) == (
+        sum({(e[0], e[2]): e[3] for e in long}.values())
+    )
+
+
+@requires_torch
+@pytest.mark.parametrize("amp_dtype", ["float16", "bfloat16"])
+def test_autocast_fp32_parity_and_finite_gradients(amp_dtype):
+    torch = TORCH
+    torch.manual_seed(0)
+    dim, batch, steps = 16, 2, 6
+    block = TMT0Block(d_model=dim, halflives=(1, 8))
+    dtype = getattr(torch, amp_dtype)
+    x = torch.randn(batch, steps, dim)
+    weight = torch.randn(batch, steps, dim)
+
+    out_ref, state_ref = block.forward(x)
+    with torch.autocast(device_type="cpu", dtype=dtype):
+        out_amp, state_amp = block.forward(x)
+    # x is FP32 and the readout is FP32: autocast changes no bit
+    assert torch.equal(out_amp, out_ref)
+    assert torch.equal(state_amp.s, state_ref.s)
+
+    (out_amp * weight).sum().backward()
+    for name in ("W", "ln_g", "ln_b", "decay"):
+        grad = getattr(block, name).grad
+        assert grad is not None, f"{name} got no gradient"
+        assert bool(torch.isfinite(grad).all()), f"{name} gradient is not finite"
+
+
+@requires_torch
+def test_autocast_stateful_path_matches_full_sequence():
+    torch = TORCH
+    torch.manual_seed(0)
+    dim, batch, steps = 16, 2, 6
+    block = TMT0Block(d_model=dim, halflives=(1, 8))
+    x = torch.randn(batch, steps, dim)
+    with torch.autocast(device_type="cpu", dtype=torch.float16):
+        full, state_full = block.forward(x)
+        state = block.init_state(batch)
+        head, state = block.forward(x[:, :3], state)
+        tail, state = block.forward(x[:, 3:], state)
+    assert torch.allclose(torch.cat([head, tail], dim=1), full, atol=1e-6)
+    assert torch.allclose(state.s, state_full.s, atol=1e-6)
 
 
 # ---------------------------------------------------------------------------
