@@ -70,18 +70,47 @@ Data and the MX150 floor
     token) or stateful_cache (prefill the prompt once per repeat through
     tmt3.core.decode, then one-token steps on the per-layer KV/recurrent
     state). Stateful prefill is timed separately (prefill_s, prefill_ms_mean)
-    and excluded from inference_tok_s, which counts generated decode tokens
-    only; the mode is recorded in the artefact config and every arm record.
+    and excluded from inference_tok_s and inference_p99_ms, which cover
+    generated decode steps only; the mode is recorded in the artefact config
+    and every arm record.
     --mx150-results PATH injects those three fields into the screening entries
-    before decide(); only a file whose device is "mx150" is accepted, and an
-    arm absent from it stays PENDING.
+    before decide(). Only a device "mx150", ``measure_inference`` artefact with
+    ``decode_mode == "stateful_cache"`` and FP32 precision is accepted, and its
+    config must match this bake-off's shape/protocol (d_model, n_layers,
+    per-arm n_heads, seq_len, prompt/gen/repeats); anything else is rejected
+    with the field and both values - a stale pre-W-C15 artefact is never
+    reused. An arm absent from it stays PENDING. The rima exception is
+    explicit: rima has no FLA Triton kernel, so a hybrid arm measured on the
+    reference delta fallback (``allow_fallback: true``) is accepted only when
+    ``--mx150-allow-fallback-hybrid`` is passed, and that policy is recorded.
+
+Locked contract (do not change without a new ADR)
+    Speed tie-break     a bpb tie inside the combined SE is broken by
+                        ``train_tok_s`` - never ``inference_tok_s``. The MX150
+                        floor already gates serving speed; the tie-break
+                        compares training cost.
+    Tie reference       every eligible arm is compared with ``best_arm`` (the
+                        lowest-bpb arm) only. Chained comparisons are
+                        transitive-noise traps: A~B and B~C does not make A~C.
+    Decode contract     ``inference_tok_s`` and ``inference_p99_ms`` cover
+                        steady-state decode steps only. Prompt prefill is timed
+                        separately (``prefill_s``, ``prefill_ms_mean``,
+                        ``prefill_tok_s``) and sanity-checked (finite, > 0).
+    p99                 nearest rank over the decode samples. With the default
+                        32 generated tokens x 3 repeats = 96 samples,
+                        ceil(0.99 * 96) = 96, so the p99 IS the maximum sample
+                        (a 96-sample nearest-rank p99 has no interpolation).
+    Heads               locked per arm: hybrid (B) = 10 heads (head_dim 64 at
+                        d_model 640); window (A) and tmt0 (C) = 8 heads
+                        (head_dim 80). 10 * 64 == 8 * 80 == 640.
 
 Usage
     python tools/run_bakeoff.py --quick            # gate-sized, CPU
     python tools/run_bakeoff.py --data data/wave2_sample --tokens 20000000
     # on rima (device must resolve to an MX150; the file is rejected otherwise):
     ssh baku@rima 'cd <repo> && .venv/bin/python tools/run_bakeoff.py \
-        --measure-inference --out results/bakeoff_mx150.json'
+        --measure-inference --decode-mode stateful_cache \
+        --out results/bakeoff_mx150.json'
     # on the T4, with the rima file injected before decide():
     python tools/run_bakeoff.py --data data/wave2_sample \
         --mx150-results results/bakeoff_mx150.json --device t4
@@ -119,6 +148,15 @@ DEFAULT_MX150_OUT = REPO_ROOT / "results" / "bakeoff_mx150.json"
 #: Arm labels of the plan (§8 Phase 2).
 ARM_LABELS = {"window": "A", "hybrid": "B", "tmt0": "C"}
 
+#: Locked per-arm head counts (2026-12-18): Arm B hybrid uses head_dim 64
+#: (10 heads at d_model 640), while window and tmt0 keep the 8-head reference.
+#: 10 * 64 == 8 * 80 == 640: the locked d_model is unchanged.
+ARM_N_HEADS = {"hybrid": 10}
+
+#: The locked speed tie-break metric. The MX150 floor already gates inference
+#: speed; a bpb tie is broken by training throughput - never inference_tok_s.
+SPEED_TIE_BREAK_METRIC = "train_tok_s"
+
 #: The arm the throughput guard protects (the fixed-TMT0 arm).
 GUARD_ARM = "tmt0"
 
@@ -153,17 +191,19 @@ DTYPE_ALIASES = {
     "bfloat16": "bfloat16", "bf16": "bfloat16",
 }
 
-#: Seed-2 confirmation tolerance when no SEs are available (nats/byte; the
-#: §7.1 NO-REGRESSION default is max(0.02, 2 x pilot SE)).
+#: Seed-2 confirmation fallback tolerance (nats/byte) used ONLY when a bpb SE
+#: is missing and ``--allow-seed2-fallback-tol`` is passed explicitly (the §7.1
+#: NO-REGRESSION default is max(0.02, 2 x pilot SE)); a missing SE is PENDING
+#: without that opt-in, never a silent 0.02.
 SEED2_BPB_TOL = 0.02
 
 #: The decision rule, from §8 Phase 2 (applied by :func:`decide`). The bpb
 #: comparison is SE-aware: a difference within the combined SE is noise, not a
-#: win, so it falls through to the speed tie-break.
+#: win, so it falls through to the speed tie-break on train_tok_s.
 DECISION_RULE = (
     "best bpb subject to MX150 >= 15 tok/s (p99 <= 200 ms) and parity pass; "
     "a bpb difference within the combined SE (sqrt(se_a^2 + se_b^2)) is not a "
-    "bpb win; tie -> faster arm"
+    "bpb win; tie -> faster arm by train_tok_s (never inference_tok_s)"
 )
 
 #: Metric fields recorded for every arm (PENDING marked, never omitted).
@@ -183,6 +223,25 @@ MX150_FIELDS = ("inference_tok_s", "inference_p99_ms", "vram_mb")
 #: The only device label that may satisfy the MX150 floor. A t4/cpu
 #: measurement never can, so a results file with another label is rejected.
 MX150_DEVICE_LABEL = "mx150"
+
+#: The MX150 injection contract: only a stateful-cache FP32
+#: ``measure_inference`` artefact may satisfy the floor. Anything else is
+#: stale or not comparable and is rejected with the reason.
+MX150_REQUIRED_MODE = "measure_inference"
+MX150_REQUIRED_DECODE_MODE = "stateful_cache"
+MX150_REQUIRED_PRECISION = "fp32"
+
+#: Artefact config fields that must match the current bake-off settings when
+#: the file is loaded for injection (a stale shape is never reused).
+MX150_PROTOCOL_FIELDS = (
+    "d_model",
+    "n_layers",
+    "seq_len",
+    "prompt_len",
+    "gen_tokens",
+    "repeats",
+    "prompt_seed",
+)
 
 #: Corpus manifest name inside a data directory: metadata, never trained on.
 MANIFEST_NAME = "manifest.json"
@@ -233,13 +292,62 @@ MX150_SSH_HOST = os.environ.get("TMT_MX150_SSH", "baku@rima")
 
 
 def mx150_command(arms: tuple[str, ...] = BAKEOFF_ARMS) -> str:
-    """Exact command that produces the MX150 fields on the rima host."""
+    """Exact command that produces an injectable MX150 artefact on rima.
+
+    ``--decode-mode stateful_cache`` is explicit: injection only accepts the
+    steady-state cached decode (prefill excluded from tok/s and p99).
+    """
     arm_args = " ".join(arms)
     return (
         f"ssh {MX150_SSH_HOST} 'cd {REPO_ROOT} && .venv/bin/python "
-        f"tools/run_bakeoff.py --measure-inference --arms {arm_args} "
-        f"--out results/bakeoff_mx150.json'"
+        f"tools/run_bakeoff.py --measure-inference --decode-mode stateful_cache "
+        f"--arms {arm_args} --out results/bakeoff_mx150.json'"
     )
+
+
+# ---------------------------------------------------------------------------
+# locked per-arm shape (W-A2): hybrid 10 heads / head_dim 64, others 8 / 80
+# ---------------------------------------------------------------------------
+def arm_n_heads(settings: "BakeoffSettings", arm: str) -> int:
+    """Head count for one arm: hybrid is locked at 10, others use settings.n_heads.
+
+    At the locked d_model 640 the hybrid therefore runs head_dim 64
+    (10 * 64 = 640) while window and tmt0 stay at 8 heads (head_dim 80).
+    """
+    if arm == "hybrid":
+        return int(ARM_N_HEADS["hybrid"])
+    return int(settings.n_heads)
+
+
+def arm_head_dim(settings: "BakeoffSettings", arm: str) -> int:
+    """Per-head width for one arm (640 // 10 = 64 hybrid, 640 // 8 = 80 else)."""
+    return int(settings.d_model) // arm_n_heads(settings, arm)
+
+
+def arm_shapes(settings: "BakeoffSettings") -> dict[str, dict[str, int]]:
+    """The locked per-arm shape map recorded in every artefact."""
+    return {
+        arm: {"n_heads": arm_n_heads(settings, arm), "head_dim": arm_head_dim(settings, arm)}
+        for arm in settings.arms
+    }
+
+
+def arm_shape(settings: "BakeoffSettings", arm: str) -> dict:
+    """One arm's full shape record (MX150 compatibility + seed-2 rerun check)."""
+    return {
+        "arm": arm,
+        "d_model": int(settings.d_model),
+        "n_layers": int(settings.n_layers),
+        "n_heads": arm_n_heads(settings, arm),
+        "head_dim": arm_head_dim(settings, arm),
+        "d_ff": int(settings.d_ff),
+        "window": int(settings.window),
+        "chunk": int(settings.chunk),
+        "seq_len": int(settings.seq_len),
+        "batch_size": int(settings.batch_size),
+        "vocab": str(settings.vocab),
+        "precision": str(settings.precision),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +383,15 @@ class BakeoffSettings:
     #: unavailable. Strict by default: a bake-off/parity run must not silently
     #: compare a different kernel than the one requested.
     allow_fallback: bool = False
+    #: Injection policy for the rima reference-fallback exception: rima has no
+    #: FLA Triton kernel, so a hybrid MX150 measurement made on the reference
+    #: delta path (allow_fallback: true) is accepted only when this is set.
+    #: Recorded in the artefact provenance either way.
+    mx150_allow_fallback_hybrid: bool = False
+    #: Allow the seed-2 confirmation to use the 0.02 nats/byte tolerance when a
+    #: bpb SE is missing. Strict by default: a missing SE is PENDING, never a
+    #: silent 0.02 fallback.
+    allow_seed2_fallback_tol: bool = False
     #: Model shape every arm is built at (recorded in the artefact too).
     d_model: int = 640
     n_layers: int = 12
@@ -340,6 +457,15 @@ class BakeoffSettings:
             raise ValueError(
                 f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})"
             )
+        # Per-arm heads: hybrid is locked at 10 (head_dim 64 at d_model 640),
+        # window/tmt0 use settings.n_heads. Every selected arm must divide.
+        for arm in self.arms:
+            heads = arm_n_heads(self, arm)
+            if self.d_model % heads:
+                raise ValueError(
+                    f"d_model ({self.d_model}) must be divisible by the {arm} "
+                    f"arm's n_heads ({heads})"
+                )
         if str(self.vocab) not in pretrain.VOCAB_SIZES:
             raise ValueError(
                 f"unknown vocab {self.vocab!r}; expected one of "
@@ -882,8 +1008,16 @@ def normalize_metrics(
     tokens: int | None = None,
     tokens_capped: bool = False,
     device: str = "cpu",
+    seed: int | None = None,
+    shape: dict | None = None,
 ) -> dict:
-    """One arm's record: all metric fields (PENDING marked), parity, provenance."""
+    """One arm's record: all metric fields (PENDING marked), parity, provenance.
+
+    ``seed`` and ``shape`` are the run's actual values (the runner passes them
+    explicitly): the seed-2 confirmation verifies the rerun seed and that the
+    rerun shape matches the screening shape. ``raw``'s own ``seed`` is kept
+    when no explicit value is supplied.
+    """
     raw = dict(raw or {})
     if error is not None:
         train_status = "FAILED"
@@ -891,12 +1025,17 @@ def normalize_metrics(
         train_status = "MEASURED"
     else:
         train_status = "PENDING"
+    raw_seed = raw.get("seed")
+    if seed is None and raw_seed is not None:
+        seed = int(raw_seed)
 
     entry: dict = {
         "arm": arm,
         "label": ARM_LABELS.get(arm, arm),
         "train_status": train_status,
         "error": error,
+        "seed": None if seed is None else int(seed),
+        "shape": dict(shape) if shape is not None else None,
         "steps": steps,
         "tokens": tokens,
         "tokens_capped": bool(tokens_capped),
@@ -932,10 +1071,23 @@ def normalize_metrics(
 # throughput guard
 # ---------------------------------------------------------------------------
 def probe_arm(
-    arm: str, base: PretrainConfig, data, steps: int, sync_hook=None
+    arm: str,
+    base: PretrainConfig,
+    data,
+    steps: int,
+    sync_hook=None,
+    *,
+    n_heads: int | None = None,
 ) -> dict:
-    """One short timed run of an arm; records tok/s (reported or wall-clock)."""
-    cfg = replace(base, arm=arm, steps=int(steps))
+    """One short timed run of an arm; records tok/s (reported or wall-clock).
+
+    ``n_heads`` is the arm's locked head count (hybrid 10, window/tmt0 8 at the
+    default): the probe must time the same shape the real run will train.
+    """
+    extras = dict(base.extras)
+    if n_heads is not None:
+        extras["n_heads"] = int(n_heads)
+    cfg = replace(base, arm=arm, steps=int(steps), extras=extras)
     tokens = int(steps) * cfg.batch_size * cfg.seq_len
     start = time.perf_counter()
     try:
@@ -974,7 +1126,14 @@ def probe_arms(settings: BakeoffSettings, base: PretrainConfig, matched_steps: i
     """Probe every arm (short timed run) before the matched-token commitment."""
     steps = max(1, min(int(settings.probe_steps), int(matched_steps)))
     probes = {
-        arm: probe_arm(arm, base, settings.data, steps, sync_hook=sync_hook)
+        arm: probe_arm(
+            arm,
+            base,
+            settings.data,
+            steps,
+            sync_hook=sync_hook,
+            n_heads=arm_n_heads(settings, arm),
+        )
         for arm in settings.arms
     }
     probes["_meta"] = {
@@ -1158,6 +1317,10 @@ def _bpb_comparison(entry: dict, best_entry: dict) -> dict:
     not a bpb win. Without SEs it degrades to the exact-tie check. A
     non-finite SE is unavailable (same fallback), and a non-finite bpb is not
     comparable at all - never a NaN ``combined`` that breaks :func:`decide`.
+
+    Single reference (locked): ``best_entry`` is always ``best_arm``, never
+    the previous arm in a chain. Comparing A with B and B with C would let
+    noise chain (A~B, B~C) while A and C are far apart.
     """
     se = _finite_or_none(entry["bpb_se"]["value"])
     best_se = _finite_or_none(best_entry["bpb_se"]["value"])
@@ -1204,9 +1367,13 @@ def decide(
 
     best bpb subject to MX150 >= min tok/s (p99 <= max) and parity pass.
     A bpb difference within the combined SE (sqrt(se_a^2 + se_b^2)) is not a
-    bpb win: those arms fall through to the speed tie-break (train tok/s),
-    and an equal-speed tie is reported as such. Pure function: the gate
-    exercises it.
+    bpb win: those arms fall through to the speed tie-break, and an equal-speed
+    tie is reported as such. Pure function: the gate exercises it.
+
+    Locked contract: the speed tie-break metric is :data:`SPEED_TIE_BREAK_METRIC`
+    = ``train_tok_s`` (never ``inference_tok_s``; the MX150 floor already gates
+    serving speed), and every arm is compared with ``best_arm`` only (a single
+    reference - no transitive chaining).
     """
     order = [arm for arm in BAKEOFF_ARMS if arm in arms]
     order += sorted(arm for arm in arms if arm not in order)
@@ -1229,7 +1396,8 @@ def decide(
     eligible = [arm for arm in order if rows[arm]["eligible"]]
 
     def speed(arm: str) -> float:
-        value = _finite_or_none(arms[arm]["train_tok_s"]["value"])
+        # Locked: train_tok_s, never inference_tok_s (SPEED_TIE_BREAK_METRIC).
+        value = _finite_or_none(arms[arm][SPEED_TIE_BREAK_METRIC]["value"])
         return float("-inf") if value is None else value
 
     tied: list[str] = []
@@ -1335,16 +1503,61 @@ def decide(
     }
 
 
+#: Shape fields compared between the screening and seed-2 rerun entries.
+RERUN_SHAPE_FIELDS = (
+    "arm",
+    "d_model",
+    "n_layers",
+    "n_heads",
+    "head_dim",
+    "d_ff",
+    "window",
+    "chunk",
+    "seq_len",
+    "batch_size",
+    "vocab",
+    "precision",
+)
+
+
+def _shape_differences(screening: dict, rerun: dict) -> list[str]:
+    """Field-by-field differences between two recorded arm shapes.
+
+    The locked fields are compared first (they are always part of the
+    contract); any extra recorded key is compared too rather than ignored.
+    """
+    keys = [key for key in RERUN_SHAPE_FIELDS if key in screening or key in rerun]
+    keys += sorted((set(screening) | set(rerun)) - set(keys))
+    return [
+        f"{key}: screening {screening.get(key)!r} != rerun {rerun.get(key)!r}"
+        for key in keys
+        if screening.get(key) != rerun.get(key)
+    ]
+
+
 def confirm_rerun(
-    screening: dict, rerun: dict, *, fallback_tol: float = SEED2_BPB_TOL
+    screening: dict,
+    rerun: dict,
+    *,
+    expected_seed: int | None = None,
+    fallback_tol: float = SEED2_BPB_TOL,
+    allow_fallback_tol: bool = False,
 ) -> dict:
     """Compare the winner's seed-2 rerun with its screening number.
 
-    CONFIRMED only when the rerun still satisfies every decision constraint
-    AND its bpb is within 2 x combined SE of the screening bpb (fallback: the
-    0.02 nats/byte §7.1 default when SEs are unavailable). A non-finite bpb on
-    either side is NOT_CONFIRMED with its reason - never CONFIRMED, never a
-    crash.
+    CONFIRMED only when:
+
+    * the rerun is the expected seed-2 rerun (``expected_seed``; a rerun that
+      reuses the screening seed is not an independent rerun),
+    * the rerun shape matches the screening shape (d_model, n_layers, per-arm
+      n_heads/head_dim, seq_len, precision, ...),
+    * the rerun still satisfies every decision constraint, and
+    * its bpb is within 2 x combined SE of the screening bpb.
+
+    A missing SE is PENDING - the 0.02 nats/byte §7.1 default is used only with
+    the explicit ``allow_fallback_tol`` opt-in (recorded in the result and the
+    artefact), never silently. A non-finite bpb on either side is
+    NOT_CONFIRMED with its reason - never CONFIRMED, never a crash.
     """
     first_metric, second_metric = screening["bpb"], rerun["bpb"]
     first, second = first_metric["value"], second_metric["value"]
@@ -1353,26 +1566,112 @@ def confirm_rerun(
     delta = abs(second - first) if (first is not None and second is not None) else None
     se_first = _finite_or_none(screening["bpb_se"]["value"])
     se_second = _finite_or_none(rerun["bpb_se"]["value"])
+
+    hard: list[str] = []  # NOT_CONFIRMED
+    pending: list[str] = []  # cannot decide yet
+
+    # -- seed: the rerun must be the expected seed-N rerun, not a replay -----
+    seed_check = {
+        "expected_seed": expected_seed,
+        "screening_seed": screening.get("seed"),
+        "rerun_seed": rerun.get("seed"),
+        "ok": None,
+        "reason": None,
+    }
+    if expected_seed is None:
+        seed_check["reason"] = "expected seed not supplied: seed identity not checked"
+    else:
+        rerun_seed = rerun.get("seed")
+        screening_seed = screening.get("seed")
+        if rerun_seed is None:
+            seed_check["reason"] = (
+                "rerun seed is not recorded; cannot verify the seed-2 rerun"
+            )
+            pending.append(seed_check["reason"])
+        elif int(rerun_seed) != int(expected_seed):
+            seed_check["reason"] = (
+                f"rerun seed {int(rerun_seed)} != expected winner seed "
+                f"{int(expected_seed)}"
+            )
+            hard.append(seed_check["reason"])
+        elif screening_seed is not None and int(screening_seed) == int(rerun_seed):
+            seed_check["reason"] = (
+                f"screening and rerun both used seed {int(rerun_seed)}: "
+                "not an independent rerun"
+            )
+            hard.append(seed_check["reason"])
+        else:
+            seed_check["ok"] = True
+
+    # -- shape: the rerun must be the same arm at the same shape ------------
+    shape_check = {
+        "screening_shape": screening.get("shape"),
+        "rerun_shape": rerun.get("shape"),
+        "differences": [],
+        "ok": None,
+        "reason": None,
+    }
+    if screening.get("shape") is None or rerun.get("shape") is None:
+        shape_check["reason"] = (
+            "arm shape is not recorded on both entries; cannot verify "
+            "screening/rerun compatibility"
+        )
+        pending.append(shape_check["reason"])
+    else:
+        differences = _shape_differences(screening["shape"], rerun["shape"])
+        shape_check["differences"] = differences
+        if differences:
+            shape_check["reason"] = "rerun shape differs: " + "; ".join(differences)
+            hard.append(shape_check["reason"])
+        else:
+            shape_check["ok"] = True
+
+    # -- tolerance: SE-aware, or the explicit 0.02 opt-in -------------------
     if se_first is not None and se_second is not None:
         tol = 2.0 * math.hypot(se_first, se_second)
         tol_source = "2 x combined SE"
+    elif allow_fallback_tol:
+        tol = float(fallback_tol)
+        tol_source = (
+            f"explicit opt-in fallback {fallback_tol:g} nats/byte "
+            "(§7.1 NO-REGRESSION default; --allow-seed2-fallback-tol)"
+        )
     else:
-        tol = fallback_tol
-        tol_source = "default 0.02 nats/byte (§7.1 NO-REGRESSION default; SE unavailable)"
+        tol = None
+        tol_source = (
+            "unavailable: bpb_se missing (pass --allow-seed2-fallback-tol "
+            "to use the 0.02 nats/byte default)"
+        )
+        pending.append(
+            "bpb_se is missing on the screening and/or rerun entry; "
+            "pass --allow-seed2-fallback-tol to use the 0.02 default"
+        )
+
+    # -- decision constraints + bpb move ------------------------------------
     constraints = arm_eligibility(rerun)
-    if screening_marker is not None or rerun_marker is not None:
-        status = "NOT_CONFIRMED"
-    elif delta is None or constraints["pending"]:
-        status = "PENDING"
-    elif constraints["eligible"] and delta <= tol:
-        status = "CONFIRMED"
-    else:
-        status = "NOT_CONFIRMED"
-    reasons = list(constraints["reasons"])
+    if constraints["pending"]:
+        pending.append("rerun constraints pending: " + "; ".join(constraints["reasons"]))
+    elif not constraints["eligible"]:
+        hard.append(
+            "rerun fails the decision constraints: " + "; ".join(constraints["reasons"])
+        )
     if screening_marker is not None:
-        reasons.append(f"screening bpb non-finite ({screening_marker})")
-    if delta is not None and delta > tol:
-        reasons.append(f"bpb moved {delta:.4f} > tolerance {tol:.4f}")
+        hard.append(f"screening bpb non-finite ({screening_marker})")
+    if rerun_marker is not None:
+        hard.append(f"rerun bpb non-finite ({rerun_marker})")
+    if delta is None and screening_marker is None and rerun_marker is None:
+        pending.append("bpb is not measured on both entries")
+    if tol is not None and delta is not None and delta > tol:
+        hard.append(f"bpb moved {delta:.4f} > tolerance {tol:.4f}")
+
+    if hard:
+        status = "NOT_CONFIRMED"
+    elif pending:
+        status = "PENDING"
+    elif constraints["eligible"] and tol is not None and delta is not None and delta <= tol:
+        status = "CONFIRMED"
+    else:  # pragma: no cover - every branch above is covered by a list entry
+        status = "NOT_CONFIRMED"
     return {
         "status": status,
         "confirmed": status == "CONFIRMED",
@@ -1381,8 +1680,12 @@ def confirm_rerun(
         "bpb_delta": delta,
         "tolerance": tol,
         "tolerance_source": tol_source,
+        "fallback_tolerance_allowed": bool(allow_fallback_tol),
+        "seed_check": seed_check,
+        "shape_check": shape_check,
         "constraints": constraints,
-        "reasons": reasons,
+        "reasons": hard,
+        "pending_reasons": pending,
     }
 
 
@@ -1432,7 +1735,14 @@ def measured_device() -> tuple[str, str, str]:
 
 
 def _p99_nearest_rank(values) -> float:
-    """Nearest-rank p99 of the per-token latencies (ms)."""
+    """Nearest-rank p99 of the per-token latencies (ms).
+
+    Nearest rank: ``ordered[ceil(0.99 * n) - 1]``. With the default protocol
+    (32 generated tokens x 3 repeats = 96 decode samples) ``ceil(0.99*96)=96``,
+    so the p99 IS the maximum sample - there is no interpolation and no
+    sample beyond the 96th. Prefill is not a sample here: it is timed
+    separately and excluded from steady-state decode latency.
+    """
     ordered = sorted(float(value) for value in values)
     if not ordered:
         raise ValueError("no latency samples")
@@ -1451,7 +1761,12 @@ def measure_arm_inference(arm: str, base: PretrainConfig, settings: BakeoffSetti
       (:func:`tmt3.core.decode.prefill`), then one-token steps carrying the
       per-layer cache (:func:`tmt3.core.decode.step`). Prefill is timed
       separately (``prefill_s`` / ``prefill_ms_mean``) and excluded from
-      ``inference_tok_s``, which counts only generated decode tokens.
+      ``inference_tok_s`` and ``inference_p99_ms``, which cover generated
+      decode steps only. ``prefill_sane`` records the sanity check
+      (finite and > 0) instead of trusting the number.
+
+    The arm is built at its locked shape (hybrid 10 heads, window/tmt0 8 at
+    the default), so a floor can never be measured at another arm's shape.
     """
     torch = _torch_or_raise("--measure-inference")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1467,6 +1782,9 @@ def measure_arm_inference(arm: str, base: PretrainConfig, settings: BakeoffSetti
         "prompt_seed": int(settings.inference_prompt_seed),
         "gen_tokens": int(settings.inference_gen_tokens),
         "repeats": int(settings.inference_repeats),
+        "expected_decode_samples": (
+            int(settings.inference_gen_tokens) * int(settings.inference_repeats)
+        ),
         "generated_tokens": 0,
         "wall_s": None,
         "total_wall_s": None,
@@ -1474,10 +1792,13 @@ def measure_arm_inference(arm: str, base: PretrainConfig, settings: BakeoffSetti
         "prefill_s": None,
         "prefill_ms_mean": None,
         "prefill_tok_s": None,
+        "prefill_sane": None,
+        "prefill_sanity_reason": None,
         "inference_tok_s": None,
         "inference_p99_ms": None,
         "vram_mb": None,
         "vram_mb_reason": None,
+        "delta_kernel": None,
         "params": None,
         "build_s": None,
     }
@@ -1487,11 +1808,14 @@ def measure_arm_inference(arm: str, base: PretrainConfig, settings: BakeoffSetti
         torch.cuda.reset_peak_memory_stats(device)
     started = time.perf_counter()
     try:
-        cfg = replace(base, arm=arm)
+        cfg = config_for_arm(settings, base, arm)
         # Fixed seed: the same weights are timed on every repeat/run.
         torch.manual_seed(int(settings.inference_prompt_seed))
         model = pretrain.ArmModel(cfg).to(device)
         model.eval()
+        # Requested vs used delta kernel (hybrid only): a fallback is never
+        # silent, and the injection policy can see it per arm.
+        record["delta_kernel"] = pretrain._delta_kernel_report(model)
         generator = torch.Generator(device="cpu").manual_seed(
             int(settings.inference_prompt_seed)
         )
@@ -1568,6 +1892,17 @@ def measure_arm_inference(arm: str, base: PretrainConfig, settings: BakeoffSetti
             vram_reason = (
                 "VRAM is only measurable on a CUDA device; this measurement ran on cpu"
             )
+        # Prefill sanity: it is logged separately from the decode tok/s and p99,
+        # so a zero/non-finite prefill must be visible, never divided around.
+        prefill_sane = None
+        prefill_sanity_reason = None
+        if prefill_count:
+            prefill_sane = bool(math.isfinite(prefill_s) and prefill_s > 0)
+            if not prefill_sane:
+                prefill_sanity_reason = (
+                    f"prefill_s must be finite and > 0, got {prefill_s!r} "
+                    f"over {prefill_count} repeat(s)"
+                )
         record.update(
             {
                 "status": "MEASURED",
@@ -1586,6 +1921,8 @@ def measure_arm_inference(arm: str, base: PretrainConfig, settings: BakeoffSetti
                     if prefill_s > 0
                     else None
                 ),
+                "prefill_sane": prefill_sane,
+                "prefill_sanity_reason": prefill_sanity_reason,
                 "inference_tok_s": (generated / decode_s) if decode_s > 0 else None,
                 "inference_p99_ms": _p99_nearest_rank(latencies),
                 "vram_mb": vram_mb,
@@ -1640,7 +1977,12 @@ def measure_inference(settings: BakeoffSettings | None = None) -> dict:
             "window": int(settings.window),
             "chunk": int(settings.chunk),
             "vocab": settings.vocab,
-            "n_heads": int(settings.n_heads),
+            # Locked per arm: hybrid 10 heads / head_dim 64 at d_model 640,
+            # window and tmt0 8 heads / head_dim 80. A dict is authoritative;
+            # legacy artefacts recorded a single int for every arm.
+            "n_heads": {arm: arm_n_heads(settings, arm) for arm in settings.arms},
+            "head_dim": {arm: arm_head_dim(settings, arm) for arm in settings.arms},
+            "arm_shapes": arm_shapes(settings),
             "seq_len": int(settings.seq_len),
             "decode_mode": settings.decode_mode,
             "decode_modes_available": list(DECODE_MODES),
@@ -1650,6 +1992,7 @@ def measure_inference(settings: BakeoffSettings | None = None) -> dict:
             "prompt_seed": int(settings.inference_prompt_seed),
             "precision": "fp32",
             "allow_fallback": bool(settings.allow_fallback),
+            "delta_kernel": settings.delta_kernel,
             "torch": getattr(torch, "__version__", None),
         },
         "provenance": {
@@ -1662,12 +2005,15 @@ def measure_inference(settings: BakeoffSettings | None = None) -> dict:
             "inference_tok_s = generated decode tokens / decode wall; "
             + (
                 "prefill is measured once per repeat and excluded from that "
-                "wall (prefill_s total, prefill_ms_mean per repeat, "
-                "prefill_tok_s = prompt tokens / prefill_s); "
+                "wall and from inference_p99_ms (prefill_s total, "
+                "prefill_ms_mean per repeat, prefill_tok_s = prompt tokens / "
+                "prefill_s; prefill_sane checks finite and > 0); "
                 if stateful
                 else "this mode has no separate prefill phase (prefill_s=None); "
             )
-            + "inference_p99_ms = nearest-rank p99 over decoder steps; "
+            + "inference_p99_ms = nearest-rank p99 over decode steps only "
+            "(32 generated tokens x 3 repeats = 96 samples: ceil(0.99*96)=96, "
+            "so the p99 is the maximum sample); "
             "vram_mb = torch.cuda.max_memory_allocated (None with a reason on cpu)"
         ),
         "arms": arms,
@@ -1680,13 +2026,71 @@ def measure_inference(settings: BakeoffSettings | None = None) -> dict:
 # ---------------------------------------------------------------------------
 # --mx150-results: inject the measured floor before decide()
 # ---------------------------------------------------------------------------
-def load_mx150_results(path) -> dict:
+def _mx150_heads(config: dict, arm: str):
+    """Per-arm head count from the artefact config (int = legacy all arms)."""
+    heads = config.get("n_heads")
+    if isinstance(heads, dict):
+        return heads.get(arm)
+    return heads
+
+
+def _mx150_head_dim(config: dict, arm: str):
+    """Per-arm head width from the artefact config (int = legacy all arms)."""
+    head_dim = config.get("head_dim")
+    if isinstance(head_dim, dict):
+        return head_dim.get(arm)
+    return head_dim
+
+
+def _mx150_arm_fallback(record: dict, config: dict, arm: str) -> tuple[bool, str | None]:
+    """(did this arm's numbers come from a delta fallback?, where that is recorded).
+
+    The rima exception is a recorded fact, not an assumption: an arm-level
+    ``allow_fallback``/``delta_kernel`` report wins, else the artefact config's
+    ``allow_fallback`` applies to the hybrid (delta) arm.
+    """
+    reasons: list[str] = []
+    flagged = record.get("allow_fallback")
+    if flagged is None and arm == "hybrid":
+        flagged = config.get("allow_fallback")
+    if flagged:
+        reasons.append(f"allow_fallback={bool(flagged)}")
+    kernel = record.get("delta_kernel")
+    if isinstance(kernel, dict):
+        requested, used = kernel.get("requested"), kernel.get("used")
+        if requested not in (None, "reference") and used is not None and used != requested:
+            reasons.append(f"delta kernel requested {requested!r} but used {used!r}")
+    return bool(reasons), "; ".join(reasons) or None
+
+
+def load_mx150_results(
+    path,
+    settings: BakeoffSettings | None = None,
+    *,
+    allow_fallback_hybrid: bool = False,
+) -> dict:
     """Load and validate a ``--measure-inference`` artefact for injection.
 
-    Rejects a file whose ``device`` is not ``"mx150"`` (a T4/cpu measurement
-    must never satisfy the MX150 floor) and one with unknown arm names. An arm
-    that is absent, failed, or has a missing/non-positive required field is
-    returned as unusable with a reason - it stays PENDING, never passes.
+    Locked contract: only a device ``"mx150"``, ``mode == "measure_inference"``
+    artefact with ``decode_mode == "stateful_cache"`` and FP32 precision may
+    satisfy the MX150 floor (a T4/cpu measurement or a naive no-cache loop must
+    never do so). Each arm record must be ``MEASURED`` with finite positive
+    inference_tok_s / inference_p99_ms / vram_mb; an arm that is absent, failed,
+    pending or unusable is returned with a reason - it stays PENDING, never
+    passes.
+
+    With ``settings``, the artefact's config must match this bake-off's shape
+    and protocol: d_model, n_layers, seq_len, prompt/gen/repeats (+ prompt
+    seed), and the per-arm head count (hybrid 10 / head_dim 64, window and
+    tmt0 8 / head_dim 80). A file-level mismatch raises with both values; a
+    per-arm head mismatch only makes that arm unusable. A missing field is a
+    stale pre-W-C15 artefact and is rejected, never guessed.
+
+    The rima exception is explicit: rima has no FLA Triton kernel, so the
+    hybrid floor was measured on the reference delta fallback
+    (``allow_fallback: true``). Such a hybrid arm is accepted only when
+    ``allow_fallback_hybrid`` is set; otherwise it is unusable with a reason
+    naming ``--mx150-allow-fallback-hybrid``.
     """
     path = Path(path)
     if not path.is_file():
@@ -1705,6 +2109,63 @@ def load_mx150_results(path) -> dict:
             f"device {MX150_DEVICE_LABEL!r} measurement may satisfy the MX150 "
             "floor (a t4/cpu measurement must never do so)"
         )
+    mode = payload.get("mode")
+    if mode != MX150_REQUIRED_MODE:
+        raise ValueError(
+            f"MX150 results file {path} records mode {mode!r}; only a "
+            f"{MX150_REQUIRED_MODE!r} artefact (--measure-inference) may satisfy "
+            "the MX150 floor"
+        )
+    config = payload.get("config")
+    if not isinstance(config, dict):
+        raise ValueError(
+            f"MX150 results file {path} has no 'config' object; it is a stale "
+            "pre-W-C15/W-C17 artefact (shape, decode mode and precision are "
+            "unrecorded)"
+        )
+    decode_mode = config.get("decode_mode")
+    if decode_mode != MX150_REQUIRED_DECODE_MODE:
+        raise ValueError(
+            f"MX150 results file {path} records decode_mode {decode_mode!r}; "
+            f"only {MX150_REQUIRED_DECODE_MODE!r} is accepted (prefill is "
+            "excluded from steady-state decode tok/s and p99, so a naive "
+            "no-cache loop is not comparable)"
+        )
+    precision = config.get("precision")
+    canonical_precision = (
+        DTYPE_ALIASES.get(str(precision).lower()) if precision is not None else None
+    )
+    if canonical_precision != "float32":
+        raise ValueError(
+            f"MX150 results file {path} records precision {precision!r}; the "
+            "MX150 floor is FP32 (ArmModel eval, no autocast) - only "
+            f"{MX150_REQUIRED_PRECISION!r} is accepted"
+        )
+    if settings is not None:
+        expected_protocol = {
+            "d_model": settings.d_model,
+            "n_layers": settings.n_layers,
+            "seq_len": settings.seq_len,
+            "prompt_len": settings.inference_prompt_len,
+            "gen_tokens": settings.inference_gen_tokens,
+            "repeats": settings.inference_repeats,
+            "prompt_seed": settings.inference_prompt_seed,
+        }
+        problems: list[str] = []
+        for field in MX150_PROTOCOL_FIELDS:
+            value = config.get(field)
+            expected = expected_protocol[field]
+            if value is None:
+                problems.append(
+                    f"config.{field} is missing (stale pre-W-C15/W-C17 artefact?)"
+                )
+            elif int(value) != int(expected):
+                problems.append(f"config.{field}={value} != bake-off {field}={expected}")
+        if problems:
+            raise ValueError(
+                f"MX150 results file {path} does not match this bake-off's shape/"
+                "protocol: " + "; ".join(problems)
+            )
     file_arms = payload.get("arms")
     if not isinstance(file_arms, dict) or not file_arms:
         raise ValueError(f"MX150 results file {path} has no 'arms' object")
@@ -1716,20 +2177,68 @@ def load_mx150_results(path) -> dict:
         )
     usable: dict[str, dict] = {}
     unusable: dict[str, str] = {}
+    fallback_hybrid_accepted = False
     for arm, record in file_arms.items():
         arm = str(arm)
         if not isinstance(record, dict):
             unusable[arm] = "the arm record is not a JSON object"
             continue
         status = record.get("status")
-        if status not in (None, "MEASURED") or record.get("error"):
+        if status != "MEASURED" or record.get("error"):
             detail = f"the file records status {status!r}"
             if record.get("error"):
                 detail += f" ({record['error']})"
-            unusable[arm] = detail
+            unusable[arm] = detail + " - only a MEASURED arm may satisfy the floor"
             continue
+        record_mode = record.get("decode_mode")
+        if record_mode is not None and record_mode != MX150_REQUIRED_DECODE_MODE:
+            unusable[arm] = (
+                f"decode_mode {record_mode!r} != {MX150_REQUIRED_DECODE_MODE!r} "
+                "(steady-state decode only)"
+            )
+            continue
+        # -- per-arm shape: the locked head count ---------------------------
+        if settings is not None:
+            expected_heads = arm_n_heads(settings, arm)
+            file_heads = _mx150_heads(config, arm)
+            if file_heads is None:
+                unusable[arm] = (
+                    "config.n_heads does not record this arm's head count "
+                    "(stale pre-W-C15 artefact)"
+                )
+                continue
+            if int(file_heads) != expected_heads:
+                unusable[arm] = (
+                    f"config.n_heads={file_heads} != locked {arm} shape "
+                    f"{expected_heads} heads "
+                    f"(head_dim {int(settings.d_model) // expected_heads}); "
+                    "the arm was measured at a different shape"
+                )
+                continue
+            file_head_dim = _mx150_head_dim(config, arm)
+            if (
+                file_head_dim is not None
+                and int(file_head_dim) != int(settings.d_model) // expected_heads
+            ):
+                unusable[arm] = (
+                    f"config.head_dim={file_head_dim} inconsistent with "
+                    f"d_model={settings.d_model} / n_heads={expected_heads}"
+                )
+                continue
+        # -- fallback policy: rima's reference fallback is explicit ---------
+        arm_fallback, fallback_source = _mx150_arm_fallback(record, config, arm)
+        if arm == "hybrid" and arm_fallback:
+            if not allow_fallback_hybrid:
+                unusable[arm] = (
+                    "the hybrid arm was measured with the reference delta "
+                    f"fallback ({fallback_source}); rima has no FLA Triton "
+                    "kernel, so pass --mx150-allow-fallback-hybrid to accept "
+                    "this explicitly"
+                )
+                continue
+            fallback_hybrid_accepted = True
         values: dict[str, float] = {}
-        problems: list[str] = []
+        problems = []
         for field in MX150_FIELDS:
             value = record.get(field)
             if value is None:
@@ -1753,14 +2262,22 @@ def load_mx150_results(path) -> dict:
         "host": payload.get("host"),
         "device": payload.get("device"),
         "date": payload.get("date"),
-        "mode": payload.get("mode"),
-        # Which decode loop produced these numbers (naive or stateful cache).
-        # Old files may not record it: None then, never guessed.
-        "decode_mode": (
-            payload.get("config", {}).get("decode_mode")
-            if isinstance(payload.get("config"), dict)
+        "mode": mode,
+        # Which decode loop produced these numbers (must be stateful_cache).
+        "decode_mode": decode_mode,
+        "precision": canonical_precision,
+        "config": config,
+        # The measuring commit (None when the artefact does not record it).
+        "git_sha": (
+            payload.get("provenance", {}).get("git_sha")
+            if isinstance(payload.get("provenance"), dict)
             else None
         ),
+        # The file's recorded fallback policy, kept apart from the injection
+        # policy that accepted (or refused) it.
+        "allow_fallback": bool(config.get("allow_fallback", False)),
+        "allow_fallback_hybrid": bool(allow_fallback_hybrid),
+        "fallback_hybrid_accepted": fallback_hybrid_accepted,
         "arms_in_file": sorted(str(arm) for arm in file_arms),
         "arms_usable": sorted(usable),
         "arms_unusable": unusable,
@@ -1801,6 +2318,12 @@ def apply_mx150_results(screening: dict[str, dict], loaded: dict) -> dict:
         "date": loaded["date"],
         "mode": loaded["mode"],
         "decode_mode": loaded.get("decode_mode"),
+        "precision": loaded.get("precision"),
+        "git_sha": loaded.get("git_sha"),
+        # Recorded file policy vs the explicit injection policy that accepted it.
+        "allow_fallback": loaded.get("allow_fallback"),
+        "allow_fallback_hybrid": loaded.get("allow_fallback_hybrid"),
+        "fallback_hybrid_accepted": loaded.get("fallback_hybrid_accepted"),
         "arms_in_file": loaded["arms_in_file"],
         "arms_injected": injected,
         "arms_pending": pending,
@@ -1843,10 +2366,17 @@ def matching_report(entries: dict[str, dict]) -> dict:
 # ---------------------------------------------------------------------------
 # orchestration
 # ---------------------------------------------------------------------------
-def base_config(settings: BakeoffSettings) -> PretrainConfig:
-    """The shared PretrainConfig every arm is derived from (matched shape)."""
+def base_config(settings: BakeoffSettings, arm: str | None = None) -> PretrainConfig:
+    """The shared PretrainConfig every arm is derived from (matched shape).
+
+    ``arm`` selects the per-arm head count placed in ``extras["n_heads"]``
+    (default: the first arm). Because the head count is arm-specific,
+    :func:`config_for_arm` re-applies it whenever an arm-specific config is
+    derived from this base.
+    """
+    arm = settings.arms[0] if arm is None else arm
     return PretrainConfig(
-        arm=settings.arms[0],
+        arm=arm,
         d_model=settings.d_model,
         n_layers=settings.n_layers,
         d_ff=settings.d_ff,
@@ -1862,11 +2392,24 @@ def base_config(settings: BakeoffSettings) -> PretrainConfig:
         extras={
             "device": settings.device,
             "bakeoff": True,
-            "n_heads": settings.n_heads,
+            "n_heads": arm_n_heads(settings, arm),
             "delta_kernel": settings.delta_kernel,
             "allow_fallback": bool(settings.allow_fallback),
         },
     )
+
+
+def config_for_arm(
+    settings: BakeoffSettings, base: PretrainConfig, arm: str, **overrides
+) -> PretrainConfig:
+    """``base`` for one arm: per-arm n_heads extras plus explicit overrides.
+
+    The head count is arm-specific (hybrid 10, window/tmt0 settings.n_heads),
+    so it must never be inherited from whichever arm built the base config.
+    """
+    extras = dict(base.extras)
+    extras["n_heads"] = arm_n_heads(settings, arm)
+    return replace(base, arm=arm, extras=extras, **overrides)
 
 
 def _open_sync_hook(settings: BakeoffSettings):
@@ -1898,11 +2441,16 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
     tokens_per_step = settings.tokens_per_step
     matched_steps = max(1, int(settings.tokens) // tokens_per_step)
     matched_tokens = matched_steps * tokens_per_step
-    # Validate the MX150 results file BEFORE any training: a t4/cpu artefact
-    # or an unknown arm must fail fast, not after the GPU-hours are spent.
+    # Validate the MX150 results file BEFORE any training: a t4/cpu artefact,
+    # a naive/old decode mode, a shape mismatch or an unknown arm must fail
+    # fast, not after the GPU-hours are spent.
     mx150_loaded = None
     if settings.mx150_results is not None:
-        mx150_loaded = load_mx150_results(settings.mx150_results)
+        mx150_loaded = load_mx150_results(
+            settings.mx150_results,
+            settings,
+            allow_fallback_hybrid=settings.mx150_allow_fallback_hybrid,
+        )
 
     hook = _open_sync_hook(settings)
     try:
@@ -1917,7 +2465,9 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
         screening: dict[str, dict] = {}
         for arm in settings.arms:
             steps = guard["arm_c"]["steps"] if arm == GUARD_ARM else matched_steps
-            cfg = replace(base, arm=arm, steps=steps, seed=settings.screening_seed)
+            cfg = config_for_arm(
+                settings, base, arm, steps=steps, seed=settings.screening_seed
+            )
             raw, error = run_arm(cfg, settings.data, hook)
             screening[arm] = normalize_metrics(
                 raw,
@@ -1929,6 +2479,8 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
                 tokens=steps * tokens_per_step,
                 tokens_capped=steps < matched_steps,
                 device=settings.device,
+                seed=cfg.seed,
+                shape=arm_shape(settings, arm),
             )
 
         # The MX150 floor is measured on the rima host (--measure-inference)
@@ -1948,7 +2500,9 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
         if decision["winner"] is not None:
             winner = decision["winner"]
             steps = screening[winner]["steps"]
-            cfg = replace(base, arm=winner, steps=steps, seed=settings.winner_seed)
+            cfg = config_for_arm(
+                settings, base, winner, steps=steps, seed=settings.winner_seed
+            )
             raw, error = run_arm(cfg, settings.data, hook)
             entry = normalize_metrics(
                 raw,
@@ -1960,6 +2514,8 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
                 tokens=steps * tokens_per_step,
                 tokens_capped=steps < matched_steps,
                 device=settings.device,
+                seed=cfg.seed,
+                shape=arm_shape(settings, winner),
             )
             # The MX150 floor is an arm property measured once (--measure-inference):
             # the same injected values apply to the seed-2 rerun's constraint check,
@@ -1972,7 +2528,14 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
                 "seed": settings.winner_seed,
                 "arm": winner,
                 "metrics": entry,
-                "confirmation": confirm_rerun(screening[winner], entry),
+                # Locked: the rerun must be the expected seed-2 rerun at the
+                # same shape; a missing SE is PENDING unless explicitly opted in.
+                "confirmation": confirm_rerun(
+                    screening[winner],
+                    entry,
+                    expected_seed=settings.winner_seed,
+                    allow_fallback_tol=settings.allow_seed2_fallback_tol,
+                ),
             }
     finally:
         if hook is not None:
@@ -2010,9 +2573,25 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
             },
             "arms": list(settings.arms),
             "labels": {arm: ARM_LABELS.get(arm, arm) for arm in settings.arms},
+            "arm_shapes": arm_shapes(settings),
             "precision": settings.precision,
             "decode_mode": settings.decode_mode,
             "allow_fallback": bool(settings.allow_fallback),
+            "mx150_allow_fallback_hybrid": bool(
+                settings.mx150_allow_fallback_hybrid
+            ),
+            "allow_seed2_fallback_tol": bool(settings.allow_seed2_fallback_tol),
+            "locked_contract": {
+                "speed_tie_break_metric": SPEED_TIE_BREAK_METRIC,
+                "tie_reference": "best_arm (single reference; no transitive chaining)",
+                "decode_metric": (
+                    "steady-state decode only; prefill logged separately and "
+                    "sanity-checked"
+                ),
+                "p99_rank": (
+                    "nearest-rank; 32 gen x 3 repeats = 96 samples -> the max sample"
+                ),
+            },
             "sync": {
                 "requested": bool(settings.sync),
                 "allow_local_sync": bool(settings.allow_local_sync),
@@ -2134,16 +2713,19 @@ def format_inference_table(artifact: dict) -> str:
     """Compact table of the ``--measure-inference`` artefact."""
     header = (
         f"{'arm':<7} {'lbl':<4} {'device':<8} {'tok/s':>10} {'p99 ms':>9} "
-        f"{'vram MB':>10} status"
+        f"{'prefill s':>10} {'vram MB':>10} status"
     )
     lines = [header]
     for arm, record in artifact["arms"].items():
         tok_s = "-" if record["inference_tok_s"] is None else f"{record['inference_tok_s']:.2f}"
         p99 = "-" if record["inference_p99_ms"] is None else f"{record['inference_p99_ms']:.2f}"
+        prefill = (
+            "-" if record.get("prefill_s") is None else f"{record['prefill_s']:.3f}"
+        )
         vram = "n/a" if record["vram_mb"] is None else f"{record['vram_mb']:.0f}"
         lines.append(
             f"{arm:<7} {record['label']:<4} {artifact['device']:<8} {tok_s:>10} "
-            f"{p99:>9} {vram:>10} {record['status']}"
+            f"{p99:>9} {prefill:>10} {vram:>10} {record['status']}"
         )
     if artifact["device"] != MX150_DEVICE_LABEL:
         lines.append(
@@ -2167,6 +2749,13 @@ def format_decision(artifact: dict) -> str:
             f"device {mx150['device']}); injected {mx150['arms_injected']}, "
             f"still PENDING {mx150['arms_pending']}"
         )
+        if mx150.get("fallback_hybrid_accepted"):
+            lines.append(
+                "MX150 fallback policy: hybrid reference fallback accepted "
+                "explicitly (--mx150-allow-fallback-hybrid)"
+            )
+        if mx150.get("arms_unusable"):
+            lines.append(f"MX150 unusable arms: {mx150['arms_unusable']}")
     if guard["status"] == "MEASURED":
         lines.append(
             f"throughput guard: cap {guard['cap_s']:.1f}s "
@@ -2188,13 +2777,18 @@ def format_decision(artifact: dict) -> str:
         lines.append("seed-2 rerun: none (no winner)")
     else:
         confirmation = rerun["confirmation"]
+        tolerance = confirmation["tolerance"]
+        tol_text = "unavailable" if tolerance is None else f"{tolerance:.4f}"
         lines.append(
-            f"seed-2 rerun: {rerun['arm']} {confirmation['status']} "
+            f"seed-2 rerun: {rerun['arm']} (seed {rerun['seed']}) "
+            f"{confirmation['status']} "
             f"(bpb {confirmation['screening_bpb']} -> {confirmation['rerun_bpb']}, "
-            f"delta {confirmation['bpb_delta']}, tol {confirmation['tolerance']:.4f})"
+            f"delta {confirmation['bpb_delta']}, tol {tol_text})"
         )
         for reason in confirmation["reasons"]:
             lines.append(f"  {reason}")
+        for reason in confirmation.get("pending_reasons", []):
+            lines.append(f"  pending: {reason}")
     lines.append(f"DECISION STATUS: {artifact['decision_status']}")
     return "\n".join(lines)
 
@@ -2278,7 +2872,27 @@ def main(argv=None) -> int:
         type=Path,
         default=None,
         metavar="PATH",
-        help="measure-inference artefact (device mx150) to inject before decide()",
+        help=(
+            "measure-inference artefact to inject before decide(): device mx150, "
+            "stateful_cache, FP32, shape matching this bake-off"
+        ),
+    )
+    parser.add_argument(
+        "--mx150-allow-fallback-hybrid",
+        action="store_true",
+        help=(
+            "accept a hybrid MX150 arm measured on the reference delta fallback "
+            "(allow_fallback: true; rima has no FLA Triton kernel). Recorded in "
+            "the artefact provenance"
+        ),
+    )
+    parser.add_argument(
+        "--allow-seed2-fallback-tol",
+        action="store_true",
+        help=(
+            "use the 0.02 nats/byte default for seed-2 confirmation when a bpb SE "
+            "is missing (strict by default: a missing SE stays PENDING)"
+        ),
     )
     parser.add_argument(
         "--sync",
@@ -2307,6 +2921,16 @@ def main(argv=None) -> int:
             parser.error("--data is not used with --measure-inference (no training)")
         if args.mx150_results is not None:
             parser.error("--mx150-results is not used with --measure-inference")
+        if args.mx150_allow_fallback_hybrid:
+            parser.error(
+                "--mx150-allow-fallback-hybrid only applies to --mx150-results "
+                "injection"
+            )
+        if args.allow_seed2_fallback_tol:
+            parser.error(
+                "--allow-seed2-fallback-tol only applies to the seed-2 rerun "
+                "(not --measure-inference)"
+            )
         if args.arms:
             overrides["arms"] = tuple(args.arms)
         if args.device:
@@ -2375,6 +2999,10 @@ def main(argv=None) -> int:
         if not args.mx150_results.is_file():
             parser.error(f"--mx150-results file does not exist: {args.mx150_results}")
         overrides["mx150_results"] = args.mx150_results
+    if args.mx150_allow_fallback_hybrid:
+        overrides["mx150_allow_fallback_hybrid"] = True
+    if args.allow_seed2_fallback_tol:
+        overrides["allow_seed2_fallback_tol"] = True
     if args.sync:
         overrides["sync"] = True
     if args.allow_local_sync:
