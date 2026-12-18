@@ -20,6 +20,9 @@ Covered:
 
 from __future__ import annotations
 
+import sys
+import types
+
 import pytest
 
 from tmt3.core import decode
@@ -86,6 +89,55 @@ def _state_tensors(state: DecodeState) -> list:
         for value in vars(layer).values()
         if isinstance(value, torch.Tensor)
     ]
+
+
+_MISSING = object()
+
+
+def _install_strict_fp16_fla(monkeypatch, calls):
+    """Fake FLA op that refuses anything but FP16 activations + an FP32 state.
+
+    Mirrors the kernel's dtype contract (FLA rejects float32 chunk delta
+    kernels): an upcast q/k/v/beta fails the call, and the carried state must
+    stay FP32. The decode test assembles the delta block with
+    ``allow_fallback=False``, so a violation surfaces as an error instead of a
+    recorded fallback.
+    """
+
+    def chunk_delta_rule(q, k, v, beta, scale=None, initial_state=_MISSING,
+                         output_final_state=_MISSING, head_first=_MISSING,
+                         use_initial_state=_MISSING):
+        call = {"q": q, "k": k, "v": v, "beta": beta, "scale": scale}
+        for name, value in (
+            ("initial_state", initial_state),
+            ("output_final_state", output_final_state),
+            ("head_first", head_first),
+            ("use_initial_state", use_initial_state),
+        ):
+            if value is not _MISSING:
+                call[name] = value
+        calls.append(call)
+        for name in ("q", "k", "v", "beta"):
+            assert call[name].dtype == torch.float16, (
+                f"{name} reached FLA as {call[name].dtype}, expected float16"
+            )
+        if "initial_state" in call:
+            assert call["initial_state"].dtype == torch.float32
+        final_state = None
+        if call.get("output_final_state"):
+            final_state = call["initial_state"] + 1.0
+        return torch.zeros_like(v), final_state
+
+    fla = types.ModuleType("fla")
+    ops = types.ModuleType("fla.ops")
+    delta_rule = types.ModuleType("fla.ops.delta_rule")
+    delta_rule.chunk_delta_rule = chunk_delta_rule
+    fla.ops = ops
+    ops.delta_rule = delta_rule
+    for name, module in (
+        ("fla", fla), ("fla.ops", ops), ("fla.ops.delta_rule", delta_rule)
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
 
 
 def _layer_inputs(model, ids) -> list:
@@ -242,6 +294,59 @@ def test_tmt0_state_carries_token_by_token():
         for index, (holder, layer) in enumerate(zip(model.blocks, state.layers)):
             _, full_state = holder.block.forward(inputs[index])
             assert torch.allclose(layer.s, full_state.s, atol=1e-6, rtol=0)
+
+
+# ---------------------------------------------------------------------------
+# half-precision prefill/step: the FLA activity never upcasts
+# ---------------------------------------------------------------------------
+@requires_torch
+def test_half_precision_prefill_and_step_keep_fla_activations_fp16(monkeypatch):
+    """Half ArmModel, delta kernel 'fla', outside autocast: prefill calls FLA
+    with FP16 activations and an FP32 state; logits stay finite."""
+    calls: list = []
+    _install_strict_fp16_fla(monkeypatch, calls)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    model = _model(
+        "hybrid",
+        n_layers=1,  # the first hybrid layer is a delta block
+        extras={
+            "n_heads": N_HEADS,
+            "delta_kernel": "fla",
+            "allow_fallback": False,
+        },
+    ).half()
+    holder = model.blocks[0]
+    assert holder.kind == "delta"
+    # The delta core's projection/state math is FP32 by contract (like AMP's
+    # FP32 master weights); the rest of the arm is half, so decode hands the
+    # block half-precision activations outside autocast.
+    delta = holder.block
+    for module in (
+        delta.q_proj, delta.k_proj, delta.v_proj, delta.o_proj,
+        delta.beta_proj, delta.gate_proj,
+    ):
+        module.float()
+
+    ids = torch.randint(0, 256, (1, 6))
+    with torch.no_grad():
+        logits, state = decode.prefill(model, ids)
+
+    assert len(calls) == 1  # prefill is the only FLA call
+    assert calls[0]["initial_state"].dtype == torch.float32
+    assert calls[0]["output_final_state"] is True
+    assert torch.isfinite(logits).all()
+    delta_state = state.layers[0]
+    assert isinstance(delta_state, DeltaState)
+    assert delta_state.s.dtype == torch.float32
+    assert delta_state.pos == ids.shape[1]
+
+    with torch.no_grad():
+        step_logits, next_state = decode.step(model, ids[:, :1], state)
+
+    assert len(calls) == 1  # the one-token step uses the recurrence, not FLA
+    assert next_state.pos == ids.shape[1] + 1
+    assert torch.isfinite(step_logits).all()
 
 
 # ---------------------------------------------------------------------------

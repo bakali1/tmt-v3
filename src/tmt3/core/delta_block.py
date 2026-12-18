@@ -384,8 +384,9 @@ class DeltaBlock:
 
         ``activation_dtype`` is the dtype fed to the FLA kernel (FLA rejects
         float32 chunk delta kernels). ``None`` follows the outer autocast dtype
-        when AMP is active and is float32 otherwise; an explicit torch dtype
-        always wins. It only affects the FLA path - the reference kernel and the
+        when AMP is active, keeps a half-precision input's dtype (never upcasts
+        it to float32), and is float32 otherwise; an explicit torch dtype always
+        wins. It only affects the FLA path - the reference kernel and the
         carried state are always FP32 (see :data:`FLA_STATE_DTYPE`).
 
         Dispatches on :attr:`kernel`: the pure-PyTorch reference (default) or
@@ -398,7 +399,11 @@ class DeltaBlock:
         q, k = self._rotate_qk(q, k, start)
         b, _, seq, _ = q.shape
         s = self._state_tensor(state, b, q.device)
-        dtype = self._resolve_activation_dtype(activation_dtype, q.device)
+        # q is FP32 by contract (_project), so the input dtype comes from x:
+        # a half input must reach FLA as FP16, never upcast to FP32.
+        dtype = self._resolve_activation_dtype(
+            activation_dtype, q.device, input_dtype=x.dtype
+        )
 
         out, s = self._dispatch_chunkwise(
             q, k, v, beta, s, stateless=False, activation_dtype=dtype
@@ -418,7 +423,10 @@ class DeltaBlock:
         """
         q, k, v, beta, gate = self._project(x)
         q, k = self._rotate_qk(q, k, 0)
-        dtype = self._resolve_activation_dtype(activation_dtype, q.device)
+        # Same as chunkwise: q is FP32 by contract, the input dtype is x's.
+        dtype = self._resolve_activation_dtype(
+            activation_dtype, q.device, input_dtype=x.dtype
+        )
 
         out, _ = self._dispatch_chunkwise(
             q, k, v, beta, None, stateless=True, activation_dtype=dtype
