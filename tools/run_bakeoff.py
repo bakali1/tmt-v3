@@ -64,11 +64,17 @@ Data and the MX150 floor
     recorded in the artefact (the manifest pins the files - nothing re-hashes
     every file).
     --measure-inference measures the floor without training: a fixed greedy
-    decode loop with NO cache (decode_mode "naive_no_cache") reports
-    inference_tok_s, inference_p99_ms and vram_mb per arm to
-    results/bakeoff_mx150.json. --mx150-results PATH injects those three
-    fields into the screening entries before decide(); only a file whose
-    device is "mx150" is accepted, and an arm absent from it stays PENDING.
+    decode loop reports inference_tok_s, inference_p99_ms and vram_mb per arm
+    to results/bakeoff_mx150.json. --decode-mode selects the loop:
+    naive_no_cache (default: one full ArmModel.forward over the growing ids per
+    token) or stateful_cache (prefill the prompt once per repeat through
+    tmt3.core.decode, then one-token steps on the per-layer KV/recurrent
+    state). Stateful prefill is timed separately (prefill_s, prefill_ms_mean)
+    and excluded from inference_tok_s, which counts generated decode tokens
+    only; the mode is recorded in the artefact config and every arm record.
+    --mx150-results PATH injects those three fields into the screening entries
+    before decide(); only a file whose device is "mx150" is accepted, and an
+    arm absent from it stays PENDING.
 
 Usage
     python tools/run_bakeoff.py --quick            # gate-sized, CPU
@@ -103,6 +109,7 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from tmt3 import checkpoint_hub  # noqa: E402
+from tmt3.core import decode  # noqa: E402
 from tmt3.train import pretrain  # noqa: E402
 from tmt3.train.pretrain import BAKEOFF_ARMS, PretrainConfig  # noqa: E402
 
@@ -180,8 +187,14 @@ MX150_DEVICE_LABEL = "mx150"
 #: Corpus manifest name inside a data directory: metadata, never trained on.
 MANIFEST_NAME = "manifest.json"
 
-#: Greedy-decode measurement: naive (no KV cache) generation, the honest
-#: lower bound for the arms' current ``ArmModel.forward(ids)`` interface.
+#: Greedy-decode measurement modes: the original naive loop (one full
+#: ``ArmModel.forward`` per token, no cache) and the stateful per-layer cache
+#: from :mod:`tmt3.core.decode` (prefill once, then one-token steps).
+DECODE_MODES = ("naive_no_cache", "stateful_cache")
+
+#: Default decode mode: keep the naive no-cache loop so existing floor
+#: artefacts stay comparable; ``--decode-mode stateful_cache`` opts into the
+#: cached path (recorded in the artefact either way).
 DECODE_MODE = "naive_no_cache"
 INFERENCE_PROMPT_LEN = 16
 INFERENCE_GEN_TOKENS = 32
@@ -283,6 +296,9 @@ class BakeoffSettings:
     inference_gen_tokens: int = INFERENCE_GEN_TOKENS
     inference_repeats: int = INFERENCE_REPEATS
     inference_prompt_seed: int = INFERENCE_PROMPT_SEED
+    #: How --measure-inference decodes: one of DECODE_MODES. Recorded in the
+    #: artefact config and in every arm record; naive_no_cache is the default.
+    decode_mode: str = DECODE_MODE
     sync: bool = False
     #: Allow --sync when TMT_HUB_REMOTE resolves to the local backend. The
     #: local hook would be a no-op mirror (remote None), so it is refused by
@@ -361,6 +377,11 @@ class BakeoffSettings:
             raise ValueError(
                 f"unknown precision {self.precision!r}; expected one of "
                 f"{pretrain.PRECISIONS}"
+            )
+        if self.decode_mode not in DECODE_MODES:
+            raise ValueError(
+                f"unknown decode_mode {self.decode_mode!r}; expected one of "
+                f"{DECODE_MODES}"
             )
         if self.screening_seed == self.winner_seed:
             raise ValueError(
@@ -1420,22 +1441,39 @@ def _p99_nearest_rank(values) -> float:
 
 
 def measure_arm_inference(arm: str, base: PretrainConfig, settings: BakeoffSettings) -> dict:
-    """One arm's naive no-cache greedy decode: tok/s, per-token p99, peak VRAM."""
+    """One arm's greedy decode: tok/s, per-token p99, peak VRAM.
+
+    ``settings.decode_mode`` selects the loop:
+
+    * ``naive_no_cache`` - one full ``ArmModel.forward`` over the growing ids
+      per token (the original measurement; no prefill phase);
+    * ``stateful_cache`` - prefill the prompt once per repeat
+      (:func:`tmt3.core.decode.prefill`), then one-token steps carrying the
+      per-layer cache (:func:`tmt3.core.decode.step`). Prefill is timed
+      separately (``prefill_s`` / ``prefill_ms_mean``) and excluded from
+      ``inference_tok_s``, which counts only generated decode tokens.
+    """
     torch = _torch_or_raise("--measure-inference")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    decode_mode = settings.decode_mode
     record = {
         "status": "FAILED",
         "arm": arm,
         "label": ARM_LABELS.get(arm, arm),
         "error": None,
         "device": device.type,
-        "decode_mode": DECODE_MODE,
+        "decode_mode": decode_mode,
         "prompt_len": int(settings.inference_prompt_len),
         "prompt_seed": int(settings.inference_prompt_seed),
         "gen_tokens": int(settings.inference_gen_tokens),
         "repeats": int(settings.inference_repeats),
         "generated_tokens": 0,
         "wall_s": None,
+        "total_wall_s": None,
+        "decode_s": None,
+        "prefill_s": None,
+        "prefill_ms_mean": None,
+        "prefill_tok_s": None,
         "inference_tok_s": None,
         "inference_p99_ms": None,
         "vram_mb": None,
@@ -1466,22 +1504,63 @@ def measure_arm_inference(arm: str, base: PretrainConfig, settings: BakeoffSetti
         ).to(device)
         latencies: list[float] = []
         generated = 0
+        prefill_s = 0.0
+        prefill_count = 0
         gen_started = time.perf_counter()
         with torch.no_grad():
             for _ in range(int(settings.inference_repeats)):
-                ids = prompt
-                for _ in range(int(settings.inference_gen_tokens)):
+                if decode_mode == "stateful_cache":
+                    # Prefill the prompt once per repeat; time it separately so
+                    # inference_tok_s counts decode steps only.
                     if device.type == "cuda":
                         torch.cuda.synchronize(device)
-                    token_started = time.perf_counter()
-                    logits = model(ids)
+                    prefill_started = time.perf_counter()
+                    logits, state = decode.prefill(model, prompt)
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    prefill_s += time.perf_counter() - prefill_started
+                    prefill_count += 1
                     next_id = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)
-                    if device.type == "cuda":
-                        torch.cuda.synchronize(device)
-                    latencies.append((time.perf_counter() - token_started) * 1000.0)
-                    ids = torch.cat([ids, next_id], dim=1)
-                    generated += 1
-        wall_s = time.perf_counter() - gen_started
+                    for _ in range(int(settings.inference_gen_tokens)):
+                        if device.type == "cuda":
+                            torch.cuda.synchronize(device)
+                        token_started = time.perf_counter()
+                        logits, state = decode.step(model, next_id, state)
+                        next_id = torch.argmax(
+                            logits[:, -1, :], dim=-1, keepdim=True
+                        )
+                        if device.type == "cuda":
+                            torch.cuda.synchronize(device)
+                        latencies.append(
+                            (time.perf_counter() - token_started) * 1000.0
+                        )
+                        generated += 1
+                else:  # naive_no_cache: the original growing-sequence loop
+                    ids = prompt
+                    for _ in range(int(settings.inference_gen_tokens)):
+                        if device.type == "cuda":
+                            torch.cuda.synchronize(device)
+                        token_started = time.perf_counter()
+                        logits = model(ids)
+                        next_id = torch.argmax(
+                            logits[:, -1, :], dim=-1, keepdim=True
+                        )
+                        if device.type == "cuda":
+                            torch.cuda.synchronize(device)
+                        latencies.append(
+                            (time.perf_counter() - token_started) * 1000.0
+                        )
+                        ids = torch.cat([ids, next_id], dim=1)
+                        generated += 1
+        total_wall_s = time.perf_counter() - gen_started
+        # The wall that inference_tok_s divides: decode steps only. In stateful
+        # mode prefill is excluded (and reported separately); the naive loop
+        # has no separate prefill, so its full loop wall is the decode wall.
+        decode_s = (
+            sum(latencies) / 1000.0
+            if decode_mode == "stateful_cache"
+            else total_wall_s
+        )
         vram_mb, vram_reason = None, None
         if device.type == "cuda":
             vram_mb = float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
@@ -1493,8 +1572,21 @@ def measure_arm_inference(arm: str, base: PretrainConfig, settings: BakeoffSetti
             {
                 "status": "MEASURED",
                 "generated_tokens": generated,
-                "wall_s": wall_s,
-                "inference_tok_s": (generated / wall_s) if wall_s > 0 else None,
+                "wall_s": decode_s,
+                "total_wall_s": total_wall_s,
+                "decode_s": decode_s,
+                "prefill_s": prefill_s if prefill_count else None,
+                "prefill_ms_mean": (
+                    1000.0 * prefill_s / prefill_count if prefill_count else None
+                ),
+                "prefill_tok_s": (
+                    prefill_count
+                    * int(settings.inference_prompt_len)
+                    / prefill_s
+                    if prefill_s > 0
+                    else None
+                ),
+                "inference_tok_s": (generated / decode_s) if decode_s > 0 else None,
                 "inference_p99_ms": _p99_nearest_rank(latencies),
                 "vram_mb": vram_mb,
                 "vram_mb_reason": vram_reason,
@@ -1512,11 +1604,12 @@ def measure_inference(settings: BakeoffSettings | None = None) -> dict:
     """Measure the MX150 inference floor: no training, no token budget.
 
     Builds ``ArmModel`` from :func:`base_config` for every selected arm on cuda
-    when available else cpu, runs a fixed greedy decode loop with NO cache
-    (``decode_mode: "naive_no_cache"``), and records tok/s, per-token p99 and
-    peak VRAM. The artefact is written to ``settings.out`` (default
-    ``results/bakeoff_mx150.json`` via the CLI) and fed back into the normal
-    run with ``--mx150-results``.
+    when available else cpu, runs a fixed greedy decode loop in
+    ``settings.decode_mode`` (``naive_no_cache``: one full forward per token;
+    ``stateful_cache``: prompt prefill once per repeat, then cached one-token
+    steps), and records tok/s, per-token p99 and peak VRAM. The artefact is
+    written to ``settings.out`` (default ``results/bakeoff_mx150.json`` via the
+    CLI) and fed back into the normal run with ``--mx150-results``.
     """
     settings = DEFAULT if settings is None else settings
     settings.validate()
@@ -1528,6 +1621,7 @@ def measure_inference(settings: BakeoffSettings | None = None) -> dict:
     arms = {
         arm: measure_arm_inference(arm, base, settings) for arm in settings.arms
     }
+    stateful = settings.decode_mode == "stateful_cache"
     artifact = {
         "tool": "run_bakeoff",
         "mode": "measure_inference",
@@ -1548,7 +1642,8 @@ def measure_inference(settings: BakeoffSettings | None = None) -> dict:
             "vocab": settings.vocab,
             "n_heads": int(settings.n_heads),
             "seq_len": int(settings.seq_len),
-            "decode_mode": DECODE_MODE,
+            "decode_mode": settings.decode_mode,
+            "decode_modes_available": list(DECODE_MODES),
             "prompt_len": int(settings.inference_prompt_len),
             "gen_tokens": int(settings.inference_gen_tokens),
             "repeats": int(settings.inference_repeats),
@@ -1563,8 +1658,16 @@ def measure_inference(settings: BakeoffSettings | None = None) -> dict:
             "python": platform.python_version(),
         },
         "note": (
-            "naive no-cache greedy decode: inference_tok_s = generated tokens / "
-            "generation wall; inference_p99_ms = nearest-rank per-token latency; "
+            f"greedy decode, decode_mode={settings.decode_mode!r}: "
+            "inference_tok_s = generated decode tokens / decode wall; "
+            + (
+                "prefill is measured once per repeat and excluded from that "
+                "wall (prefill_s total, prefill_ms_mean per repeat, "
+                "prefill_tok_s = prompt tokens / prefill_s); "
+                if stateful
+                else "this mode has no separate prefill phase (prefill_s=None); "
+            )
+            + "inference_p99_ms = nearest-rank p99 over decoder steps; "
             "vram_mb = torch.cuda.max_memory_allocated (None with a reason on cpu)"
         ),
         "arms": arms,
@@ -1651,6 +1754,13 @@ def load_mx150_results(path) -> dict:
         "device": payload.get("device"),
         "date": payload.get("date"),
         "mode": payload.get("mode"),
+        # Which decode loop produced these numbers (naive or stateful cache).
+        # Old files may not record it: None then, never guessed.
+        "decode_mode": (
+            payload.get("config", {}).get("decode_mode")
+            if isinstance(payload.get("config"), dict)
+            else None
+        ),
         "arms_in_file": sorted(str(arm) for arm in file_arms),
         "arms_usable": sorted(usable),
         "arms_unusable": unusable,
@@ -1690,6 +1800,7 @@ def apply_mx150_results(screening: dict[str, dict], loaded: dict) -> dict:
         "device": loaded["device"],
         "date": loaded["date"],
         "mode": loaded["mode"],
+        "decode_mode": loaded.get("decode_mode"),
         "arms_in_file": loaded["arms_in_file"],
         "arms_injected": injected,
         "arms_pending": pending,
@@ -1900,6 +2011,7 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
             "arms": list(settings.arms),
             "labels": {arm: ARM_LABELS.get(arm, arm) for arm in settings.arms},
             "precision": settings.precision,
+            "decode_mode": settings.decode_mode,
             "allow_fallback": bool(settings.allow_fallback),
             "sync": {
                 "requested": bool(settings.sync),
@@ -2131,7 +2243,17 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--measure-inference",
         action="store_true",
-        help="naive no-cache greedy decode of every selected arm (no training)",
+        help="greedy decode of every selected arm (no training)",
+    )
+    parser.add_argument(
+        "--decode-mode",
+        choices=DECODE_MODES,
+        default=None,
+        help=(
+            "decode loop for --measure-inference: naive_no_cache (full forward "
+            "per token, the default) or stateful_cache (prefill once, then "
+            "cached one-token steps)"
+        ),
     )
     parser.add_argument(
         "--gen-tokens",
@@ -2195,6 +2317,8 @@ def main(argv=None) -> int:
             overrides["inference_repeats"] = args.repeats
         if args.prompt_len is not None:
             overrides["inference_prompt_len"] = args.prompt_len
+        if args.decode_mode is not None:
+            overrides["decode_mode"] = args.decode_mode
         if args.precision is not None:
             if args.precision != "fp32":
                 parser.error(
@@ -2234,6 +2358,10 @@ def main(argv=None) -> int:
         overrides["device"] = args.device
     if args.precision is not None:
         overrides["precision"] = args.precision
+    if args.decode_mode is not None:
+        # The training run does not decode; the mode is recorded so the setting
+        # is never silently dropped (it applies to --measure-inference).
+        overrides["decode_mode"] = args.decode_mode
     if args.allow_fla_fallback:
         overrides["allow_fallback"] = True
     if args.data:

@@ -132,3 +132,42 @@ nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader && PYTHONPATH=<t4-
   `heads=10, head_dim=64` keeps `d_model=640`, fits Tensor-Core tiles and
   shrinks delta state by 20% - re-measure in Phase 2, do not change the
   Phase-0 reference shape retroactively.
+
+### Addendum 2026-12-18 (W-C17): stateful KV-cached greedy decode for bake-off inference
+
+- **Why.** `--measure-inference` measured the MX150 inference floor with a
+  naive no-cache loop: every generated token re-ran `ArmModel.forward` over the
+  whole growing sequence, so prompt processing and decoding were mixed into one
+  number and the arms' serving cost was understated. The floor is a decision
+  constraint (>= 15 tok/s, p99 <= 200 ms), so it must be measured on the decode
+  path the blocks already support - without touching the training forward.
+- **What.** A dedicated helper `src/tmt3/core/decode.py` walks the SAME
+  `ArmModel` layers (front-end embed -> per-layer pre-norm block + MLP residual
+  -> final norm -> tied logits) and carries per-layer activation state.
+  `prefill(ids)` returns logits + state; `step(token, state)` processes one
+  token and returns logits + updated state. `ArmModel.forward` is untouched
+  (byte-identical) and the §4.4 parity contracts are unchanged.
+- **Per-arm state mapping** (all state is activation, never weights/params;
+  every call returns new state objects, an input state is never mutated):
+
+| arm layer | prefill | one-token step | state |
+|---|---|---|---|
+| window (`WindowAttention`) | `forward(x)` | `forward(x, kv_cache)` | `WindowKVCache`: bounded to `window` already-RoPE-rotated keys/values + absolute `pos` |
+| delta (`DeltaBlock`, hybrid) | `chunkwise(x, state)` | `recurrent(x, state)` | `DeltaState`: FP32 `[B,H,K,V]` key->value matrix + absolute `pos` |
+| tmt0 (`TMT0Block`) | `forward(x, state)` | `forward(x, state)` | `TMT0State`: FP32 `[B,d_model]` recurrent trace |
+
+- **Timing accounting.** With `decode_mode="stateful_cache"` each repeat
+  prefills the prompt once (timed into `prefill_s`, mean `prefill_ms_mean`,
+  `prefill_tok_s` = prompt tokens / prefill wall) and then runs `gen_tokens`
+  one-token steps. `inference_tok_s` counts only generated decode tokens over
+  the decode wall (`wall_s`); prefill is excluded and reported separately.
+  `inference_p99_ms` is the nearest-rank p99 over decoder steps and `vram_mb`
+  stays the CUDA peak (which includes prefill). `decode_mode="naive_no_cache"`
+  keeps the previous behaviour (one full forward per token, `prefill_s=None`)
+  and remains available; the mode is recorded in the artefact config and in
+  every arm record.
+- **Evidence (CPU gate).** `tests/test_decode.py` checks logits equivalence on
+  all three arms - stateful prefill + token-by-token cached steps vs the full
+  `ArmModel.forward` over the growing ids, max abs <= 1e-4 (fp32) - plus
+  hybrid delta-state carry across chunks, the bounded window cache and TMT0
+  state carry. MX150 numbers stay PENDING until re-measured on rima.

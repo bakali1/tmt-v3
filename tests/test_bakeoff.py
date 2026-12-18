@@ -1102,6 +1102,7 @@ def _write_mx150(
     arms: dict | None = None,
     host: str = "rima",
     date: str = "2026-12-17T00:00:00Z",
+    decode_mode: str = bakeoff.DECODE_MODE,
 ) -> Path:
     if arms is None:
         arms = {arm: _mx_record() for arm in bakeoff.BAKEOFF_ARMS}
@@ -1111,7 +1112,7 @@ def _write_mx150(
         "date": date,
         "host": host,
         "device": device,
-        "config": {"arms": sorted(arms), "decode_mode": bakeoff.DECODE_MODE},
+        "config": {"arms": sorted(arms), "decode_mode": decode_mode},
         "arms": arms,
     }
     path.write_text(json.dumps(payload), encoding="utf-8")
@@ -1482,3 +1483,134 @@ def test_cli_allow_local_sync_flag_reaches_settings(monkeypatch, tmp_path):
     assert bakeoff.main(["--quick", "--sync", "--allow-local-sync", "--no-write"]) == 0
     assert seen["settings"].sync is True
     assert seen["settings"].allow_local_sync is True
+
+
+# ---------------------------------------------------------------------------
+# --decode-mode: naive no-cache vs stateful KV cache (W-C17)
+# ---------------------------------------------------------------------------
+def test_decode_mode_choices_and_default():
+    assert bakeoff.DECODE_MODES == ("naive_no_cache", "stateful_cache")
+    assert bakeoff.BakeoffSettings().decode_mode == "naive_no_cache"
+    bakeoff.QUICK.validate()
+    replace(bakeoff.QUICK, decode_mode="stateful_cache").validate()
+
+
+def test_settings_validate_rejects_unknown_decode_mode():
+    with pytest.raises(ValueError, match="decode_mode"):
+        replace(bakeoff.QUICK, decode_mode="cached").validate()
+
+
+def test_measure_inference_stateful_cache_records_prefill_split():
+    artifact = bakeoff.measure_inference(_tiny_settings(decode_mode="stateful_cache"))
+
+    assert artifact["config"]["decode_mode"] == "stateful_cache"
+    assert artifact["config"]["decode_modes_available"] == list(bakeoff.DECODE_MODES)
+    assert "stateful_cache" in artifact["note"]
+    assert "prefill" in artifact["note"]
+
+    for arm in bakeoff.BAKEOFF_ARMS:
+        record = artifact["arms"][arm]
+        assert record["status"] == "MEASURED", record
+        assert record["decode_mode"] == "stateful_cache"
+        assert record["generated_tokens"] == 3
+        assert math.isfinite(record["inference_tok_s"]) and record["inference_tok_s"] > 0
+        assert math.isfinite(record["inference_p99_ms"]) and record["inference_p99_ms"] > 0
+        # prefill is timed separately and excluded from the decode wall
+        assert math.isfinite(record["prefill_s"]) and record["prefill_s"] > 0
+        assert math.isfinite(record["prefill_ms_mean"]) and record["prefill_ms_mean"] > 0
+        assert math.isfinite(record["prefill_tok_s"]) and record["prefill_tok_s"] > 0
+        assert record["decode_s"] == pytest.approx(record["wall_s"])
+        assert record["total_wall_s"] >= record["prefill_s"]
+        assert record["vram_mb"] is None and record["vram_mb_reason"]
+
+
+def test_measure_inference_naive_cache_has_no_prefill_phase():
+    artifact = bakeoff.measure_inference(_tiny_settings())
+    assert artifact["config"]["decode_mode"] == "naive_no_cache"
+    for arm in bakeoff.BAKEOFF_ARMS:
+        record = artifact["arms"][arm]
+        assert record["decode_mode"] == "naive_no_cache"
+        assert record["prefill_s"] is None
+        assert record["prefill_ms_mean"] is None
+        assert record["prefill_tok_s"] is None
+        assert record["decode_s"] == pytest.approx(record["wall_s"])
+
+
+@pytest.mark.parametrize("mode", ["naive_no_cache", "stateful_cache"])
+def test_cli_decode_mode_flag_reaches_settings(monkeypatch, mode):
+    stub = {
+        "tool": "run_bakeoff",
+        "mode": "measure_inference",
+        "device": "mx150",
+        "arms": {
+            arm: {
+                "status": "MEASURED",
+                "label": bakeoff.ARM_LABELS[arm],
+                "inference_tok_s": 20.0,
+                "inference_p99_ms": 100.0,
+                "vram_mb": 1000.0,
+            }
+            for arm in bakeoff.BAKEOFF_ARMS
+        },
+    }
+    seen: dict = {}
+
+    def fake_measure(settings):
+        seen["settings"] = settings
+        return stub
+
+    monkeypatch.setattr(bakeoff, "measure_inference", fake_measure)
+    assert bakeoff.main(["--measure-inference", "--decode-mode", mode, "--no-write"]) == 0
+    assert seen["settings"].decode_mode == mode
+
+
+def test_cli_rejects_unknown_decode_mode():
+    with pytest.raises(SystemExit) as excinfo:
+        bakeoff.main(["--measure-inference", "--decode-mode", "magic", "--no-write"])
+    assert excinfo.value.code == 2
+
+
+def test_run_bakeoff_provenance_records_decode_mode(monkeypatch):
+    _install_fake(monkeypatch, _three_arms())
+    assert (
+        bakeoff.run_bakeoff(_settings())["provenance"]["decode_mode"]
+        == "naive_no_cache"
+    )
+    assert (
+        bakeoff.run_bakeoff(_settings(decode_mode="stateful_cache"))["provenance"][
+            "decode_mode"
+        ]
+        == "stateful_cache"
+    )
+
+
+def test_stateful_mx150_results_inject_identically_and_record_decode_mode(
+    monkeypatch, tmp_path
+):
+    _install_fake_without_mx150(monkeypatch)
+    naive_path = _write_mx150(tmp_path / "naive.json")
+    stateful_path = _write_mx150(
+        tmp_path / "stateful.json", decode_mode="stateful_cache"
+    )
+
+    naive = bakeoff.run_bakeoff(_settings(mx150_results=naive_path))
+    stateful = bakeoff.run_bakeoff(_settings(mx150_results=stateful_path))
+
+    # The decode mode is provenance: the decision and eligibility contract is
+    # unchanged by it (same injected numbers -> same winner and status).
+    assert stateful["decision"]["winner"] == naive["decision"]["winner"]
+    assert stateful["decision"]["status"] == naive["decision"]["status"]
+    assert stateful["decision"]["eligible"] == naive["decision"]["eligible"]
+    assert stateful["decision_status"] == naive["decision_status"] == "LOCKED"
+    assert stateful["mx150_results"]["decode_mode"] == "stateful_cache"
+    assert naive["mx150_results"]["decode_mode"] == "naive_no_cache"
+
+
+def test_mx150_results_without_decode_mode_is_not_guessed(tmp_path):
+    path = _write_mx150(tmp_path / "old.json")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload.pop("config")
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = bakeoff.load_mx150_results(path)
+    assert loaded["decode_mode"] is None
