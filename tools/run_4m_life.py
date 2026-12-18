@@ -67,15 +67,19 @@ Modes
 ``--dry-run``  (default) a tiny, locally CONSTRUCTED llama-style core (the real
                :class:`~tmt3.core.pretrained.PretrainedCore` classes, no
                checkpoint): the whole schedule runs in seconds on CPU.
-``--core real``  the SmolLM2-135M path: requires ``--model-dir`` and
-               ``--tokenizer-json`` and is NEVER executed by the tests. Nothing
-               here downloads anything.
+``--core real``  the SmolLM2-135M path: requires ``--model-dir`` and a matching
+               ``--tokenizer-json`` (a full HF tokenizer.json is detected and
+               loaded through the installed ``tokenizers`` package, or through
+               the self-contained BPE encoder here; a flat 256-entry byte -> id
+               map is still accepted) and is NEVER executed by the tests.
+               Nothing here downloads anything.
 
 Usage
     python tools/run_4m_life.py --dry-run --out results/4m_life_dry.json
     # real path (selectable, not run in CI; needs the offline checkpoint):
     python tools/run_4m_life.py --core real --model-dir ~/models/SmolLM2-135M \\
-        --tokenizer-json tokenizer_bytes.json --out results/4m_life.json
+        --tokenizer-json ~/models/SmolLM2-135M/tokenizer.json \\
+        --out results/4m_life.json
 
 Determinism: every life seeds torch from (life seed, life id, branch) and every
 sampler is a local ``random.Random``; the same seed reproduces the schedule and
@@ -92,6 +96,7 @@ import math
 import random
 import subprocess
 import sys
+import unicodedata
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -357,37 +362,516 @@ class ByteTokenizer:
     def encode(self, text: str) -> list[int]:
         return [b % self.vocab_size for b in str(text).encode("utf-8")]
 
+    def provenance(self) -> dict:
+        return {
+            "kind": "byte",
+            "path": None,
+            "sha256": None,
+            "vocab_size": int(self.vocab_size),
+        }
+
+
+def file_sha256(path: str | Path) -> str:
+    """sha256 of a tokenizer file (recorded in the run card)."""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
 
 @dataclass(frozen=True)
 class ByteMappingTokenizer:
     """256-entry byte -> id mapping, loaded from a JSON file.
 
-    The real SmolLM2 path has no BPE tokenizer in this repo, so its tokenizer is
-    injected explicitly: a JSON list (or ``{"byte_to_id": [...]}``) of 256 ids.
+    The byte-level core path: a JSON list of 256 ids, ``{"byte_to_id": [...]}``
+    (optionally with ``"vocab_size"``), or a flat 256-entry ``{byte: id}`` map.
     """
 
     byte_to_id: tuple[int, ...]
     vocab_size: int
     name: str = "byte-mapping"
+    path: str | None = None
+    sha256: str | None = None
 
     @classmethod
     def from_json(cls, path: str | Path) -> "ByteMappingTokenizer":
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        ids = raw["byte_to_id"] if isinstance(raw, Mapping) else raw
+        path = Path(path)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, Mapping) and "byte_to_id" in raw:
+            ids = raw["byte_to_id"]
+            vocab = int(raw.get("vocab_size", max(int(x) for x in ids) + 1))
+        elif isinstance(raw, Mapping):
+            pairs = sorted((int(key), int(value)) for key, value in raw.items())
+            if [key for key, _ in pairs] != list(range(256)):
+                raise ValueError(
+                    "tokenizer mapping must be 256 entries keyed by byte 0..255, "
+                    f"got {len(pairs)} entries"
+                )
+            ids = [value for _, value in pairs]
+            vocab = max(ids) + 1
+        else:
+            ids = raw
+            vocab = max(int(x) for x in ids) + 1
         ids = [int(x) for x in ids]
         if len(ids) != 256:
             raise ValueError(f"tokenizer mapping must have 256 entries, got {len(ids)}")
         if any(not 0 <= x for x in ids):
             raise ValueError("tokenizer ids must be >= 0")
-        vocab = (
-            int(raw.get("vocab_size", max(ids) + 1))
-            if isinstance(raw, Mapping)
-            else max(ids) + 1
+        return cls(
+            byte_to_id=tuple(ids),
+            vocab_size=vocab,
+            path=str(path),
+            sha256=file_sha256(path),
         )
-        return cls(byte_to_id=tuple(ids), vocab_size=vocab)
 
     def encode(self, text: str) -> list[int]:
         return [self.byte_to_id[b] for b in str(text).encode("utf-8")]
+
+    def provenance(self) -> dict:
+        return {
+            "kind": "byte-map",
+            "path": self.path,
+            "sha256": self.sha256,
+            "vocab_size": int(self.vocab_size),
+        }
+
+
+# ---------------------------------------------------------------------------
+# real-core tokenizers: an HF tokenizer.json (byte-level BPE) or a byte map
+# ---------------------------------------------------------------------------
+def _bytes_to_unicode() -> dict[int, str]:
+    """The GPT-2 byte <-> unicode table: every byte becomes a printable char."""
+    byte_values = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    code_points = byte_values[:]
+    next_point = 0
+    for byte in range(256):
+        if byte not in byte_values:
+            byte_values.append(byte)
+            code_points.append(256 + next_point)
+            next_point += 1
+    return dict(zip(byte_values, (chr(point) for point in code_points)))
+
+
+BYTES_TO_UNICODE: dict[int, str] = _bytes_to_unicode()
+UNICODE_TO_BYTES: dict[str, int] = {char: byte for byte, char in BYTES_TO_UNICODE.items()}
+#: Unicode White_Space beyond category Zs (Python's str.isspace is broader).
+_WHITESPACE_EXTRA = frozenset("\t\n\v\f\r\x85\u2028\u2029")
+_CONTRACTIONS = ("s", "t", "re", "ve", "m", "ll", "d")
+
+
+def _is_space(char: str) -> bool:
+    return char in _WHITESPACE_EXTRA or unicodedata.category(char) == "Zs"
+
+
+def _char_class(char: str) -> str:
+    """space / letter / number / other - exactly the GPT-2 pattern's classes."""
+    if _is_space(char):
+        return "space"
+    category = unicodedata.category(char)
+    if category.startswith("L"):
+        return "letter"
+    if category.startswith("N"):
+        return "number"
+    return "other"
+
+
+def _gpt2_match_len(text: str, start: int) -> int:
+    """Length of the GPT-2 regex match at ``start`` (ordered alternatives)."""
+    n = len(text)
+    char = text[start]
+    if char == "'":
+        for suffix in _CONTRACTIONS:
+            if text.startswith(suffix, start + 1):
+                return 1 + len(suffix)
+    if char == " " and start + 1 < n and not _is_space(text[start + 1]):
+        pos = start + 1
+        kind = _char_class(text[pos])
+        while pos < n and _char_class(text[pos]) == kind:
+            pos += 1
+        return pos - start
+    if not _is_space(char):
+        kind = _char_class(char)
+        pos = start
+        while pos < n and _char_class(text[pos]) == kind:
+            pos += 1
+        return pos - start
+    pos = start
+    while pos < n and _is_space(text[pos]):
+        pos += 1
+    if pos == n:
+        return pos - start
+    return max(1, pos - 1 - start)
+
+
+def gpt2_split(text: str) -> list[str]:
+    """The GPT-2 pre-tokenization regex as a hand-written scanner."""
+    pieces: list[str] = []
+    start = 0
+    while start < len(text):
+        length = _gpt2_match_len(text, start)
+        pieces.append(text[start:start + length])
+        start += length
+    return pieces
+
+
+def _split_digits(text: str, individual_digits: bool) -> list[str]:
+    """HF ``Digits`` pre-tokenizer: digit spans split off from the rest."""
+    pieces: list[str] = []
+    buffer = ""
+    for char in text:
+        if char.isnumeric():
+            if buffer:
+                pieces.append(buffer)
+                buffer = ""
+            if individual_digits:
+                pieces.append(char)
+            elif pieces and pieces[-1].isnumeric():
+                pieces[-1] += char
+            else:
+                pieces.append(char)
+        else:
+            buffer += char
+    if buffer:
+        pieces.append(buffer)
+    return pieces
+
+
+class HfBpeTokenizer:
+    """Self-contained HF ``tokenizer.json`` byte-level BPE encoder.
+
+    Reproduces ``tokenizers.Tokenizer.from_file(path).encode(text).ids`` for
+    byte-level BPE models (GPT-2 style): ByteLevel/Digits pre-tokenization, BPE
+    merges ranked by their position in the merges list, added-token extraction
+    and ByteLevel decoding. Unsupported components (a normalizer, a
+    post-processor, byte fallback, ...) raise instead of encoding differently.
+    """
+
+    def __init__(
+        self,
+        *,
+        vocab: Mapping[str, int],
+        merges: Mapping[tuple[str, str], int],
+        added_tokens: Mapping[str, int],
+        pre_steps: Sequence[tuple[str, bool]],
+        byte_level_decoder: bool,
+        unk_id: int | None = None,
+        path: str | None = None,
+        sha256: str | None = None,
+    ) -> None:
+        self.vocab = dict(vocab)
+        self.merges = dict(merges)
+        self.added_tokens = dict(added_tokens)
+        self._added_by_length = tuple(
+            sorted(self.added_tokens, key=lambda token: (-len(token), token))
+        )
+        self._pre_steps = tuple(pre_steps)
+        self.byte_level_decoder = bool(byte_level_decoder)
+        self.unk_id = unk_id
+        self.path = path
+        self.sha256 = sha256
+        self.id_to_token: dict[int, str] = {
+            int(token_id): token for token, token_id in self.vocab.items()
+        }
+        for token, token_id in self.added_tokens.items():
+            self.id_to_token.setdefault(int(token_id), token)
+        self._added_ids = frozenset(int(i) for i in self.added_tokens.values())
+        self.vocab_size = max(self.id_to_token) + 1
+        self.name = "hf-bpe"
+
+    # -- construction -------------------------------------------------------
+    @classmethod
+    def from_json(cls, path: str | Path) -> "HfBpeTokenizer":
+        path = Path(path)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return cls.from_dict(raw, path=str(path), sha256=file_sha256(path))
+
+    @classmethod
+    def from_dict(
+        cls,
+        raw: Mapping[str, Any],
+        *,
+        path: str | None = None,
+        sha256: str | None = None,
+    ) -> "HfBpeTokenizer":
+        for key in ("normalizer", "post_processor"):
+            if raw.get(key) is not None:
+                raise ValueError(
+                    f"self-contained BPE encoder: a {key} is not supported; "
+                    "install the `tokenizers` package to load this file"
+                )
+        model = raw.get("model")
+        if not isinstance(model, Mapping) or model.get("type") != "BPE":
+            kind = model.get("type") if isinstance(model, Mapping) else None
+            raise ValueError(
+                f"self-contained BPE encoder: model type {kind!r} is not 'BPE'"
+            )
+        unsupported = {
+            key: model.get(key)
+            for key in (
+                "byte_fallback",
+                "fuse_unk",
+                "ignore_merges",
+                "continuing_subword_prefix",
+                "end_of_word_suffix",
+            )
+            if model.get(key)
+        }
+        if unsupported:
+            raise ValueError(
+                "self-contained BPE encoder: unsupported BPE options "
+                f"{sorted(unsupported)}; install the `tokenizers` package"
+            )
+        vocab = {
+            str(token): int(token_id)
+            for token, token_id in (model.get("vocab") or {}).items()
+        }
+        if not vocab:
+            raise ValueError("tokenizer.json has an empty BPE vocab")
+        merges: dict[tuple[str, str], int] = {}
+        for rank, entry in enumerate(model.get("merges") or []):
+            if isinstance(entry, str):
+                left, _, right = entry.partition(" ")
+            elif isinstance(entry, Sequence) and len(entry) == 2:
+                left, right = str(entry[0]), str(entry[1])
+            else:
+                raise ValueError(f"unsupported merge entry {entry!r}")
+            merges[(left, right)] = rank
+        added = {
+            str(spec["content"]): int(spec["id"])
+            for spec in raw.get("added_tokens") or []
+        }
+        pre_steps: list[tuple[str, bool]] = []
+        pre = raw.get("pre_tokenizer")
+        if pre is not None:
+            parts = (
+                pre.get("pretokenizers", [])
+                if pre.get("type") == "Sequence"
+                else [pre]
+            )
+            for part in parts:
+                if part.get("type") == "Digits":
+                    pre_steps.append(
+                        ("digits", bool(part.get("individual_digits", False)))
+                    )
+                elif part.get("type") == "ByteLevel":
+                    pre_steps.append(
+                        ("byte_level", bool(part.get("use_regex", True)))
+                    )
+                else:
+                    raise ValueError(
+                        "self-contained BPE encoder: pre_tokenizer "
+                        f"{part.get('type')!r} is not supported"
+                    )
+        decoder = raw.get("decoder")
+        unk_token = model.get("unk_token")
+        unk_id = None
+        if unk_token is not None:
+            unk_id = vocab.get(unk_token, added.get(unk_token))
+        return cls(
+            vocab=vocab,
+            merges=merges,
+            added_tokens=added,
+            pre_steps=pre_steps,
+            byte_level_decoder=bool(decoder and decoder.get("type") == "ByteLevel"),
+            unk_id=unk_id,
+            path=path,
+            sha256=sha256,
+        )
+
+    # -- encoding -----------------------------------------------------------
+    def _pretokenize(self, text: str) -> list[str]:
+        splits = [text]
+        for kind, flag in self._pre_steps:
+            if kind == "digits":
+                splits = [
+                    piece for split in splits
+                    for piece in _split_digits(split, flag)
+                ]
+                continue
+            mapped: list[str] = []  # byte_level
+            for split in splits:
+                pieces = gpt2_split(split) if flag else [split]
+                mapped.extend(
+                    "".join(BYTES_TO_UNICODE[byte] for byte in piece.encode("utf-8"))
+                    for piece in pieces
+                )
+            splits = mapped
+        return splits
+
+    def _bpe(self, word: str) -> list[str]:
+        """Greedy BPE: merge the lowest-rank pair, leftmost on ties (HF order)."""
+        symbols = list(word)
+        while len(symbols) > 1:
+            best_rank = None
+            best_pos = -1
+            for pos in range(len(symbols) - 1):
+                rank = self.merges.get((symbols[pos], symbols[pos + 1]))
+                if rank is not None and (best_rank is None or rank < best_rank):
+                    best_rank, best_pos = rank, pos
+            if best_rank is None:
+                break
+            symbols[best_pos:best_pos + 2] = [
+                symbols[best_pos] + symbols[best_pos + 1]
+            ]
+        return symbols
+
+    def _encode_ordinary(self, text: str) -> list[int]:
+        ids: list[int] = []
+        for piece in self._pretokenize(text):
+            for token in self._bpe(piece):
+                token_id = self.vocab.get(token)
+                if token_id is not None:
+                    ids.append(token_id)
+                elif self.unk_id is not None:
+                    ids.append(self.unk_id)
+                # no unk: the reference tokenizers BPE drops the symbol; mirror it
+        return ids
+
+    def _added_match(self, text: str, start: int) -> str | None:
+        for candidate in self._added_by_length:
+            if text.startswith(candidate, start):
+                return candidate
+        return None
+
+    def encode(self, text: str) -> list[int]:
+        text = str(text)
+        ids: list[int] = []
+        plain_start = 0
+        pos = 0
+        while pos < len(text):
+            hit = self._added_match(text, pos)
+            if hit is None:
+                pos += 1
+                continue
+            if plain_start < pos:
+                ids.extend(self._encode_ordinary(text[plain_start:pos]))
+            ids.append(self.added_tokens[hit])
+            pos += len(hit)
+            plain_start = pos
+        if plain_start < len(text):
+            ids.extend(self._encode_ordinary(text[plain_start:]))
+        return ids
+
+    # -- decoding -----------------------------------------------------------
+    def decode(self, ids: Sequence[int]) -> str:
+        out: list[str] = []
+        run: list[str] = []
+
+        def flush() -> None:
+            if not run:
+                return
+            text = "".join(run)
+            if self.byte_level_decoder:
+                raw = bytes(UNICODE_TO_BYTES[char] for char in text)
+                out.append(raw.decode("utf-8", errors="replace"))
+            else:
+                out.append(text)
+            run.clear()
+
+        for token_id in ids:
+            token_id = int(token_id)
+            token = self.id_to_token.get(token_id)
+            if token is None:
+                raise ValueError(f"unknown token id {token_id}")
+            if token_id in self._added_ids:
+                flush()
+                out.append(token)
+            else:
+                run.append(token)
+        flush()
+        return "".join(out)
+
+    # -- provenance ---------------------------------------------------------
+    def provenance(self) -> dict:
+        return {
+            "kind": "hf-bpe",
+            "path": self.path,
+            "sha256": self.sha256,
+            "vocab_size": int(self.vocab_size),
+            "backend": "self-contained-bpe",
+        }
+
+
+class NativeHfTokenizer:
+    """The installed ``tokenizers`` backend for an HF tokenizer.json."""
+
+    def __init__(self, native, *, path: str | None = None, sha256: str | None = None):
+        self.native = native
+        self.path = path
+        self.sha256 = sha256
+        self.vocab_size = int(native.get_vocab_size())
+        self.name = "hf-bpe"
+
+    def encode(self, text: str) -> list[int]:
+        return [int(token_id) for token_id in self.native.encode(str(text)).ids]
+
+    def decode(self, ids: Sequence[int]) -> str:
+        return self.native.decode([int(i) for i in ids], skip_special_tokens=False)
+
+    def provenance(self) -> dict:
+        return {
+            "kind": "hf-bpe",
+            "path": self.path,
+            "sha256": self.sha256,
+            "vocab_size": int(self.vocab_size),
+            "backend": "tokenizers",
+        }
+
+
+def is_hf_tokenizer_json(raw: Any) -> bool:
+    """True for a full HF tokenizer.json (not a flat byte -> id map)."""
+    return (
+        isinstance(raw, Mapping)
+        and "model" in raw
+        and ("added_tokens" in raw or "pre_tokenizer" in raw)
+    )
+
+
+def _import_tokenizers():
+    """The ``tokenizers`` package when importable in this environment, else None."""
+    try:
+        import tokenizers  # noqa: F401
+    except Exception:  # pragma: no cover - depends on the environment
+        return None
+    return tokenizers
+
+
+def load_tokenizer(path: str | Path, *, prefer_native: bool = True):
+    """Load a real-core tokenizer, detecting the file kind.
+
+    * a full HF ``tokenizer.json`` (BPE) -> the installed ``tokenizers`` package
+      when importable, else :class:`HfBpeTokenizer` (self-contained);
+    * a flat 256-entry byte -> id mapping -> :class:`ByteMappingTokenizer`.
+    """
+    path = Path(path).expanduser()
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if is_hf_tokenizer_json(raw):
+        sha256 = file_sha256(path)
+        tokenizers = _import_tokenizers() if prefer_native else None
+        if tokenizers is not None:
+            native = tokenizers.Tokenizer.from_file(str(path))
+            return NativeHfTokenizer(native, path=str(path), sha256=sha256)
+        return HfBpeTokenizer.from_dict(raw, path=str(path), sha256=sha256)
+    if isinstance(raw, Mapping) and "model" in raw:
+        raise ValueError(
+            f"{path}: not a recognizable HF tokenizer.json (needs 'model' and "
+            "'added_tokens'/'pre_tokenizer')"
+        )
+    return ByteMappingTokenizer.from_json(path)
+
+
+def tokenizer_provenance(tokenizer: Any) -> dict:
+    """Provenance recorded in the run card: kind, path, sha256, vocab size."""
+    method = getattr(tokenizer, "provenance", None)
+    if callable(method):
+        return dict(method())
+    return {
+        "kind": type(tokenizer).__name__,
+        "path": None,
+        "sha256": None,
+        "vocab_size": int(getattr(tokenizer, "vocab_size", 0)),
+    }
 
 
 @dataclass
@@ -459,11 +943,17 @@ def make_core_bundle(spec: CoreSpec, seed: int = 0) -> CoreBundle:
     if pretrained.PretrainedCore is None:  # pragma: no cover - needs torch
         raise RuntimeError("real core needs torch; set TMT_TORCH_SITE")
     tokenizer = (
-        ByteMappingTokenizer.from_json(spec.tokenizer_json)
+        load_tokenizer(spec.tokenizer_json)
         if spec.tokenizer_json
         else ByteTokenizer(256)
     )
     core = pretrained.PretrainedCore.from_pretrained(spec.model_dir)
+    if int(tokenizer.vocab_size) != int(core.config.vocab_size):
+        raise ValueError(
+            f"tokenizer vocab ({tokenizer.vocab_size}) != core vocab "
+            f"({core.config.vocab_size}): pass --tokenizer-json with the "
+            "checkpoint's own tokenizer.json"
+        )
     return CoreBundle(
         core=core,
         tokenizer=tokenizer,
@@ -1945,6 +2435,7 @@ def run_schedule(
         "config": config.to_dict(),
         "core": bundle.name,
         "core_source": bundle.source,
+        "tokenizer": tokenizer_provenance(bundle.tokenizer),
         "core_params": (
             int(sum(p.numel() for p in bundle.core.parameters()))
             if bundle.source == "fake"
@@ -1986,8 +2477,9 @@ def run_schedule(
             "(vi) uses rank 16 x K, matched to the largest sequential arm (v)/(iv')"
         ),
         "real_core_path": (
-            "selectable with --core real --model-dir <dir> [--tokenizer-json <file>]; "
-            "NOT executed by the dry-run or the tests"
+            "selectable with --core real --model-dir <dir> --tokenizer-json <file> "
+            "(an HF tokenizer.json or a 256-entry byte map); NOT executed by the "
+            "dry-run or the tests"
         ),
     }
     return {
@@ -2094,7 +2586,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-dir", default=None, help="real core checkpoint directory")
     parser.add_argument(
         "--tokenizer-json", default=None,
-        help="real core tokenizer: JSON 256-entry byte -> id mapping",
+        help=(
+            "real core tokenizer: a full HF tokenizer.json (BPE) or a "
+            "256-entry byte -> id mapping"
+        ),
     )
     parser.add_argument("--domains", nargs="+", default=None, choices=DOMAIN_NAMES)
     parser.add_argument("--seeds", type=int, nargs="+", default=None)

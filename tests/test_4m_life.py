@@ -10,6 +10,7 @@ reason when it is absent.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
@@ -472,3 +473,234 @@ def test_cli_dry_run_writes_the_artefact(tmp_path):
     payload = json.loads(out.read_text(encoding="utf-8"))
     assert payload["mode"] == "dry-run"
     assert payload["run_card"]["n_lives"] == 22
+
+
+# ---------------------------------------------------------------------------
+# real-core tokenization: HF tokenizer.json (BPE) vs the flat byte map
+# ---------------------------------------------------------------------------
+SMOLLM2_DIR = Path("/home/baku/models/SmolLM2-135M")
+SMOLLM2_TOKENIZER = SMOLLM2_DIR / "tokenizer.json"
+
+
+def _import_tokenizers():
+    try:
+        import tokenizers
+    except Exception:
+        return None
+    return tokenizers
+
+
+requires_tokenizers = pytest.mark.skipif(
+    _import_tokenizers() is None,
+    reason="tokenizers package not importable in this environment",
+)
+requires_smollm2_tokenizer = pytest.mark.skipif(
+    not SMOLLM2_TOKENIZER.is_file(),
+    reason=f"offline SmolLM2 tokenizer not present at {SMOLLM2_TOKENIZER}",
+)
+
+
+def _tiny_bpe_tokenizer_json() -> dict:
+    """A hand-written HF tokenizer.json: byte alphabet, 6 merges, 1 added token."""
+    vocab = {char: byte for byte, char in runner.BYTES_TO_UNICODE.items()}
+    merges = [
+        ("h", "e"), ("l", "l"), ("he", "ll"), ("hell", "o"), ("Ġ", "w"), ("Ġw", "o"),
+    ]
+    for rank, (left, right) in enumerate(merges):
+        vocab[left + right] = 256 + rank
+    return {
+        "version": "1.0",
+        "model": {
+            "type": "BPE",
+            "vocab": vocab,
+            "merges": [f"{left} {right}" for left, right in merges],
+            "unk_token": None,
+            "byte_fallback": False,
+        },
+        "added_tokens": [
+            {
+                "id": 262, "content": "<|eot|>", "single_word": False,
+                "lstrip": False, "rstrip": False, "normalized": False,
+                "special": True,
+            }
+        ],
+        "pre_tokenizer": {
+            "type": "ByteLevel", "add_prefix_space": False,
+            "trim_offsets": True, "use_regex": True,
+        },
+        "decoder": {
+            "type": "ByteLevel", "add_prefix_space": True,
+            "trim_offsets": True, "use_regex": True,
+        },
+        "normalizer": None,
+        "post_processor": None,
+    }
+
+
+def test_tokenizer_json_kind_detection_and_provenance(tmp_path):
+    ids = [(i * 7) % 512 for i in range(256)]
+    byte_map = tmp_path / "bytes.json"
+    byte_map.write_text(json.dumps({"byte_to_id": ids, "vocab_size": 512}), encoding="utf-8")
+    tokenizer = runner.load_tokenizer(byte_map)
+    assert isinstance(tokenizer, runner.ByteMappingTokenizer)
+    provenance = runner.tokenizer_provenance(tokenizer)
+    assert provenance["kind"] == "byte-map"
+    assert provenance["vocab_size"] == 512
+    assert provenance["path"] == str(byte_map)
+    assert provenance["sha256"] == hashlib.sha256(byte_map.read_bytes()).hexdigest()
+
+    # a flat 256-entry {byte: id} mapping is still accepted
+    flat = tmp_path / "flat.json"
+    flat.write_text(json.dumps({str(b): ids[b] for b in range(256)}), encoding="utf-8")
+    assert runner.ByteMappingTokenizer.from_json(flat).encode("hi") == [
+        ids[ord("h")], ids[ord("i")],
+    ]
+
+    # a full HF tokenizer.json is detected and loaded by the BPE encoder
+    bpe_path = tmp_path / "tokenizer.json"
+    bpe_path.write_text(json.dumps(_tiny_bpe_tokenizer_json()), encoding="utf-8")
+    bpe = runner.load_tokenizer(bpe_path, prefer_native=False)
+    assert isinstance(bpe, runner.HfBpeTokenizer)
+    assert bpe.provenance()["kind"] == "hf-bpe"
+    assert bpe.provenance()["vocab_size"] == 263
+    assert bpe.provenance()["sha256"] == hashlib.sha256(bpe_path.read_bytes()).hexdigest()
+    assert bpe.provenance()["backend"] == "self-contained-bpe"
+
+    bogus = tmp_path / "not_hf.json"
+    bogus.write_text(json.dumps({"model": {}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="HF tokenizer"):
+        runner.load_tokenizer(bogus)
+
+
+def test_hf_bpe_matches_a_hand_checked_fixture(tmp_path):
+    path = tmp_path / "tokenizer.json"
+    path.write_text(json.dumps(_tiny_bpe_tokenizer_json()), encoding="utf-8")
+    tokenizer = runner.HfBpeTokenizer.from_json(path)
+    vocab = tokenizer.vocab
+    # merges rank by list position: h+e, l+l, he+ll, hell+o, Ġ+w, Ġw+o
+    assert tokenizer.encode("hello world") == [
+        vocab["hello"], vocab["Ġwo"], vocab["r"], vocab["l"], vocab["d"],
+    ]
+    assert tokenizer.encode("hello") == [vocab["hello"]]
+    assert tokenizer.encode("hell") == [vocab["hell"]]
+    # the added token is extracted before pre-tokenization and decodes literally
+    assert tokenizer.encode("<|eot|>") == [262]
+    assert tokenizer.decode([262]) == "<|eot|>"
+    assert tokenizer.decode(tokenizer.encode("hello world")) == "hello world"
+
+
+@requires_tokenizers
+def test_hf_bpe_matches_tokenizers_on_the_fixture(tmp_path):
+    path = tmp_path / "tokenizer.json"
+    path.write_text(json.dumps(_tiny_bpe_tokenizer_json()), encoding="utf-8")
+    tokenizer = runner.HfBpeTokenizer.from_json(path)
+    native = _import_tokenizers().Tokenizer.from_file(str(path))
+    for text in (
+        "hello world", "hell", "hello", " world", "hello <|eot|> world",
+        "hello\nworld", "hello, world!",
+    ):
+        assert tokenizer.encode(text) == native.encode(text).ids, text
+
+
+def test_hf_bpe_round_trips_multibyte_utf8(tmp_path):
+    path = tmp_path / "tokenizer.json"
+    path.write_text(json.dumps(_tiny_bpe_tokenizer_json()), encoding="utf-8")
+    tokenizer = runner.HfBpeTokenizer.from_json(path)
+    for text in (
+        "héllo wörld", "日本語のテキスト", "😀🎉🚀", "mixed: naïve café 世界 😀\n",
+    ):
+        ids = tokenizer.encode(text)
+        assert tokenizer.decode(ids) == text, text
+
+
+@requires_smollm2_tokenizer
+def test_smollm2_bpe_round_trips_ascii_and_multibyte():
+    tokenizer = runner.HfBpeTokenizer.from_json(SMOLLM2_TOKENIZER)
+    ascii_text = "Hello, world!\nThe quick brown fox jumps over the lazy dog. 1234567890"
+    assert tokenizer.decode(tokenizer.encode(ascii_text)) == ascii_text
+    for text in (
+        "héllo wörld", "naïve café", "日本語のテキスト", "😀🎉🚀",
+        "mixed: naïve café 世界 😀 123",
+    ):
+        ids = tokenizer.encode(text)
+        assert tokenizer.decode(ids) == text, text
+        assert any(token_id > 255 for token_id in ids), text  # merged, not raw bytes
+
+
+@requires_tokenizers
+@requires_smollm2_tokenizer
+def test_smollm2_bpe_matches_tokenizers_exactly():
+    tokenizer = runner.HfBpeTokenizer.from_json(SMOLLM2_TOKENIZER)
+    native = _import_tokenizers().Tokenizer.from_file(str(SMOLLM2_TOKENIZER))
+    for text in (
+        "Hello, world!",
+        "The quick brown fox jumps over the lazy dog. 1234567890",
+        "it's a test: they've, we'll, I'm, don't",
+        "  leading and trailing  ",
+        "line one\nline two\r\n\ttabbed",
+        "héllo wörld",
+        "日本語のテキスト",
+        "😀🎉🚀",
+        "mixed: naïve café 世界 😀 123",
+    ):
+        assert tokenizer.encode(text) == native.encode(text).ids, text
+
+
+@requires_tokenizers
+@requires_smollm2_tokenizer
+def test_smollm2_bpe_missing_bytes_match_the_reference():
+    tokenizer = runner.HfBpeTokenizer.from_json(SMOLLM2_TOKENIZER)
+    native = _import_tokenizers().Tokenizer.from_file(str(SMOLLM2_TOKENIZER))
+    # 21 bytes have no single-token entry in this checkpoint; with no unk token
+    # the reference BPE drops them - the self-contained encoder mirrors that
+    # exactly (parity, not a pass: these strings do NOT round-trip).
+    for text in ("a\x04b", "\U00040000"):
+        assert tokenizer.encode(text) == native.encode(text).ids, text
+
+
+@requires_smollm2_tokenizer
+def test_smollm2_tokenizer_provenance():
+    tokenizer = runner.load_tokenizer(SMOLLM2_TOKENIZER)
+    provenance = runner.tokenizer_provenance(tokenizer)
+    assert provenance["kind"] == "hf-bpe"
+    assert provenance["path"] == str(SMOLLM2_TOKENIZER)
+    assert provenance["sha256"] == hashlib.sha256(
+        SMOLLM2_TOKENIZER.read_bytes()
+    ).hexdigest()
+    assert provenance["vocab_size"] == 49152
+    assert provenance["backend"] in ("tokenizers", "self-contained-bpe")
+
+
+@requires_torch
+def test_run_card_records_tokenizer_provenance(artifact):
+    assert artifact["run_card"]["tokenizer"] == {
+        "kind": "byte", "path": None, "sha256": None, "vocab_size": 256,
+    }
+
+
+@requires_torch
+def test_real_core_checks_the_tokenizer_vocab(monkeypatch, bundle, tmp_path):
+    bpe_path = tmp_path / "tokenizer.json"
+    bpe_path.write_text(json.dumps(_tiny_bpe_tokenizer_json()), encoding="utf-8")
+    spec = runner.CoreSpec(
+        kind="real", model_dir=str(tmp_path), tokenizer_json=str(bpe_path)
+    )
+    monkeypatch.setattr(
+        runner.pretrained.PretrainedCore, "from_pretrained",
+        staticmethod(lambda model_dir: bundle.core),
+    )
+    with pytest.raises(ValueError, match="tokenizer vocab"):
+        runner.make_core_bundle(spec)
+
+    config = runner.pretrained.PretrainedConfig.from_dict(
+        {**runner.FAKE_CORE_CONFIG, "vocab_size": 263}
+    )
+    matched = runner.pretrained.PretrainedCore(config)
+    monkeypatch.setattr(
+        runner.pretrained.PretrainedCore, "from_pretrained",
+        staticmethod(lambda model_dir: matched),
+    )
+    core_bundle = runner.make_core_bundle(spec)
+    assert core_bundle.source == "real"
+    assert core_bundle.tokenizer.provenance()["kind"] == "hf-bpe"
+    assert core_bundle.vocab_size == 263
