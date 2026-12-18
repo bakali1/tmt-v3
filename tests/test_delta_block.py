@@ -181,25 +181,41 @@ def test_state_carry_matches_full_sequence():
 # ---------------------------------------------------------------------------
 # kernel dispatch (D1 Arm B: compiled FLA Triton chunkwise, scale=1.0, FP32 state)
 # ---------------------------------------------------------------------------
-def _install_fake_fla(monkeypatch, calls, *, fail=None):
-    """Put a fake ``fla`` package in sys.modules and record kernel calls."""
+_MISSING = object()
 
-    def chunk_delta_rule(q, k, v, beta, scale=None, initial_state=None,
-                         output_final_state=False, head_first=False,
-                         use_initial_state=True):
-        calls.append(
-            {
-                "q": q, "k": k, "v": v, "beta": beta,
-                "scale": scale,
-                "initial_state": initial_state,
-                "output_final_state": output_final_state,
-                "head_first": head_first,
-                "use_initial_state": use_initial_state,
-            }
-        )
+
+def _install_fake_fla(monkeypatch, calls, *, fail=None):
+    """Put a fake ``fla`` package in sys.modules and record kernel calls.
+
+    The signature mirrors FLA's (including the optional layout/state flags) so
+    the block's signature introspection pins them; a kwarg that was not passed
+    stays absent from the recorded call - stateless mode must omit the state
+    kwargs entirely, not pass them as None/False.
+    """
+
+    def chunk_delta_rule(q, k, v, beta, scale=None, initial_state=_MISSING,
+                         output_final_state=_MISSING, head_first=_MISSING,
+                         use_initial_state=_MISSING):
+        call = {"q": q, "k": k, "v": v, "beta": beta, "scale": scale}
+        for name, value in (
+            ("initial_state", initial_state),
+            ("output_final_state", output_final_state),
+            ("head_first", head_first),
+            ("use_initial_state", use_initial_state),
+        ):
+            if value is not _MISSING:
+                call[name] = value
+        calls.append(call)
         if fail is not None:
             raise fail
-        return torch.zeros_like(v), initial_state + 1.0
+        final_state = None
+        if call.get("output_final_state"):
+            final_state = (
+                call["initial_state"] + 1.0
+                if "initial_state" in call
+                else torch.zeros_like(v)
+            )
+        return torch.zeros_like(v), final_state
 
     fla = types.ModuleType("fla")
     ops = types.ModuleType("fla.ops")
@@ -417,6 +433,198 @@ def test_parameters_complete_and_gradients_flow():
     out, _ = block.chunkwise(x)
     out.sum().backward()
     assert all(p.grad is not None for p in params)
+
+
+# ---------------------------------------------------------------------------
+# FLA dtype policy: FP16 activations under AMP, FP32 state, stateless mode
+# ---------------------------------------------------------------------------
+@requires_torch
+def test_fla_fp16_activations_reach_kernel_without_upcast(monkeypatch):
+    """FLA rejects float32 chunk delta kernels: FP16 stays FP16 at the call."""
+    calls: list = []
+    _install_fake_fla(monkeypatch, calls)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    block = DeltaBlock(d_model=32, n_heads=2, chunk=8, kernel="fla")
+    torch.manual_seed(0)
+    x = torch.randn(2, 13, 32).half()
+    out, state = block.chunkwise(x, activation_dtype=torch.float16)
+
+    assert len(calls) == 1
+    call = calls[0]
+    for name in ("q", "k", "v", "beta"):
+        assert call[name].dtype == torch.float16, f"{name} was not kept FP16"
+    # ...while the carried state keeps the FP32 contract
+    assert call["initial_state"].dtype == torch.float32
+    assert call["output_final_state"] is True
+    assert call["use_initial_state"] is True
+    assert call["scale"] == 1.0
+
+    # the kernel sees exactly the projected tensors, half-cast - no upcast
+    q, k, v, beta, _ = block._project(x)
+    assert torch.equal(call["q"], q.transpose(1, 2).half())
+    assert torch.equal(call["k"], k.transpose(1, 2).half())
+    assert torch.equal(call["v"], v.transpose(1, 2).half())
+    assert torch.equal(call["beta"], beta.transpose(1, 2).half())
+
+    # output follows the input dtype; the state stays FP32
+    assert out.dtype == torch.float16
+    assert state.s.dtype == torch.float32
+    assert delta_block.FLA_STATE_DTYPE == "float32"
+
+
+@requires_torch
+def test_fla_direct_half_inputs_are_not_upcast(monkeypatch):
+    calls: list = []
+    _install_fake_fla(monkeypatch, calls)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    block = DeltaBlock(d_model=32, n_heads=2, chunk=8, kernel="fla")
+    torch.manual_seed(1)
+    q, k, v, beta, _ = block._project(torch.randn(2, 9, 32))
+    state = block.init_state(2).s
+    # No flag, no autocast: already-half tensors keep their dtype.
+    block._chunkwise_fla(q.half(), k.half(), v.half(), beta.half(), state)
+
+    assert calls[0]["q"].dtype == torch.float16
+    assert calls[0]["beta"].dtype == torch.float16
+    assert calls[0]["initial_state"].dtype == torch.float32
+
+
+@requires_torch
+def test_fla_fp16_gradients_flow_through_the_half_cast(monkeypatch):
+    calls: list = []
+    _install_fake_fla(monkeypatch, calls)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    def fake_op(q, k, v, beta, **kwargs):
+        calls.append({"q": q, "k": k, "v": v, "beta": beta, **kwargs})
+        # differentiable in every activation, like the real kernel
+        return q + k + v + beta.unsqueeze(-1), kwargs["initial_state"] + 1.0
+
+    block = DeltaBlock(d_model=32, n_heads=2, chunk=8, kernel="fla")
+    block._fla_op = fake_op
+    x = torch.randn(2, 13, 32, dtype=torch.float16).requires_grad_(True)
+    out, _ = block.chunkwise(x, activation_dtype=torch.float16)
+    out.float().sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    assert all(p.grad is not None for p in block.parameters())
+
+
+@requires_torch
+def test_chunkwise_stateless_matches_the_bench_call(monkeypatch):
+    calls: list = []
+    _install_fake_fla(monkeypatch, calls)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    block = DeltaBlock(d_model=32, n_heads=2, chunk=8, kernel="fla")
+    torch.manual_seed(0)
+    x = torch.randn(2, 13, 32)
+    out = block.chunkwise_stateless(x, activation_dtype=torch.float16)
+
+    # stateless returns just the output, not a (out, state) tuple
+    assert isinstance(out, torch.Tensor)
+    assert out.shape == (2, 13, 32) and out.dtype == torch.float32
+
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["scale"] == 1.0
+    assert call["head_first"] is False
+    # exactly the bench kwargs: no state kwargs at all
+    assert "initial_state" not in call
+    assert "output_final_state" not in call
+    assert "use_initial_state" not in call
+    for name in ("q", "k", "v", "beta"):
+        assert call[name].dtype == torch.float16, name
+
+
+@requires_torch
+def test_stateless_reference_matches_stateful_output():
+    block = DeltaBlock(d_model=64, n_heads=4, chunk=8)
+    torch.manual_seed(7)
+    x = torch.randn(2, 21, 64)
+
+    out_state, state = block.chunkwise(x)  # zero initial state
+    out_stateless = block.chunkwise_stateless(x)
+
+    assert torch.equal(out_state, out_stateless)
+    assert state.s.dtype == torch.float32
+
+
+@requires_torch
+def test_fla_follows_autocast_dtype_but_an_explicit_flag_wins(monkeypatch):
+    calls: list = []
+    _install_fake_fla(monkeypatch, calls)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    block = DeltaBlock(d_model=32, n_heads=2, chunk=8, kernel="fla")
+    torch.manual_seed(0)
+    x = torch.randn(2, 7, 32)
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        block.chunkwise(x)  # no flag: follows the actual autocast dtype
+        block.chunkwise(x, activation_dtype=torch.float16)  # explicit wins
+
+    assert calls[0]["q"].dtype == torch.bfloat16
+    assert calls[0]["initial_state"].dtype == torch.float32
+    assert calls[1]["q"].dtype == torch.float16
+
+
+@requires_torch
+def test_activation_dtype_validation():
+    block = DeltaBlock(d_model=32, n_heads=2)
+    x = torch.randn(2, 5, 32)
+    with pytest.raises(TypeError, match="torch.dtype"):
+        block.chunkwise(x, activation_dtype="float16")
+    with pytest.raises(ValueError, match="activation_dtype"):
+        block.chunkwise(x, activation_dtype=torch.float64)
+
+
+@requires_torch
+@pytest.mark.parametrize("allow_fallback", [False, True])
+def test_stateless_fla_failure_respects_allow_fallback(monkeypatch, allow_fallback):
+    calls: list = []
+    _install_fake_fla(monkeypatch, calls, fail=RuntimeError("triton kernel unavailable"))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    block = DeltaBlock(
+        d_model=32, n_heads=2, chunk=8, kernel="fla", allow_fallback=allow_fallback
+    )
+    torch.manual_seed(5)
+    x = torch.randn(2, 9, 32)
+
+    if allow_fallback:
+        out = block.chunkwise_stateless(x)
+        assert calls  # the kernel was attempted
+        assert block.kernel_used == "reference"
+        assert "triton kernel unavailable" in block.kernel_fallback_reason
+        expected, _ = block.chunkwise(x)  # the same reference math
+        assert torch.equal(out, expected)
+    else:
+        with pytest.raises(RuntimeError, match="triton kernel unavailable") as excinfo:
+            block.chunkwise_stateless(x)
+        assert calls  # attempted before the raise
+        assert block.kernel_used == "fla"
+        assert block.kernel_fallback_reason is None
+        assert isinstance(excinfo.value.__cause__, RuntimeError)
+
+
+@requires_torch
+def test_real_fla_kernel_or_graceful_skip():
+    """The real Triton kernel needs CUDA + fla; the CPU gate covers dispatch."""
+    if not torch.cuda.is_available():
+        pytest.skip("FLA Triton kernel needs CUDA (CPU gate covers dispatch only)")
+    try:
+        import fla  # noqa: F401
+    except Exception:
+        pytest.skip("fla is not importable in this environment")
+    block = DeltaBlock(d_model=64, n_heads=4, chunk=16, kernel="fla")
+    if block.kernel_used != "fla":
+        pytest.skip(f"FLA unavailable: {block.kernel_fallback_reason}")
+    torch.manual_seed(0)
+    x = torch.randn(1, 64, 64, device="cuda")
+    out, state = block.chunkwise(x, activation_dtype=torch.float16)
+    assert torch.isfinite(out).all()
+    assert state.s.dtype == torch.float32
 
 
 # ---------------------------------------------------------------------------

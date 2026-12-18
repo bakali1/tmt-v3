@@ -33,7 +33,11 @@ its numerics are unchanged. ``kernel="fla"`` opts into the compiled FLA
 Triton chunkwise kernel (``fla.ops.delta_rule.chunk_delta_rule``) with
 ``scale=1.0`` and the FP32 state carried in and out - the locked D1 Arm B
 definition (ADR-0019: "compiled FLA Triton chunkwise, scale=1.0, FP32
-state"). The kernel needs CUDA and an importable ``fla``; when either is
+state"). FLA's chunk delta rule does not accept float32 activations, so the
+activations fed to the kernel follow ``activation_dtype`` (float16/bfloat16
+under AMP, float32 otherwise) while the carried state stays FP32 in and out;
+:meth:`DeltaBlock.chunkwise_stateless` calls the kernel with no state kwargs,
+exactly like the bench arm. The kernel needs CUDA and an importable ``fla``; when either is
 missing (or the kernel call raises) the block records the exact reason on
 ``kernel_fallback_reason`` (see :meth:`DeltaBlock.kernel_report`) and runs the
 reference path - a fallback is never silent, and the trainer reports it as
@@ -46,9 +50,11 @@ real blocks) runs one-off on the T4 during bake-off setup and is recorded in
 RESULTS: ``fla`` cannot execute without CUDA, so the CPU gate only covers the
 dispatch, the recorded fallback and the reference path.
 
-All block math runs in float32 (state, L2-normalized keys and the intra-chunk
-inversion are FP32 by contract, even when the input activations are half
-precision); the output is cast back to the input dtype.
+All reference block math runs in float32 (state, L2-normalized keys and the
+intra-chunk inversion are FP32 by contract, even when the input activations are
+half precision); the output is cast back to the input dtype. The only
+half-precision path is the FLA kernel's activation dtype (FLA rejects float32
+chunk delta kernels); its carried state is still FP32 by contract.
 
 Parameter roles (F3, ADR-0011): q/k/v/o projections are role ``weight``; the
 write strength ``beta_proj`` and the output gate ``gate_proj`` are role
@@ -125,6 +131,16 @@ _KEY_EPS = 1e-6
 
 #: Accepted values for :attr:`DeltaBlock.kernel`.
 DELTA_KERNELS = ("reference", "fla")
+
+#: Activation dtypes accepted by the FLA kernel path (``activation_dtype``).
+#: FLA's chunk delta rule rejects float32, but the block keeps float32 as its
+#: default outside AMP so the reference parity contract is unchanged.
+FLA_ACTIVATION_DTYPES = ("float16", "bfloat16", "float32")
+
+#: Dtype policy of the FLA kernel path: q/k/v/beta follow ``activation_dtype``;
+#: the carried state is float32 in (``initial_state``) and out
+#: (``final_state``), independent of the activation dtype (block contract).
+FLA_STATE_DTYPE = "float32"
 
 
 def _load_fla_kernel():
@@ -359,12 +375,18 @@ class DeltaBlock:
             "reason": self.kernel_fallback_reason,
         }
 
-    def chunkwise(self, x, state: DeltaState | None = None):
+    def chunkwise(self, x, state: DeltaState | None = None, activation_dtype=None):
         """Training form (chunkwise-parallel). Returns (out, new_state).
 
         ``x`` is ``[B, T, d_model]``; the sequence is processed in chunks of
         ``self.chunk`` (the tail chunk is zero-padded and sliced back off).
         ``state.pos`` (RoPE only) is the absolute offset of ``x[0]``.
+
+        ``activation_dtype`` is the dtype fed to the FLA kernel (FLA rejects
+        float32 chunk delta kernels). ``None`` follows the outer autocast dtype
+        when AMP is active and is float32 otherwise; an explicit torch dtype
+        always wins. It only affects the FLA path - the reference kernel and the
+        carried state are always FP32 (see :data:`FLA_STATE_DTYPE`).
 
         Dispatches on :attr:`kernel`: the pure-PyTorch reference (default) or
         the FLA Triton kernel. A requested kernel that cannot run falls back
@@ -376,11 +398,46 @@ class DeltaBlock:
         q, k = self._rotate_qk(q, k, start)
         b, _, seq, _ = q.shape
         s = self._state_tensor(state, b, q.device)
+        dtype = self._resolve_activation_dtype(activation_dtype, q.device)
 
+        out, s = self._dispatch_chunkwise(
+            q, k, v, beta, s, stateless=False, activation_dtype=dtype
+        )
+        return self._finish(out, gate, x.dtype), DeltaState(s=s, pos=start + seq)
+
+    def chunkwise_stateless(self, x, activation_dtype=None):
+        """Chunkwise form with no carried state. Returns just the output.
+
+        The FLA kernel is called exactly like ``tools/bench_kernel.py``:
+        ``chunk_delta_rule(q, k, v, beta, scale=1.0)`` plus ``head_first=False``
+        when the op exposes the layout flag - no ``initial_state``, no
+        ``output_final_state`` and no ``use_initial_state``. The reference path
+        starts from the zero state and discards its final state.
+
+        ``activation_dtype`` has the same meaning as in :meth:`chunkwise`.
+        """
+        q, k, v, beta, gate = self._project(x)
+        q, k = self._rotate_qk(q, k, 0)
+        dtype = self._resolve_activation_dtype(activation_dtype, q.device)
+
+        out, _ = self._dispatch_chunkwise(
+            q, k, v, beta, None, stateless=True, activation_dtype=dtype
+        )
+        return self._finish(out, gate, x.dtype)
+
+    def _dispatch_chunkwise(self, q, k, v, beta, s, *, stateless, activation_dtype):
+        """Kernel dispatch with the recorded/strict fallback contract.
+
+        ``s`` is the carried FP32 state (stateful) or None (stateless, where the
+        FLA call omits every state kwarg and the reference starts from zeros).
+        """
         with _autocast_off(q.device):
             if self.kernel_used == "fla":
                 try:
-                    out, s = self._chunkwise_fla(q, k, v, beta, s)
+                    return self._chunkwise_fla(
+                        q, k, v, beta, s,
+                        stateless=stateless, activation_dtype=activation_dtype,
+                    )
                 except Exception as exc:  # recorded, never swallowed
                     if not self.allow_fallback:
                         raise RuntimeError(
@@ -391,11 +448,64 @@ class DeltaBlock:
                     self.kernel_fallback_reason = (
                         f"FLA kernel call failed: {type(exc).__name__}: {exc}"
                     )
-                    out, s = self._chunkwise_reference(q, k, v, beta, s)
-            else:
-                out, s = self._chunkwise_reference(q, k, v, beta, s)
+            if s is None:
+                s = self._state_tensor(None, q.shape[0], q.device)
+            return self._chunkwise_reference(q, k, v, beta, s)
 
-        return self._finish(out, gate, x.dtype), DeltaState(s=s, pos=start + seq)
+    def _resolve_activation_dtype(self, activation_dtype, device=None, input_dtype=None):
+        """Dtype fed to the FLA kernel: explicit request > autocast > input > FP32.
+
+        An explicit torch dtype always wins. ``None`` means "follow the actual
+        dtype": inside ``torch.autocast`` that is the autocast dtype (float16
+        or bfloat16, the AMP training path); otherwise half-precision input
+        tensors keep their dtype (never upcast to FP32 for the kernel) and
+        everything else is float32 - the block's original default. Only
+        float16/bfloat16/float32 are accepted.
+        """
+        t = _require_torch()
+        if activation_dtype is not None:
+            if not isinstance(activation_dtype, t.dtype):
+                raise TypeError(
+                    "activation_dtype must be a torch.dtype or None, got "
+                    f"{type(activation_dtype).__name__}"
+                )
+            if activation_dtype not in (t.float16, t.bfloat16, t.float32):
+                raise ValueError(
+                    f"activation_dtype must be one of {FLA_ACTIVATION_DTYPES}, "
+                    f"got {activation_dtype}"
+                )
+            return activation_dtype
+        device_type = getattr(device, "type", None) or (
+            "cuda" if t.cuda.is_available() else "cpu"
+        )
+        try:
+            enabled = t.is_autocast_enabled(device_type)
+        except TypeError:  # torch without the device_type argument
+            enabled = (
+                t.is_autocast_enabled()
+                if device_type == "cuda"
+                else getattr(t, "is_autocast_cpu_enabled", lambda: False)()
+            )
+        if not enabled:
+            # Never upcast already-half inputs: FLA rejects float32 activations.
+            return input_dtype if input_dtype in (t.float16, t.bfloat16) else t.float32
+        getter = getattr(t, "get_autocast_dtype", None)
+        dtype = None
+        if getter is not None:
+            try:
+                dtype = getter(device_type)
+            except TypeError:
+                dtype = None
+        if dtype is None:
+            dtype = (
+                getattr(t, "get_autocast_gpu_dtype", lambda: None)()
+                if device_type == "cuda"
+                else getattr(t, "get_autocast_cpu_dtype", lambda: None)()
+            )
+        if dtype in (t.float16, t.bfloat16):
+            return dtype
+        # Never upcast already-half inputs: FLA rejects float32 activations.
+        return input_dtype if input_dtype in (t.float16, t.bfloat16) else t.float32
 
     def _chunkwise_reference(self, q, k, v, beta, s):
         """The pure-PyTorch chunkwise form (the original block math, unchanged)."""
@@ -434,41 +544,72 @@ class DeltaBlock:
 
         return t.cat(outs, dim=2)[:, :, :seq], s
 
-    def _chunkwise_fla(self, q, k, v, beta, s):
+    def _chunkwise_fla(
+        self, q, k, v, beta, s, *, stateless=False, activation_dtype=None
+    ):
         """Run the FLA Triton chunkwise kernel on the projected inputs.
 
         FLA takes ``[B, T, H, D]`` activations (``[B, T, H]`` beta) and a
         ``[B, H, K, V]`` state. The block's math is unscaled
         (``o_t = q_t^T S_t``), so the attention scale is pinned to 1.0 - FLA's
         default 1/sqrt(D) is a different convention (measured on T4: rel-err
-        0.888 vs 5.6e-4 with scale=1.0). The state is FP32 in and out.
+        0.888 vs 5.6e-4 with scale=1.0).
+
+        Dtypes: q/k/v/beta are cast to the resolved ``activation_dtype``
+        (explicit request, autocast dtype, half input dtype, else float32)
+        immediately before the call and are never cast back to FP32 for the
+        kernel - FLA's chunk delta rule rejects float32 activations. The
+        carried state is the exception: it stays FP32 in (``initial_state``)
+        and out (``final_state``), per the block contract.
+
+        ``stateless=True`` omits ``initial_state``/``output_final_state``/
+        ``use_initial_state`` entirely: ``chunk_delta_rule(q, k, v, beta,
+        scale=1.0)`` (+ ``head_first=False`` when the op exposes it), matching
+        the bench arm. ``s`` is then ignored and the returned final state is
+        None.
         """
         op = self._fla_op
         if op is None:
             raise RuntimeError("no FLA kernel resolved")
-        qf = q.transpose(1, 2).contiguous()
-        kf = k.transpose(1, 2).contiguous()
-        vf = v.transpose(1, 2).contiguous()
-        bf = beta.transpose(1, 2).contiguous()
-        kwargs = {"scale": 1.0, "initial_state": s, "output_final_state": True}
+        t = _require_torch()
+        dtype = self._resolve_activation_dtype(
+            activation_dtype, q.device, input_dtype=q.dtype
+        )
+        qf = q.transpose(1, 2).to(dtype).contiguous()
+        kf = k.transpose(1, 2).to(dtype).contiguous()
+        vf = v.transpose(1, 2).to(dtype).contiguous()
+        bf = beta.transpose(1, 2).to(dtype).contiguous()
+
+        kwargs = {"scale": 1.0}
+        if not stateless:
+            if s is None:
+                raise RuntimeError("stateful FLA call without a carried state")
+            # The state is FP32 by contract even when the activations are half.
+            kwargs["initial_state"] = s.float()
+            kwargs["output_final_state"] = True
         try:
             params = inspect.signature(op).parameters
         except (TypeError, ValueError):  # opaque callable: keep the documented kwargs
             params = {}
         if "head_first" in params:  # pin the [B, T, H, D] layout explicitly
             kwargs["head_first"] = False
-        if "use_initial_state" in params:  # never let the carried state be ignored
+        if not stateless and "use_initial_state" in params:
+            # never let the carried state be ignored
             kwargs["use_initial_state"] = True
-        out, final_state = op(qf, kf, vf, bf, **kwargs)
-        if final_state is None:
-            raise RuntimeError("FLA returned no final state (output_final_state=True)")
+
+        result = op(qf, kf, vf, bf, **kwargs)
+        out, final_state = result if isinstance(result, tuple) else (result, None)
         out = out.transpose(1, 2).float()
-        final_state = final_state.float()
-        expected = (q.shape[0], self.n_heads, self.head_dim, self.head_dim)
         if tuple(out.shape) != tuple(q.shape):
             raise RuntimeError(
                 f"FLA output shape {tuple(out.shape)} != expected {tuple(q.shape)}"
             )
+        if stateless:
+            return out, None
+        if final_state is None:
+            raise RuntimeError("FLA returned no final state (output_final_state=True)")
+        final_state = final_state.float()
+        expected = (q.shape[0], self.n_heads, self.head_dim, self.head_dim)
         if tuple(final_state.shape) != expected:
             raise RuntimeError(
                 f"FLA state shape {tuple(final_state.shape)} != expected {expected}"
