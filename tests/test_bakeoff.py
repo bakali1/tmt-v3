@@ -358,6 +358,108 @@ def test_run_bakeoff_records_dtype_aware_parity(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# TMT0 parity contract: within-layer gates, end-to-end is priced
+# (LOCKED 2026-12-17; unified plan §4.4 / F7)
+# ---------------------------------------------------------------------------
+def _tmt0_entry(within_layer: float, end_to_end: float = 0.19) -> dict:
+    """Normalized TMT0 entry: bpb + MX150 fields present, split parity."""
+    raw = _raw(
+        "tmt0",
+        1.20,
+        parity={
+            "trace_vs_bptt": {
+                "within_layer": within_layer,
+                "end_to_end": end_to_end,
+            }
+        },
+    )
+    return bakeoff.normalize_metrics(raw, "tmt0")
+
+
+def test_tmt0_priced_end_to_end_does_not_disqualify():
+    """within-layer 2e-7 is the gate; end-to-end 0.19 is priced, not a failure."""
+    entry = _tmt0_entry(within_layer=2e-7, end_to_end=0.19)
+    parity = entry["parity"]
+    assert parity["pass"] is True
+    assert parity["status"] == "MEASURED"  # the tool's PASS verdict
+    assert bakeoff._fmt_parity(entry) == "pass"
+    within = parity["checks"]["trace_vs_bptt_within_layer"]
+    assert within["gated"] is True
+    assert within["tol"] == pytest.approx(1e-4)
+    priced = parity["checks"]["trace_vs_bptt_end_to_end"]
+    assert priced["priced"] is True
+    assert priced["gated"] is False
+    assert priced["pass"] is None
+    assert priced["tol"] is None
+    assert priced["value"] == pytest.approx(0.19)
+    assert bakeoff.arm_eligibility(entry)["eligible"] is True
+
+
+def test_tmt0_within_layer_failure_still_disqualifies():
+    """within-layer 1e-3 > the fp32 1e-4 gate: parity FAIL, arm ineligible."""
+    entry = _tmt0_entry(within_layer=1e-3, end_to_end=0.19)
+    parity = entry["parity"]
+    assert parity["status"] == "FAIL"
+    assert parity["pass"] is False
+    eligibility = bakeoff.arm_eligibility(entry)
+    assert eligibility["eligible"] is False
+    assert any("parity FAIL" in reason for reason in eligibility["reasons"])
+    assert any(
+        "trace_vs_bptt_within_layer" in reason for reason in eligibility["reasons"]
+    )
+    # the priced number is still recorded
+    assert parity["checks"]["trace_vs_bptt_end_to_end"]["value"] == pytest.approx(0.19)
+
+
+def test_delta_parity_failure_still_disqualifies():
+    """The delta gate is unchanged by pricing: a wrong chunkwise fails."""
+    entry = bakeoff.normalize_metrics(
+        _raw("hybrid", 1.10, parity={"chunkwise_vs_sequential": 1e-2}), "hybrid"
+    )
+    assert entry["parity"]["status"] == "FAIL"
+    assert entry["parity"]["pass"] is False
+    assert bakeoff.arm_eligibility(entry)["eligible"] is False
+
+
+def test_artifact_records_the_priced_end_to_end(monkeypatch, tmp_path):
+    """The artefact (JSON + table) keeps the priced number visible."""
+    _install_fake(
+        monkeypatch,
+        {
+            "window": _raw("window", 1.30),
+            "hybrid": _raw("hybrid", 1.10),
+            "tmt0": _raw(
+                "tmt0",
+                1.20,
+                parity={
+                    "trace_vs_bptt": {"within_layer": 2e-7, "end_to_end": 0.19}
+                },
+            ),
+        },
+    )
+    out = tmp_path / "bakeoff.json"
+    artifact = bakeoff.run_bakeoff(_settings(out=out, write=True))
+    loaded = json.loads(out.read_text(encoding="utf-8"))
+
+    tmt0 = artifact["screening"]["arms"]["tmt0"]
+    assert tmt0["parity_pass"] is True
+    assert "tmt0" in artifact["decision"]["eligible"]
+    priced = tmt0["parity"]["checks"]["trace_vs_bptt_end_to_end"]
+    assert priced["priced"] is True
+    assert priced["gated"] is False
+    assert priced["value"] == pytest.approx(0.19)
+    # the JSON artefact keeps it too
+    json_priced = loaded["screening"]["arms"]["tmt0"]["parity"]["checks"][
+        "trace_vs_bptt_end_to_end"
+    ]
+    assert json_priced["priced"] is True
+    assert json_priced["gated"] is False
+    assert json_priced["value"] == pytest.approx(0.19)
+    # ... and the printed table, not hidden
+    assert "trace_vs_bptt_end_to_end=0.19" in bakeoff.format_table(artifact)
+
+
+# ---------------------------------------------------------------------------
 # throughput guard
 # ---------------------------------------------------------------------------
 def test_throughput_guard_caps_slow_arm_c(monkeypatch):

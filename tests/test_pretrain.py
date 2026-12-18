@@ -411,6 +411,10 @@ PARITY_KINDS = {
     },
 }
 
+#: Checks recorded as PRICED (measured, no tol/pass, never gated) - LOCKED
+#: 2026-12-17: within-layer is the gate, end-to-end is priced.
+PARITY_PRICED = {"tmt0": {"trace_vs_bptt_end_to_end"}}
+
 
 @requires_torch
 def test_every_arm_reports_its_parity_checks(tmp_path, hub_dir):
@@ -420,6 +424,7 @@ def test_every_arm_reports_its_parity_checks(tmp_path, hub_dir):
             tiny_cfg(tmp_path, arm=arm, out_dir=str(tmp_path / arm)), DATA
         )
         parity = metrics["parity"]
+        priced = PARITY_PRICED.get(arm, set())
         assert set(parity) == set(expected), arm
         for name, kind in expected.items():
             entry = parity[name]
@@ -434,21 +439,44 @@ def test_every_arm_reports_its_parity_checks(tmp_path, hub_dir):
                 assert metrics["parity_pass"] is None
                 assert metrics["parity_tol"] == {}
                 continue
-            assert entry["tol"] == 1e-4  # fp32
             assert isinstance(entry["value"], float) and math.isfinite(entry["value"])
+            if name in priced:
+                # PRICED: the value is recorded, but it has no tol and no
+                # pass/fail - it is a cost, not a correctness gate.
+                assert entry["gated"] is False
+                assert entry["pass"] is None
+                assert "tol" not in entry
+                assert name not in metrics["parity_tol"]
+                continue
+            # GATED: dtype-aware tol, pass computed from it
+            assert entry["gated"] is True
+            assert entry["tol"] == 1e-4  # fp32
             assert entry["pass"] == (entry["value"] <= entry["tol"])
             assert metrics["parity_tol"][name] == entry["tol"]
 
-        outcomes = [entry["pass"] for entry in parity.values()]
-        expected_pass = None if any(o is None for o in outcomes) else all(outcomes)
+        # parity_pass is computed over GATED checks only: the priced entry
+        # never flips it to false, and never turns it into None either.
+        gated_outcomes = [
+            entry["pass"] for entry in parity.values() if entry.get("gated", True)
+        ]
+        expected_pass = (
+            None if any(o is None for o in gated_outcomes) else all(gated_outcomes)
+        )
         assert metrics["parity_pass"] == expected_pass, arm
+        if arm == "tmt0":
+            assert metrics["parity_pass"] is True  # within-layer passes on the probe
+            assert parity["trace_vs_bptt_end_to_end"]["pass"] is None
 
     # TMT0 split (F7): within-layer exactness is gated and passes; the
-    # cross-layer gap is reported as a larger, separate number - not hidden.
+    # cross-layer gap is reported as a larger, separate number - not hidden,
+    # and priced (no tol, no pass/fail).
     tmt0 = pretrain.train_arm(
         tiny_cfg(tmp_path, arm="tmt0", out_dir=str(tmp_path / "tmt0_split")), DATA
     )["parity"]
     assert tmt0["trace_vs_bptt_within_layer"]["pass"] is True
+    assert tmt0["trace_vs_bptt_end_to_end"]["gated"] is False
+    assert tmt0["trace_vs_bptt_end_to_end"]["pass"] is None
+    assert "tol" not in tmt0["trace_vs_bptt_end_to_end"]
     assert (
         tmt0["trace_vs_bptt_end_to_end"]["value"]
         > tmt0["trace_vs_bptt_within_layer"]["value"]
@@ -496,6 +524,19 @@ def test_parity_tolerance_is_dtype_aware(tmp_path, hub_dir):
     model = pretrain.ArmModel(cfg)
     report = pretrain._parity_report(model, cfg, torch.device("cpu"), use_amp=False)
     assert report["chunkwise_vs_sequential"]["tol"] == 1e-3
+
+    # TMT0: dtype-awareness applies to the GATED within-layer check only; the
+    # priced end-to-end entry never carries a tol (half precision included).
+    cfg = tiny_cfg(
+        tmp_path, arm="tmt0", precision="fp16-amp", out_dir=str(tmp_path / "fp16_tmt0")
+    )
+    model = pretrain.ArmModel(cfg)
+    report = pretrain._parity_report(model, cfg, torch.device("cpu"), use_amp=False)
+    assert report["trace_vs_bptt_within_layer"]["tol"] == 1e-3
+    priced = report["trace_vs_bptt_end_to_end"]
+    assert priced["gated"] is False
+    assert priced["pass"] is None
+    assert "tol" not in priced
 
 
 @requires_torch

@@ -34,7 +34,11 @@ Metric contract (what this runner reads from ``train_arm``'s returned dict)
     parity                          per-check relative error, e.g.
                                     {"chunkwise_vs_sequential": 3e-5} (delta)
                                     {"trace_vs_bptt": {"within_layer": ..,
-                                     "end_to_end": ..}} (TMT0)
+                                     "end_to_end": ..}} (TMT0).
+                                    Gated checks (within-layer, delta) pass/fail
+                                    against a tolerance and gate eligibility;
+                                    PRICED checks (TMT0 end-to-end, F7) are kept
+                                    visible with no tol/pass and never gate.
     parity_tol                      optional tolerance override (scalar or per
                                     check); without one the tolerance is
                                     dtype-aware: fp32 -> 1e-4, fp16/bfloat16 ->
@@ -190,6 +194,15 @@ PARITY_CONTRACTS = {
     "window": (),
     "hybrid": ("chunkwise_vs_sequential",),
     "tmt0": ("trace_vs_bptt_within_layer", "trace_vs_bptt_end_to_end"),
+}
+
+#: §4.4 PRICED checks per arm (LOCKED 2026-12-17, F7): measured and recorded
+#: in every artefact, but never gated - no tolerance, no pass/fail, and never a
+#: reason to disqualify an arm. Within-layer exactness stays the gate.
+PARITY_PRICED = {
+    "window": (),
+    "hybrid": (),
+    "tmt0": ("trace_vs_bptt_end_to_end",),
 }
 
 #: The MX150 host (same convention as tools/check_embedder.py).
@@ -550,6 +563,35 @@ def _parity_values(raw_parity: dict | None) -> dict:
     return values
 
 
+def _parity_number(value) -> float | None:
+    """Numeric relative error from a numeric value or a modelled parity entry."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        raw_value = value.get("value")
+        return None if raw_value is None else float(raw_value)
+    return float(value)
+
+
+def _declares_priced(value) -> bool:
+    """True when a ``parity`` entry declares itself priced, not gated.
+
+    Priced shape (LOCKED 2026-12-17): ``gated: false`` / ``pass: None`` with
+    no ``tol`` and a measured ``value``. A legacy numeric value (or a gated
+    entry with a tol/pass) is not priced; pricing is per contract below too.
+    """
+    if not isinstance(value, dict):
+        return False
+    if value.get("gated") is False:
+        return True
+    return (
+        "value" in value
+        and value.get("value") is not None
+        and value.get("pass", None) is None
+        and "tol" not in value
+    )
+
+
 def _check_tol(parity_tol, name: str, default: float) -> float:
     value = _explicit_tol(parity_tol, name)
     return float(default if value is None else value)
@@ -615,13 +657,20 @@ def normalize_parity(
     """§4.4 parity block for one arm: every contracted check, pass/fail/PENDING.
 
     Window attention has no §4.4 parity contract (NOT_APPLICABLE). A contracted
-    check that train_arm did not report is PENDING - never a pass.
+    GATED check that train_arm did not report is PENDING - never a pass.
 
-    Tolerance precedence per check (recorded as ``tol_source``):
+    PRICED checks (F7: the TMT0 end-to-end trace-vs-BPTT gap; ``gated: false``
+    in the report or listed in :data:`PARITY_PRICED`) are carried into the
+    artefact as ``{"value": ..., "priced": true, "gated": false}`` with no
+    tolerance and ``pass: None``. They are recorded for visibility and never
+    make the arm ineligible or flip ``parity_pass``; only gated checks gate.
+
+    Tolerance precedence per gated check (recorded as ``tol_source``):
     ``train_arm.parity_tol`` override > ``default_tol`` (the bake-off settings)
     > dtype-aware default (fp32 1e-4, fp16/bfloat16 1e-3).
     """
     contract = PARITY_CONTRACTS.get(arm, ())
+    priced_contract = set(PARITY_PRICED.get(arm, ()))
     arm_dtype_name, dtype_source = arm_dtype(raw, fallback=dtype)
     dtype_default = parity_tolerance(arm_dtype_name)
     if not contract:
@@ -639,20 +688,41 @@ def normalize_parity(
     checks: dict[str, dict] = {}
     for name in contract:
         value = values.get(name)
+        number = _parity_number(value)
+        if name in priced_contract or _declares_priced(value):
+            measured = number is not None
+            checks[name] = {
+                "status": "MEASURED" if measured else "PENDING",
+                "value": number,
+                "priced": True,
+                "gated": False,
+                "tol": None,
+                "tol_source": "priced metric (no tolerance; not gated)",
+                "pass": None,
+                "reason": (
+                    None
+                    if measured
+                    else "train_arm did not report this priced parity check"
+                ),
+            }
+            continue
         tol, tol_source = _resolve_tol(
             tol_raw, name, default_tol, dtype_default, arm_dtype_name
         )
         checks[name] = {
-            "status": "MEASURED" if value is not None else "PENDING",
-            "value": None if value is None else float(value),
+            "status": "MEASURED" if number is not None else "PENDING",
+            "value": number,
+            "priced": False,
+            "gated": True,
             "tol": tol,
             "tol_source": tol_source,
-            "pass": None if value is None else bool(float(value) <= tol),
-            "reason": None if value is not None else "train_arm did not report this parity check",
+            "pass": None if number is None else bool(number <= tol),
+            "reason": None if number is not None else "train_arm did not report this parity check",
         }
-    if any(check["status"] == "PENDING" for check in checks.values()):
+    gated = [check for check in checks.values() if check["gated"]]
+    if any(check["status"] == "PENDING" for check in gated):
         status, passed = "PENDING", None
-    elif all(check["pass"] for check in checks.values()):
+    elif all(check["pass"] for check in gated):
         status, passed = "MEASURED", True
     else:
         status, passed = "FAIL", False
@@ -919,10 +989,12 @@ def arm_eligibility(
         reasons.append("parity PENDING")
         pending = True
     elif parity["status"] == "FAIL":
+        # Only GATED checks can fail; priced checks carry pass=None and stay
+        # visible in the artefact without ever making an arm ineligible.
         failed = ", ".join(
             f"{name}={check['value']:.3g}>{check['tol']:g}"
             for name, check in parity["checks"].items()
-            if check["pass"] is False
+            if check.get("gated", True) and check["pass"] is False
         )
         reasons.append(f"parity FAIL ({failed})")
     # NOT_APPLICABLE (window attention) is not a failure: nothing is contracted.
@@ -1703,13 +1775,32 @@ def _fmt_parity(entry: dict) -> str:
     return "pass"
 
 
+def _fmt_priced_parity(entry: dict) -> str:
+    """Priced §4.4 checks (visible in the table: priced is not hidden)."""
+    checks = entry.get("parity", {}).get("checks", {})
+    priced = [
+        (name, check)
+        for name, check in checks.items()
+        if check.get("priced") and not check.get("gated", True)
+    ]
+    if not priced:
+        return "-"
+    parts = []
+    for name, check in priced:
+        if check.get("value") is None:
+            parts.append(f"{name}=PENDING")
+        else:
+            parts.append(f"{name}={float(check['value']):.4g}")
+    return " ".join(parts)
+
+
 def format_table(artifact: dict) -> str:
     """Compact one-line-per-arm table of the screening run."""
     entries = artifact["screening"]["arms"]
     constraints = artifact["decision"]["constraints"]
     header = (
         f"{'arm':<7} {'lbl':<4} {'tokens':>8} {'bpb':>9} {'se':>8} {'train':>10} "
-        f"{'inf':>8} {'p99':>8} {'vram':>8}  {'parity':<7} eligible"
+        f"{'inf':>8} {'p99':>8} {'vram':>8}  {'parity':<7} eligible  priced (not gated)"
     )
     lines = [header]
     for arm, entry in entries.items():
@@ -1728,7 +1819,8 @@ def format_table(artifact: dict) -> str:
             f"{_fmt_metric(entry['bpb_se'], 4):>8} {_fmt_metric(entry['train_tok_s'], 0):>10} "
             f"{_fmt_metric(entry['inference_tok_s'], 1):>8} "
             f"{_fmt_metric(entry['inference_p99_ms'], 1):>8} "
-            f"{_fmt_metric(entry['vram_mb'], 0):>8}  {_fmt_parity(entry):<7} {eligible}"
+            f"{_fmt_metric(entry['vram_mb'], 0):>8}  {_fmt_parity(entry):<7} {eligible:<8} "
+            f"{_fmt_priced_parity(entry)}"
         )
     return "\n".join(lines)
 

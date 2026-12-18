@@ -46,11 +46,17 @@ against the REAL blocks it assembled (never fakes):
   ``{"kind": "window", "pass": None, "reason": "n/a - no recurrent parity contract"}``,
   never omitted.
 
-Every check is one ``parity`` entry ``{kind, value, tol, pass}``, with a
-per-check ``parity_tol``; a failed check makes ``parity_pass`` false (the
-bake-off runner then rejects the arm's eligibility). Tolerances are
+A GATED check is one ``parity`` entry ``{kind, value, tol, gated: true, pass}``,
+with a per-check ``parity_tol``; a failed gated check makes ``parity_pass``
+false (the bake-off runner then rejects the arm's eligibility). Tolerances are
 dtype-aware: 1e-4 for fp32 and 1e-3 for fp16/bfloat16 - the same rule as
 ``tools/bench_kernel.py`` and ``tools/run_bakeoff.py``.
+
+A PRICED check is ``{kind, value, gated: false, pass: None}`` with NO ``tol``:
+the number is measured and recorded in every artefact, but it has no pass/fail
+and never flips ``parity_pass`` (LOCKED 2026-12-17: within-layer is the gate,
+end-to-end is priced). ``tmt0_trace_end_to_end`` is priced: the cross-layer
+feedback gap of F7 is a cost, not a correctness gate.
 
 Precision comes from :attr:`PretrainConfig.precision`: ``fp32`` everywhere, or
 ``fp16-amp`` (CUDA only) = autocast FP16 forward/backward + GradScaler while the
@@ -161,17 +167,40 @@ class ParityEntry(dict):
         return float(self["value"])
 
 
-def _parity_entry(kind: str, value=None, tol=None, reason: str | None = None) -> ParityEntry:
-    """One parity entry; ``pass`` is computed from value/tol, never supplied."""
+def _parity_entry(
+    kind: str,
+    value=None,
+    tol=None,
+    reason: str | None = None,
+    *,
+    gated: bool = True,
+) -> ParityEntry:
+    """One gated parity entry; ``pass`` is computed from value/tol, never supplied.
+
+    ``gated=False`` records a PRICED metric instead: the value is kept, the
+    entry carries no ``tol`` and ``pass`` stays ``None`` (no pass/fail - the
+    locked §4.4/F7 split). A priced entry never contributes to ``parity_pass``.
+    """
     if value is None:
         return ParityEntry(
             {"kind": kind, "pass": None, "reason": reason or "not measured"}
+        )
+    if not gated:
+        return ParityEntry(
+            {
+                "kind": kind,
+                "value": float(value),
+                "gated": False,
+                "pass": None,
+                "reason": reason or "priced metric: measured and recorded, no pass/fail",
+            }
         )
     return ParityEntry(
         {
             "kind": kind,
             "value": float(value),
             "tol": float(tol),
+            "gated": True,
             "pass": bool(float(value) <= float(tol)),
         }
     )
@@ -236,12 +265,13 @@ def _tmt0_within_layer(blocks, x, readout, tol: float) -> ParityEntry:
     return _parity_entry("tmt0_trace_within_layer", worst, tol)
 
 
-def _tmt0_end_to_end(blocks, x, readout, tol: float) -> ParityEntry:
+def _tmt0_end_to_end(blocks, x, readout) -> ParityEntry:
     """Trace-based vs BPTT decay gradients through the whole block stack.
 
     Each block's trace receives the trace-based ``dL/dx`` of the block after
     it, so the cross-layer feedback chain is lost - the F7 gap, measured here
-    (worst block) instead of hidden.
+    (worst block) instead of hidden. PRICED: it is a cost of the substrate, not
+    a correctness gate, so it has no tolerance and no pass/fail.
     """
     hidden = x
     for block in blocks:
@@ -262,7 +292,7 @@ def _tmt0_end_to_end(blocks, x, readout, tol: float) -> ParityEntry:
         incoming = result["x"]
 
     worst = max(_rel_err(a, b) for a, b in zip(got, exact))
-    return _parity_entry("tmt0_trace_end_to_end", worst, tol)
+    return _parity_entry("tmt0_trace_end_to_end", worst, gated=False)
 
 
 def _parity_report(model, cfg: PretrainConfig, device, use_amp: bool) -> dict:
@@ -270,7 +300,9 @@ def _parity_report(model, cfg: PretrainConfig, device, use_amp: bool) -> dict:
 
     Runs against the REAL blocks in ``model`` on the fixed probe batch. The
     window arm has no recurrent parity contract: it records the n/a entry
-    (pass None + reason) instead of omitting the field.
+    (pass None + reason) instead of omitting the field. TMT0 records its
+    within-layer exactness as a GATED check (dtype-aware tol) and the
+    cross-layer end-to-end gap as a PRICED one (value, no tol, pass None).
     """
     tol = parity_tolerance(cfg.precision)
     x, readout = _parity_probe(cfg, device)
@@ -286,7 +318,7 @@ def _parity_report(model, cfg: PretrainConfig, device, use_amp: bool) -> dict:
                 tmt0_blocks, x, readout, tol
             )
             checks["trace_vs_bptt_end_to_end"] = _tmt0_end_to_end(
-                tmt0_blocks, x, readout, tol
+                tmt0_blocks, x, readout
             )
         if not checks:
             checks["window"] = _parity_entry(
@@ -653,13 +685,16 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
 
     # -- §4.4 parity contracts on the assembled blocks ----------------------
     # A fixed probe batch, the real blocks, dtype-aware tolerances. A failed
-    # check is reported (parity_pass false), never swallowed - the bake-off
-    # runner rejects the arm's eligibility on it.
+    # GATED check is reported (parity_pass false), never swallowed - the
+    # bake-off runner rejects the arm's eligibility on it. PRICED checks
+    # (gated False: the TMT0 end-to-end gap) are recorded but never gate.
     parity = _parity_report(model, cfg, device, use_amp)
-    parity_outcomes = [entry.get("pass") for entry in parity.values()]
+    gated_outcomes = [
+        entry.get("pass") for entry in parity.values() if entry.get("gated", True)
+    ]
     parity_pass = (
-        None if any(outcome is None for outcome in parity_outcomes)
-        else all(parity_outcomes)
+        None if any(outcome is None for outcome in gated_outcomes)
+        else all(gated_outcomes)
     )
     parity_tol = {
         name: entry["tol"] for name, entry in parity.items() if "tol" in entry
