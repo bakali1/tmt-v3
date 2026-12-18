@@ -199,3 +199,47 @@ nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader && PYTHONPATH=<t4-
 - **Single-reference tie comparison is intentional.** The tie band is evaluated
   against `best_arm` only (the incumbent best-bpb arm), not all pairs; this is
   the locked contract, not a bug.
+
+### Addendum 2026-12-18 (Phase 2 closeout): substrate LOCKED - window (Arm A, 8/80)
+
+- **Phase 2 bake-off verdict: LOCKED, winner `window` (Arm A, `n_heads=8`,
+  `head_dim=80`).** `results/bakeoff.json` has `decision_status: LOCKED` with
+  `decision.status: DECIDED` and `winner: window`; screening bpb 1.8167 +/-
+  0.0075 over 2441 steps = 19,996,672 tokens, and the seed-2 rerun confirmed:
+  bpb 1.8154, delta 0.00137 within the tolerance 0.02123 (2x combined SE),
+  `seed2_rerun_injected: window`. This confirms the Phase-0 flip: the windowed
+  transformer at 8 heads x 80 is the Phase 3 substrate. The status line at the
+  top of this ADR is left as written (append-only); this addendum records the
+  gate outcome.
+- **Decision provenance.** The artefact's `provenance.git_sha` is null
+  (`git_sha_available: false`) because it was produced from a plain staged
+  checkout with no commit history; identity is bridged by the staged tree hash
+  `0a623365a7764d3b45606f852c6bd0444131932a` equalling the local `332c70f` tree
+  (HEAD `332c70f8a40b773451bc8c3787104534e996c6b6`). CU: 63.28 -> 58.36 =
+  4.92 CU across C1+C2 (including 1.76 CU for an externally-lost VM run and
+  0.08 CU warmup); Active assignments 0, VM stopped.
+- **Runner-up hybrid (Arm B, 10/64) priced honestly.** bpb 1.8334 +/- 0.0077 vs
+  window 1.8167: gap 0.0166 bpb = 1.55 sigma against the 1x combined SE 0.01076
+  (`within_combined_se: false`). Hybrid ran the compiled FLA Triton chunkwise
+  delta kernel on the T4 (`delta_kernel: requested=fla, used=fla, reason:
+  null`; chunkwise-vs-sequential parity 6.84e-4 within the 1e-3 tolerance).
+  FLA 0.6.2 / Triton 3.8.0 come from the C1 prose, not from the bake-off JSON.
+- **MX150 floor injected, not pending.** `results/bakeoff_mx150_post_wc18_cached.json`
+  (sha256 `c528b679...`) puts all three arms above the floor
+  (`fallback_hybrid_accepted: true`: rima lacks `fla`, so hybrid used the
+  explicit recorded reference fallback); window 78.49 tok/s / p99 33.37 ms.
+- **tmt0 was capped by a probe-metric bug, not by `--cap-ratio`.** `probe_arm`
+  (tools/run_bakeoff.py:1096) reads `raw.get("train_tok_s")` while `train_arm`
+  emits `tok_per_s` (src/tmt3/train/pretrain.py:1063); the alias map at
+  run_bakeoff.py:267 is only used by `normalize_metrics`, so the probe fell back
+  to tokens/wall_s over the whole arm run (including eval/checkpoint/startup):
+  probe 67.35 tok/s vs train 976.18 tok/s (14.5x). The guard truncated tmt0 at
+  280/2441 steps (2,293,760/19,996,672 tokens = 0.49 epochs) with cap 34,076.9 s
+  = 3x hybrid's 11,359.0 s probe projection. tmt0 is therefore wall-clock-cap
+  truncated, not a full-token quality verdict. The fix belongs in `probe_arm`
+  (not applied in this audit).
+- **Phase 3 substrate + mandatory prerequisites.** Window (8/80) is the Phase 3
+  substrate. Before any Phase 3 Colab spend: configure/verify checkpoint-hub
+  sync to `bakali1/tmt3-check-points` with `--sync` (`TMT_HUB_REMOTE`
+  checked/set) and stage the repo via `git bundle`. Phase 3 has NOT started;
+  Track 4M remains PAUSED.
