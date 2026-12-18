@@ -635,6 +635,9 @@ if torch is not None:
             n_heads = int(cfg.extras.get("n_heads", 8))
             #: Requested delta chunkwise kernel (extras['delta_kernel']).
             self.delta_kernel = str(cfg.extras.get("delta_kernel", "reference"))
+            # Whether a requested FLA kernel may fall back to the reference
+            # path (extras['allow_fallback']; default True = recorded fallback).
+            allow_fallback = bool(cfg.extras.get("allow_fallback", True))
             self.kinds = _layer_kinds(cfg.arm, cfg.n_layers)
             self.frontend = FrontEnd(cfg.vocab, cfg.d_model)
             self.blocks = torch.nn.ModuleList()
@@ -652,6 +655,7 @@ if torch is not None:
                         n_heads=n_heads,
                         chunk=cfg.chunk,
                         kernel=self.delta_kernel,
+                        allow_fallback=allow_fallback,
                     )
                 elif kind == "window":
                     block = WindowAttention(
@@ -759,6 +763,10 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
     ``drain_at_exit``); when omitted and ``cfg.sync`` is set, the hook is
     opened for ``cfg.out_dir``. A FAILED drain at session end raises and the
     run stops.
+
+    The metrics artefact is written per arm to ``out_dir/metrics_<arm>.json``
+    (the same dict is also returned), so several arms can share one output
+    directory without overwriting each other's metrics.
     """
     if torch is None:
         raise RuntimeError(
@@ -978,7 +986,7 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
         },
         "parameter_role_defaults": list(model.role_defaults),
     }
-    (out_dir / "metrics.json").write_text(
+    (out_dir / f"metrics_{cfg.arm}.json").write_text(
         json.dumps(_strict_json(metrics), indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )

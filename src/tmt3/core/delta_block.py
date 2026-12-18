@@ -37,7 +37,9 @@ state"). The kernel needs CUDA and an importable ``fla``; when either is
 missing (or the kernel call raises) the block records the exact reason on
 ``kernel_fallback_reason`` (see :meth:`DeltaBlock.kernel_report`) and runs the
 reference path - a fallback is never silent, and the trainer reports it as
-``delta_kernel`` in its metrics.
+``delta_kernel`` in its metrics. ``allow_fallback=False`` (a strict Arm B run)
+turns both of those cases into a RuntimeError carrying the reason instead: a
+requested FLA kernel is then never silently replaced by the reference path.
 
 The real FLA-kernel parity check (kernel vs the sequential recurrence, on the
 real blocks) runs one-off on the T4 during bake-off setup and is recorded in
@@ -173,6 +175,9 @@ class DeltaBlock:
     and ``fla`` imports, otherwise it is ``"reference"`` and
     :attr:`kernel_fallback_reason` says why. A failing kernel call at run time
     flips the block back the same way - always with the reason recorded.
+    ``allow_fallback`` (default True) preserves that recorded-fallback
+    behaviour; with False the two cases raise a RuntimeError carrying the
+    reason instead, so a strict run can never silently use the reference path.
     """
 
     #: RoPE base frequency when positional rotation is enabled.
@@ -185,6 +190,7 @@ class DeltaBlock:
         chunk: int = 64,
         use_rope: bool = False,
         kernel: str = "reference",
+        allow_fallback: bool = True,
     ) -> None:
         t = _require_torch()
         if n_heads < 1:
@@ -209,10 +215,18 @@ class DeltaBlock:
         self.kernel_used: str | None = "reference"
         #: Why a requested kernel fell back to the reference path (None = no fallback).
         self.kernel_fallback_reason: str | None = None
+        #: Whether an unresolvable/failing FLA kernel may fall back to the
+        #: reference path (False = raise with the reason instead).
+        self.allow_fallback = bool(allow_fallback)
         self._fla_op = None
         if kernel == "fla":
             self._fla_op, reason = _load_fla_kernel()
             if self._fla_op is None:
+                if not self.allow_fallback:
+                    raise RuntimeError(
+                        "FLA kernel requested with allow_fallback=False but it "
+                        f"cannot run: {reason}"
+                    )
                 self.kernel_fallback_reason = reason
             else:
                 self.kernel_used = "fla"
@@ -354,7 +368,8 @@ class DeltaBlock:
 
         Dispatches on :attr:`kernel`: the pure-PyTorch reference (default) or
         the FLA Triton kernel. A requested kernel that cannot run falls back
-        to the reference with :attr:`kernel_fallback_reason` recorded.
+        to the reference with :attr:`kernel_fallback_reason` recorded - unless
+        ``allow_fallback=False``, which raises with the reason instead.
         """
         start = int(state.pos) if isinstance(state, DeltaState) else 0
         q, k, v, beta, gate = self._project(x)
@@ -367,6 +382,11 @@ class DeltaBlock:
                 try:
                     out, s = self._chunkwise_fla(q, k, v, beta, s)
                 except Exception as exc:  # recorded, never swallowed
+                    if not self.allow_fallback:
+                        raise RuntimeError(
+                            "FLA kernel call failed with allow_fallback=False: "
+                            f"{type(exc).__name__}: {exc}"
+                        ) from exc
                     self.kernel_used = "reference"
                     self.kernel_fallback_reason = (
                         f"FLA kernel call failed: {type(exc).__name__}: {exc}"

@@ -25,6 +25,7 @@ import pytest
 from tmt3.core import delta_block
 from tmt3.core.delta_block import DeltaBlock, DeltaState
 from tmt3.core.param_roles import ROLES, build_optimizer, tag_parameters
+from tmt3.train import pretrain
 from tmt3.train.pretrain import _block_role_map
 
 torch = delta_block.torch
@@ -328,6 +329,77 @@ def test_failed_fla_call_falls_back_with_the_error_recorded(monkeypatch):
     # the fallback is the real reference path: parity with the recurrence holds
     out_r, _ = block.recurrent(x)
     assert _rel_err(out, out_r) <= 1e-4
+
+
+@requires_torch
+def test_fla_request_without_fallback_raises_on_cpu():
+    if torch.cuda.is_available():
+        pytest.skip("a CUDA build would resolve fla instead of the CPU fallback")
+    with pytest.raises(RuntimeError, match="CUDA") as excinfo:
+        DeltaBlock(d_model=64, n_heads=4, chunk=8, kernel="fla", allow_fallback=False)
+    # the reason is carried in the error, not just recorded on a fallback block
+    assert "allow_fallback=False" in str(excinfo.value)
+
+
+@requires_torch
+@pytest.mark.parametrize("allow_fallback", [False, True])
+def test_failed_fla_call_respects_allow_fallback(monkeypatch, allow_fallback):
+    calls: list = []
+    _install_fake_fla(monkeypatch, calls, fail=RuntimeError("triton kernel unavailable"))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    block = DeltaBlock(
+        d_model=32, n_heads=2, chunk=8, kernel="fla", allow_fallback=allow_fallback
+    )
+    assert block.kernel_used == "fla"
+    torch.manual_seed(5)
+    x = torch.randn(2, 9, 32)
+
+    if allow_fallback:
+        out, _ = block.chunkwise(x)
+        assert calls  # the kernel was attempted
+        assert block.kernel_used == "reference"
+        assert "triton kernel unavailable" in block.kernel_fallback_reason
+        # the fallback is the real reference path
+        out_r, _ = block.recurrent(x)
+        assert _rel_err(out, out_r) <= 1e-4
+    else:
+        with pytest.raises(RuntimeError, match="triton kernel unavailable") as excinfo:
+            block.chunkwise(x)
+        assert calls  # the kernel was attempted before the raise
+        # no silent switch to the reference path, no recorded fallback
+        assert block.kernel_used == "fla"
+        assert block.kernel_fallback_reason is None
+        assert isinstance(excinfo.value.__cause__, RuntimeError)
+
+
+@requires_torch
+def test_arm_model_propagates_allow_fallback():
+    if torch.cuda.is_available():
+        pytest.skip("a CUDA build could resolve fla instead of the CPU fallback")
+    cfg = pretrain.PretrainConfig(
+        arm="hybrid",
+        d_model=32,
+        n_layers=1,  # first hybrid layer is a delta block
+        d_ff=64,
+        window=8,
+        chunk=8,
+        seq_len=8,
+        batch_size=1,
+        extras={"n_heads": 2, "delta_kernel": "fla", "allow_fallback": False},
+    )
+    with pytest.raises(RuntimeError, match="CUDA"):
+        pretrain.ArmModel(cfg)
+
+    # default allow_fallback=True keeps the recorded fallback behaviour
+    cfg.extras.pop("allow_fallback")
+    model = pretrain.ArmModel(cfg)
+    holder = model.blocks[0]
+    assert holder.kind == "delta"
+    report = holder.block.kernel_report()
+    assert report["requested"] == "fla"
+    assert report["used"] == "reference"
+    assert "CUDA" in report["reason"]
 
 
 @requires_torch

@@ -317,8 +317,28 @@ def test_three_step_smoke_train_writes_checkpoint_and_manifest(
     assert final.optimizer  # resumability: optimizer state is in the checkpoint
     assert any(name.endswith(".exp_avg") for name in final.optimizer)
 
-    saved = json.loads((tmp_path / "run" / "metrics.json").read_text())
+    saved = json.loads((tmp_path / "run" / "metrics_hybrid.json").read_text())
     assert saved["bpb"] == metrics["bpb"]
+
+
+@requires_torch
+def test_metrics_are_written_per_arm_and_never_overwritten(tmp_path, hub_dir, fakes):
+    out = tmp_path / "shared"
+    window = pretrain.train_arm(
+        tiny_cfg(tmp_path, arm="window", out_dir=str(out)), DATA
+    )
+    hybrid = pretrain.train_arm(
+        tiny_cfg(tmp_path, arm="hybrid", out_dir=str(out)), DATA
+    )
+
+    window_saved = json.loads((out / "metrics_window.json").read_text())
+    hybrid_saved = json.loads((out / "metrics_hybrid.json").read_text())
+    assert window_saved["arm"] == "window"
+    assert hybrid_saved["arm"] == "hybrid"
+    assert window_saved["bpb"] == window["bpb"]
+    assert hybrid_saved["bpb"] == hybrid["bpb"]
+    # the old shared filename is not used, so neither arm clobbers the other
+    assert not (out / "metrics.json").exists()
 
 
 @requires_torch
@@ -541,7 +561,7 @@ def test_nan_chunkwise_output_is_a_parity_fail_not_a_pass(
     assert metrics["parity_pass"] is False
     # the written metrics artefact stays strict JSON (no NaN/Infinity literals)
     saved = json.loads(
-        (tmp_path / "run" / "metrics.json").read_text(),
+        (tmp_path / "run" / "metrics_hybrid.json").read_text(),
         parse_constant=lambda constant: pytest.fail(f"non-strict JSON: {constant}"),
     )
     assert saved["parity"]["chunkwise_vs_sequential"]["value"] == "non-finite(inf)"
