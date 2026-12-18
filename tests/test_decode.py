@@ -293,7 +293,13 @@ def test_tmt0_state_carries_token_by_token():
         inputs = _layer_inputs(model, full)
         for index, (holder, layer) in enumerate(zip(model.blocks, state.layers)):
             _, full_state = holder.block.forward(inputs[index])
-            assert torch.allclose(layer.s, full_state.s, atol=1e-6, rtol=0)
+            # The block's own recurrence is bitwise exact for identical inputs.
+            # The gap comes from the shared MLP/RMSNorm GEMMs rounding
+            # differently on [B,T,D] vs token-by-token [B,1,D] inputs (~5e-7),
+            # accumulated into the state: ~1 FP32 ULP at |s| ~ 17 (measured
+            # worst 1.9e-6 over 100 draws). 1e-5 is ~5 ULP of headroom, while a
+            # mis-carried state is off by O(1), not by an ULP.
+            assert torch.allclose(layer.s, full_state.s, atol=1e-5, rtol=0)
 
 
 # ---------------------------------------------------------------------------

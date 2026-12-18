@@ -5,6 +5,8 @@ Covers what the arm exists for:
 - prev-layer input: the state consumes the block's input - the previous
   layer's output - so layer 2 is not a function of the raw input only
   (unified plan §1.1);
+- residual contract: the block returns the readout delta only; the caller
+  (ArmModel/decode) owns the single residual, like the window/delta blocks;
 - log-spaced multi-timescale decay init (F2), ratios asserted;
 - decay logits tagged wd-exempt via the param-role taxonomy (F3);
 - FP32 readout under AMP autocast: no per-timestep FP16 weight casts are
@@ -161,6 +163,34 @@ def test_state_carry_matches_full_sequence():
     state = block.init_state(2)
     assert state.s.shape == (2, 8)
     assert int(torch.count_nonzero(state.s)) == 0
+
+
+# ---------------------------------------------------------------------------
+# residual contract: the block returns the readout delta, the caller adds x
+# ---------------------------------------------------------------------------
+@requires_torch
+def test_forward_returns_the_readout_delta_not_a_residual():
+    """ArmModel/decode own the residual: the block must not add x a second time.
+
+    With a zeroed readout weight the readout is exactly zero, so a block that
+    returned ``x + readout`` would still pass ``x`` through - the double
+    residual. A delta-only block returns zeros. The state still integrates x,
+    so this is the residual that changed, not the recurrence.
+    """
+    torch = TORCH
+    torch.manual_seed(0)
+    block = TMT0Block(d_model=8, halflives=(1, 8))
+    x = torch.randn(2, 5, 8)
+    with torch.no_grad():
+        block.W.zero_()
+        out, state = block.forward(x)
+        traced = block.trace(x)
+    zeros = torch.zeros_like(out)
+    assert torch.equal(out, zeros)
+    assert torch.equal(traced.out, zeros)
+    # the state did consume x: this is not an all-zero block
+    assert int(torch.count_nonzero(state.s)) > 0
+    assert torch.equal(state.s, traced.new_state.s)
 
 
 # ---------------------------------------------------------------------------

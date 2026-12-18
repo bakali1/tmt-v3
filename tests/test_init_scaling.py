@@ -112,6 +112,24 @@ def test_step0_ce_is_near_random_entropy(arm):
 
 
 @requires_torch
+def test_tmt0_step0_logits_are_not_inflated_by_a_double_residual():
+    """TMT0 returns a delta: ArmModel applies its residual exactly once.
+
+    With the block's internal residual added on top of ArmModel's, the
+    residual stream is dominated by ``norm(x)``: step-0 logit max ~6.3
+    (``~= 640 * 0.01``, the tied-row alignment) and CE ~6.35 instead of the
+    ~5.55 the other arms show. One residual puts tmt0 in the same band.
+    """
+    model = _model("tmt0")
+    ids = _ids()
+    with torch.no_grad():
+        logits = model(ids)
+    assert float(logits.abs().max()) < 2.0
+    ce = _ce(logits, ids)
+    assert abs(ce - math.log(VOCAB)) < 0.5, ce
+
+
+@requires_torch
 @pytest.mark.parametrize("arm", ARMS)
 def test_step0_ce_under_fp16_autocast(arm):
     """The AMP forward keeps O(1) logits and a near-random CE on every arm."""

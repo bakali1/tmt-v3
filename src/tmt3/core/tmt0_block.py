@@ -12,11 +12,18 @@ One fixed-TMT0 (recurrent trace unit) layer, ported from the fork's RTU:
                                             input x -- the PREVIOUS layer's
                                             output -- not a shared raw
                                             embedding (unified plan §1.1)
-    out_t   = x_t + silu(LN(s_t) W^T)        residual readout
+    out_t   = silu(LN(s_t) W^T)              readout delta; the caller owns the
+                                            residual (x + out_t)
 
 The readout is the fork's (LayerNorm + linear + SiLU), kept faithful on purpose:
 this arm is the fork's mechanism with the §1.1 wiring fix, so the bake-off
-compares like with like.
+compares like with like. The fork's layer returns ``x_in + y``; here the
+residual lives in the ArmModel/decode sandwich (``x = x + block(norm(x))``),
+exactly like the window and delta blocks, so the arm still applies it once.
+Returning it from this block as well would add the normalized input to the
+residual stream a second time (``x + norm(x) + y``) - not the fork's
+``x_in + y``, and it inflates the stream at init (step-0 CE 6.35 vs ~5.58 for
+the other arms).
 
 Decay init (F2): half-lives are log-spaced from the smallest to the largest
 entry of ``halflives`` across ``d_model`` dims (a geometric grid), then mapped
@@ -238,11 +245,14 @@ class TraceResult:
 # the block
 # ---------------------------------------------------------------------------
 class TMT0Block:
-    """One fixed-TMT0 layer: ``s_t = a*s_{t-1} + x_t``, ``out = x + silu(LN(s) W^T)``.
+    """One fixed-TMT0 layer: ``s_t = a*s_{t-1} + x_t``, ``out = silu(LN(s) W^T)``.
 
-    ``x`` is the previous layer's output (unified plan §1.1); ``a = sigmoid(decay)``
-    is per-dimension and log-spaced at init (F2). See the module docstring for
-    the trace contract and the parameter-role tags.
+    The readout is the sublayer delta: the caller (``ArmModel``/``decode``)
+    owns the single residual ``x + out``, the same convention as the window
+    and delta blocks. ``x`` is the previous layer's output (unified plan
+    §1.1); ``a = sigmoid(decay)`` is per-dimension and log-spaced at init (F2).
+    See the module docstring for the trace contract and the parameter-role
+    tags.
     """
 
     #: parameter name -> role in the §4.4 taxonomy (F3).
@@ -391,7 +401,7 @@ class TMT0Block:
         for t in range(x3.shape[1]):
             xt = x3[:, t]
             s = s * a + xt.to(compute)
-            outs.append(xt + self._readout(s, W, ln_g, ln_b).to(xt.dtype))
+            outs.append(self._readout(s, W, ln_g, ln_b).to(xt.dtype))
         out = torch.stack(outs, dim=1)
         return (out.squeeze(1) if squeeze else out), TMT0State(s)
 
@@ -417,7 +427,7 @@ class TMT0Block:
             prev = s.detach()
             s = prev * a + xt.to(compute)
             dt = a * dt + a * (1.0 - a) * prev
-            outs.append(xt + self._readout(s, W, ln_g, ln_b).to(xt.dtype))
+            outs.append(self._readout(s, W, ln_g, ln_b).to(xt.dtype))
             states.append(s)
             dts.append(dt.detach())
         out3 = torch.stack(outs, dim=1)
