@@ -171,3 +171,31 @@ nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader && PYTHONPATH=<t4-
   `ArmModel.forward` over the growing ids, max abs <= 1e-4 (fp32) - plus
   hybrid delta-state carry across chunks, the bounded window cache and TMT0
   state carry. MX150 numbers stay PENDING until re-measured on rima.
+
+### Addendum 2026-12-18 (W-A3 audit): MX150 floor no longer pending; decode/MX150 contracts locked
+
+- **The MX150 inference floor is no longer pending.** A fresh cached floor was
+  measured on rima with the repo synced to `cc73b02` (`stateful_cache`, 96
+  generated tokens/arm, 4 runs): window 34.85 tok/s / p99 74.5 ms, hybrid 37.66 /
+  31.5 ms, tmt0 73.31 / 15.3 ms - all three arms pass the floor (>= 15 tok/s,
+  p99 <= 200 ms). Artefacts: `results/bakeoff_mx150_post_wc15_cached*.json`
+  (canonical + 3 reruns; summarise with the all-4 median). The hybrid floor run
+  used an explicit reference fallback because rima lacks `fla` (Pascal `sm_61`
+  is FP32-only, so the FLA Triton kernel cannot be validated there); the
+  fallback is recorded `allow_fallback: true`, not silent.
+- **Canonical MX150 decode mode = `stateful_cache`.** `naive_no_cache` stays
+  available for comparison only, and `decode_mode` is recorded in every
+  artefact config and arm record.
+- **`--allow-fla-fallback` exception is rima-only.** rima/hybrid may run with
+  the explicit reference fallback (recorded); T4 stays `allow_fallback=False`
+  (strict FLA).
+- **Arm B shape locked: `n_heads=10`, `head_dim=64`** (d_model 640) for the
+  hybrid delta layers; `window` and `tmt0` stay at `n_heads=8`. This follows the
+  Phase-0 note that head_dim=80 is not a power of two and the W-C18 T4 matrix
+  probe that validated FP16 at hd64/10-head.
+- **Speed tie-break metric = `train_tok_s`.** Inside the
+  `|bpb diff| <= sqrt(se_a^2 + se_b^2)` band, the arm with the higher
+  `train_tok_s` wins.
+- **Single-reference tie comparison is intentional.** The tie band is evaluated
+  against `best_arm` only (the incumbent best-bpb arm), not all pairs; this is
+  the locked contract, not a bug.
