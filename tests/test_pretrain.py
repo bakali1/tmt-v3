@@ -322,7 +322,48 @@ def test_three_step_smoke_train_writes_checkpoint_and_manifest(
 
 
 @requires_torch
-def test_metrics_are_written_per_arm_and_never_overwritten(tmp_path, hub_dir, fakes):
+def test_healthy_run_records_every_optimizer_step(tmp_path, hub_dir, fakes):
+    """The loop reports real optimizer steps: no silent AMP-style skip."""
+    metrics = pretrain.train_arm(tiny_cfg(tmp_path), DATA)
+    assert metrics["steps"] == 3
+    assert metrics["optimizer_steps"] == 3
+    assert metrics["skipped_steps"] == 0
+
+
+@requires_torch
+def test_skipped_optimizer_steps_refuse_a_non_resumable_checkpoint(
+    tmp_path, hub_dir, fakes, monkeypatch
+):
+    """Every step skipped (AMP overflow) => a clear error, not an empty-state save."""
+    monkeypatch.setattr(torch.optim.AdamW, "step", lambda self, *a, **k: None)
+    with pytest.raises(RuntimeError, match="optimizer has no state"):
+        pretrain.train_arm(tiny_cfg(tmp_path), DATA)
+    checkpoints = tmp_path / "run" / "checkpoints"
+    assert not checkpoints.exists() or not list(checkpoints.glob("*.npz"))
+
+
+@requires_torch
+def test_one_skipped_step_still_checkpoints(tmp_path, hub_dir, fakes, monkeypatch):
+    """An isolated no-op step is fine: later steps give the optimizer state."""
+    original = torch.optim.AdamW.step
+    calls = {"n": 0}
+
+    def skip_first(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.optim.AdamW, "step", skip_first)
+    metrics = pretrain.train_arm(tiny_cfg(tmp_path), DATA)
+    assert metrics["checkpoints"] == ["hybrid-step000002", "hybrid-final-step000003"]
+    final = hub.load_checkpoint(
+        hub.pull(hub.load_manifest(metrics["checkpoints"][-1]))
+    )
+    assert final.optimizer  # resumable despite the first no-op step
+
+
+
     out = tmp_path / "shared"
     window = pretrain.train_arm(
         tiny_cfg(tmp_path, arm="window", out_dir=str(out)), DATA
@@ -415,6 +456,89 @@ def test_fp16_amp_on_cpu_is_an_error_not_a_silent_downgrade(tmp_path, hub_dir, f
 def test_unknown_arm_is_rejected(tmp_path, hub_dir, fakes):
     with pytest.raises(ValueError, match="unknown arm"):
         pretrain.train_arm(tiny_cfg(tmp_path, arm="mamba"), DATA)
+
+
+# ---------------------------------------------------------------------------
+# packed-window split and batching on small streams (C1 smoke edge case)
+# ---------------------------------------------------------------------------
+
+
+@requires_torch
+def test_single_window_split_keeps_the_only_window_as_training_data():
+    inputs = torch.arange(4).reshape(1, 4)
+    targets = inputs + 1
+    train_x, train_y, val_x, val_y = pretrain._split_windows(inputs, targets, 0.1)
+    # inputs[:-0] is inputs[:0]: an empty training set. The explicit branch
+    # keeps the only window, and validates on it (nothing can be held out).
+    assert train_x.shape == (1, 4)
+    assert train_y.shape == (1, 4)
+    assert torch.equal(train_x, inputs)
+    assert torch.equal(val_x, inputs)
+    assert torch.equal(val_y, targets)
+
+
+@requires_torch
+@pytest.mark.parametrize(
+    "n_windows,val_fraction,n_train,n_val",
+    [(2, 0.1, 1, 1), (5, 0.1, 4, 1), (10, 0.5, 5, 5), (3, 0.0, 2, 1)],
+)
+def test_window_split_keeps_at_least_one_training_window(
+    n_windows, val_fraction, n_train, n_val
+):
+    inputs = torch.arange(n_windows * 4).reshape(n_windows, 4)
+    train_x, train_y, val_x, val_y = pretrain._split_windows(
+        inputs, inputs + 1, val_fraction
+    )
+    assert train_x.shape[0] == n_train
+    assert val_x.shape[0] == n_val
+    assert train_x.shape[0] + val_x.shape[0] == n_windows
+    assert train_y.shape == train_x.shape
+    assert val_y.shape == val_x.shape
+
+
+def test_next_batch_indices_never_pops_past_the_buffer():
+    rng = np.random.default_rng(0)
+    order: list[int] = []
+    # one training window, batch 8: a one-item batch, never an IndexError
+    assert pretrain._next_batch_indices(order, rng, 1, 8) == [0]
+    assert order == []
+    assert pretrain._next_batch_indices(order, rng, 1, 8) == [0]  # next epoch
+
+
+def test_next_batch_indices_returns_full_batches_when_data_suffices():
+    rng = np.random.default_rng(0)
+    batch = pretrain._next_batch_indices([], rng, 10, 4)
+    assert len(batch) == 4
+    assert len(set(batch)) == 4  # no window repeats inside one batch
+
+
+def test_next_batch_indices_rejects_an_empty_training_set():
+    with pytest.raises(ValueError, match="no training windows"):
+        pretrain._next_batch_indices([], np.random.default_rng(0), 0, 4)
+
+
+@requires_torch
+def test_tiny_stream_smaller_than_the_batch_still_trains(
+    tmp_path, hub_dir, fakes, monkeypatch
+):
+    """n_train < batch_size: short batches with real shapes, no IndexError."""
+    shapes = []
+    original = pretrain.ArmModel.forward
+
+    def recording(self, ids):
+        shapes.append(tuple(ids.shape))
+        return original(self, ids)
+
+    monkeypatch.setattr(pretrain.ArmModel, "forward", recording)
+    # 3 bytes tile to 24 -> 2 windows of seq_len+1=9 -> 1 train window < batch 8
+    metrics = pretrain.train_arm(
+        tiny_cfg(tmp_path, batch_size=8, steps=2), b"abc"
+    )
+    assert shapes[:2] == [(1, 8), (1, 8)]  # two short training batches
+    assert shapes[2:] == [(1, 8)]  # the promotion's validation pass
+    assert metrics["steps"] == 2
+    assert all(math.isfinite(loss) for loss in metrics["loss_tail"])
+
 
 
 # ---------------------------------------------------------------------------

@@ -73,7 +73,9 @@ feedback gap of F7 is a cost, not a correctness gate.
 Precision comes from :attr:`PretrainConfig.precision`: ``fp32`` everywhere, or
 ``fp16-amp`` (CUDA only) = autocast FP16 forward/backward + GradScaler while the
 parameters stay FP32 master weights (§5). Requesting ``fp16-amp`` on CPU is an
-error, never a silent downgrade.
+error, never a silent downgrade. GradScaler overflow skips are counted
+(``skipped_steps``): a promotion refuses to checkpoint an optimizer that has no
+state yet, because such a checkpoint would not be resumable.
 
 Checkpoints and sync
 --------------------
@@ -151,6 +153,16 @@ PRECISION_DTYPES = {"fp32": "float32", "fp16-amp": "float16"}
 #: its own generator so the training stream is never perturbed.
 PARITY_BATCH = 2
 PARITY_SEED = 20261217
+
+#: Std of the tied embedding/lm-head init used by :class:`ArmModel`.
+#: ``nn.Embedding``'s N(0, 1) default survives the tie (the head's own init is
+#: discarded), and after the final RMSNorm the hidden state has norm
+#: ``sqrt(d_model)`` - so the step-0 logits are O(d_model), with an O(d_model)
+#: margin on the token's own row when the residual is aligned with it (the TMT0
+#: arm). That is a step-0 CE of hundreds of nats instead of ~ln(vocab), and an
+#: fp16 overflow in the AMP backward. 0.01 keeps the logits O(1) at the
+#: bake-off width (d_model 640): measured step-0 CE 5.55-6.40 nats on all arms.
+EMBED_INIT_STD = 0.01
 
 
 def parity_tolerance(dtype: str = "float32") -> float:
@@ -640,6 +652,14 @@ if torch is not None:
             allow_fallback = bool(cfg.extras.get("allow_fallback", True))
             self.kinds = _layer_kinds(cfg.arm, cfg.n_layers)
             self.frontend = FrontEnd(cfg.vocab, cfg.d_model)
+            # The tie keeps nn.Embedding's N(0, 1) default (the head's own init
+            # is discarded), which starts the arm with O(d_model) logits and an
+            # fp16-overflowing backward: initialize the shared table at
+            # transformer scale. Init only - shapes, counts and ops are
+            # unchanged (see EMBED_INIT_STD).
+            torch.nn.init.normal_(
+                self.frontend.embedding.weight, mean=0.0, std=EMBED_INIT_STD
+            )
             self.blocks = torch.nn.ModuleList()
             #: Pre-norm of the sequence-mixing block (norm1) and of the MLP
             #: (norm2): both residual branches read a normalized input.
@@ -726,6 +746,42 @@ def _encode_ids(frontend: FrontEnd, payload: bytes) -> list[int]:
     return frontend.encode(payload.decode("utf-8", errors="replace"))
 
 
+def _split_windows(inputs, targets, val_fraction: float = 0.1):
+    """``(train_x, train_y, val_x, val_y)`` from packed ``[n_windows, seq_len]``.
+
+    The training set is never empty: at least one window is held out for
+    validation only when more than one exists. With a single window there is
+    nothing to hold out, so it trains and validates on that same window (the
+    degenerate case is explicit - ``inputs[:-0]`` would be ``inputs[:0]``, an
+    empty training set - and eval still reports a real number, not NaN).
+    """
+    n_windows = int(inputs.shape[0])
+    if n_windows < 1:
+        raise ValueError("no windows: at least one token pair is required")
+    n_val = min(max(1, int(round(n_windows * float(val_fraction)))), n_windows - 1)
+    if n_val < 1:  # one window: no held-out split exists
+        return inputs, targets, inputs, targets
+    return inputs[:-n_val], targets[:-n_val], inputs[-n_val:], targets[-n_val:]
+
+
+def _next_batch_indices(order: list[int], rng, n_train: int, batch_size: int) -> list[int]:
+    """Indices of the next batch, drawn from a shuffled epoch buffer.
+
+    ``order`` is the remaining buffer and is consumed in place; when it runs
+    short it is refilled with a fresh permutation of the ``n_train`` windows.
+    A training set smaller than ``batch_size`` yields a shorter batch
+    (``drop_last=False`` semantics): windows are never repeated inside one
+    epoch and the pop never runs past the buffer's end. The next call starts a
+    new epoch once the buffer is empty.
+    """
+    if n_train < 1:
+        raise ValueError("no training windows: nothing to sample")
+    if len(order) < batch_size:
+        order.extend(int(i) for i in rng.permutation(n_train))
+    take = min(int(batch_size), len(order))
+    return [order.pop(0) for _ in range(take)]
+
+
 def _validate_config(cfg: PretrainConfig) -> None:
     if cfg.arm not in BAKEOFF_ARMS:
         raise ValueError(f"unknown arm {cfg.arm!r}; expected one of {BAKEOFF_ARMS}")
@@ -752,6 +808,28 @@ def _validate_config(cfg: PretrainConfig) -> None:
 # ---------------------------------------------------------------------------
 # the trainer
 # ---------------------------------------------------------------------------
+
+
+def _apply_optimizer_step(scaler, optimizer, clip: float, parameters) -> bool:
+    """One clipped optimizer step; True when it ran, False when AMP skipped it.
+
+    ``GradScaler.step`` silently skips the update when any gradient is
+    non-finite (an fp16 overflow), and ``update`` then halves the scale: the
+    scale is the only observable signal, so a skip is detected by comparing it
+    before and after. A skipped step leaves the optimizer state untouched -
+    the promotion path refuses to checkpoint an empty state instead of writing
+    a non-resumable checkpoint.
+    """
+    if scaler is None:
+        torch.nn.utils.clip_grad_norm_(parameters, clip)
+        optimizer.step()
+        return True
+    scale_before = float(scaler.get_scale())
+    scaler.unscale_(optimizer)
+    torch.nn.utils.clip_grad_norm_(parameters, clip)
+    scaler.step(optimizer)
+    scaler.update()
+    return float(scaler.get_scale()) >= scale_before
 
 
 def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
@@ -836,17 +914,13 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
     n_windows = int(ids.size // need)
     windows = torch.from_numpy(ids[: n_windows * need].reshape(n_windows, need).copy())
     inputs, targets = windows[:, :-1], windows[:, 1:]
-    n_val = min(max(1, int(round(n_windows * val_fraction))), n_windows - 1)
-    train_x, train_y = inputs[:-n_val], targets[:-n_val]
-    val_x, val_y = inputs[-n_val:], targets[-n_val:]
+    train_x, train_y, val_x, val_y = _split_windows(inputs, targets, val_fraction)
     n_train = int(train_x.shape[0])
 
     order: list[int] = []
 
     def next_batch():
-        if len(order) < batch_size:
-            order.extend(int(i) for i in rng.permutation(n_train))
-        idx = [order.pop(0) for _ in range(batch_size)]
+        idx = _next_batch_indices(order, rng, n_train, batch_size)
         return train_x[idx].to(device), train_y[idx].to(device)
 
     # -- loss / eval --------------------------------------------------------
@@ -865,7 +939,7 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
         with torch.no_grad(), torch.autocast(
             device_type=device.type, dtype=torch.float16, enabled=use_amp
         ):
-            for i in range(n_val):
+            for i in range(int(val_x.shape[0])):
                 logits = model(val_x[i : i + 1].to(device))
                 losses.append(
                     float(
@@ -905,6 +979,19 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
 
     def promote(step: int, *, final: bool):
         nonlocal last_manifest, best_bpb
+        state = optimizer_state()
+        if not state:
+            reason = (
+                f"GradScaler skipped every step so far "
+                f"({skipped_steps} skipped, scale={float(scaler.get_scale()):g})"
+                if scaler is not None
+                else f"optimizer.step() never ran over {step} step(s)"
+            )
+            raise RuntimeError(
+                f"cannot checkpoint {cfg.arm} at step {step}: the optimizer has no "
+                f"state ({reason}). A checkpoint without optimizer state is not "
+                "resumable; refusing to write it."
+            )
         val_loss, bpb, bpb_se = eval_metrics()
         # RETAIN is a CL-ruler quantity: not measured during pretraining, so
         # it stays None (UNMEASURED is never a pass). NO-REGRESSION is measured
@@ -917,7 +1004,7 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
         hub.save_checkpoint(
             path,
             params={name: p.detach().cpu().numpy() for name, p in model.named_parameters()},
-            optimizer=optimizer_state(),
+            optimizer=state,
             rng=rng,
             stream_pos=tokens_seen,
             step=step,
@@ -939,20 +1026,20 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
     scaler = torch.amp.GradScaler("cuda") if use_amp else None
     optimizer.zero_grad(set_to_none=True)
     losses: list[float] = []
+    optimizer_steps = 0
+    skipped_steps = 0
     started = time.perf_counter()
     for step in range(1, steps + 1):
         x, y = next_batch()
         loss = forward_loss(x, y)
         if scaler is not None:
             scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
-            scaler.step(optimizer)
-            scaler.update()
         else:
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
-            optimizer.step()
+        if _apply_optimizer_step(scaler, optimizer, clip, model.parameters()):
+            optimizer_steps += 1
+        else:
+            skipped_steps += 1
         optimizer.zero_grad(set_to_none=True)
         losses.append(float(loss.detach()))
         tokens_seen += int(x.numel())
@@ -968,6 +1055,8 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
         "tokens": tokens_seen,
         "loss": losses[-1],
         "loss_tail": losses[-10:],
+        "optimizer_steps": optimizer_steps,
+        "skipped_steps": skipped_steps,
         "val_loss": val_loss,
         "bpb": bpb,
         "bpb_se": bpb_se,
