@@ -1093,7 +1093,11 @@ def probe_arm(
     try:
         raw = pretrain.train_arm(cfg, data, sync_hook=sync_hook) or {}
         wall_s = time.perf_counter() - start
-        reported = raw.get("train_tok_s")
+        # Resolve through the canonical alias map: train_arm emits "tok_per_s"
+        # (the steady-state training loop rate), not the canonical
+        # "train_tok_s". Reading the literal key fell back to tokens / whole-call
+        # wall clock, which includes eval/checkpoint/startup overhead.
+        reported = _raw_value(raw, "train_tok_s")
         if reported is not None and float(reported) > 0:
             tok_s, source = float(reported), "train_tok_s"
         elif wall_s > 0:

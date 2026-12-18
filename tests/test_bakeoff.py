@@ -729,6 +729,81 @@ def test_throughput_guard_does_not_cap_when_balanced(monkeypatch):
     assert artifact["screening"]["arms"]["tmt0"]["tokens_capped"] is False
 
 
+def _raw_with_speed_key(
+    arm: str, bpb: float, speed: float | None, *, key: str = "tok_per_s", **kwargs
+) -> dict:
+    """A train_arm metrics dict whose only speed metric is ``key``."""
+    raw = _raw(arm, bpb, **kwargs)
+    raw.pop("train_tok_s")
+    if speed is not None:
+        raw[key] = speed
+    return raw
+
+
+def test_probe_uses_train_arm_tok_per_s_alias_not_wall_clock(monkeypatch):
+    # train_arm reports "tok_per_s" (the steady-state training loop rate),
+    # never "train_tok_s": the probe must resolve the alias instead of falling
+    # back to tokens / whole-call wall clock (which spans eval, checkpoints and
+    # startup too).
+    _install_fake(monkeypatch, {"hybrid": {"tok_per_s": 12_930.0}})
+    probe = bakeoff.probe_arm(
+        "hybrid", bakeoff.base_config(_settings()), None, steps=4
+    )
+
+    assert probe["status"] == "MEASURED"
+    assert probe["tok_s"] == pytest.approx(12_930.0)
+    assert probe["tok_s_source"] == "train_tok_s"
+
+
+def test_probe_prefers_canonical_train_tok_s_when_both_keys_present(monkeypatch):
+    _install_fake(
+        monkeypatch, {"window": {"train_tok_s": 5_000.0, "tok_per_s": 1.0}}
+    )
+    probe = bakeoff.probe_arm(
+        "window", bakeoff.base_config(_settings()), None, steps=2
+    )
+
+    assert probe["tok_s"] == pytest.approx(5_000.0)
+
+
+def test_probe_falls_back_to_wall_clock_only_without_a_speed_metric(monkeypatch):
+    _install_fake(monkeypatch, {"window": {"bpb": 1.2}})
+    probe = bakeoff.probe_arm(
+        "window", bakeoff.base_config(_settings()), None, steps=3
+    )
+
+    assert probe["status"] == "MEASURED"
+    assert probe["tok_s_source"] == "wall_clock"
+    assert probe["tok_s"] == pytest.approx(probe["tokens"] / probe["wall_s"])
+
+
+def test_throughput_guard_cap_uses_tok_per_s_alias(monkeypatch):
+    # Only the alias train_arm actually emits: the cap must come from those
+    # steady-state rates, not from whole-call wall-clock fallbacks.
+    _install_fake(
+        monkeypatch,
+        {
+            "window": _raw_with_speed_key("window", 1.30, 10_000.0),
+            "hybrid": _raw_with_speed_key("hybrid", 1.20, 9_000.0),
+            "tmt0": _raw_with_speed_key("tmt0", 1.10, 500.0),
+        },
+    )
+    artifact = bakeoff.run_bakeoff(_settings())
+    guard = artifact["throughput_guard"]
+
+    assert guard["status"] == "MEASURED"
+    assert guard["triggered"] is True
+    assert guard["slowest_other_arm"] == "hybrid"
+    assert guard["cap_s"] == pytest.approx(
+        bakeoff.THROUGHPUT_CAP_RATIO * guard["matched_tokens"] / 9_000.0
+    )
+    assert guard["arm_c"]["tok_s"] == pytest.approx(500.0)
+    assert guard["arm_c"]["projected_s"] == pytest.approx(
+        guard["matched_tokens"] / 500.0
+    )
+    assert guard["arm_c"]["truncated"] is True
+
+
 # ---------------------------------------------------------------------------
 # artefact contract: every arm, every field, PENDING marked
 # ---------------------------------------------------------------------------
