@@ -96,6 +96,7 @@ import math
 import random
 import subprocess
 import sys
+import time
 import unicodedata
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -2518,6 +2519,84 @@ def run_schedule(
     }
 
 
+def run_headroom_only(
+    config: RunnerConfig = DRY_RUN_CONFIG,
+    *,
+    core_spec: CoreSpec | None = None,
+    repo_root: Path = REPO_ROOT,
+) -> dict:
+    """Headroom gate alone -> gate artefact (no lives, no schedule).
+
+    The pre-registered gate config is measured and recorded exactly as
+    :func:`run_headroom_gate` produces it (per-domain base/joint CE, gap, SE,
+    threshold, decision and the full per-step loss curve). The 22-life schedule
+    is never built here, so a passing gate can never start life work.
+    """
+    core_spec = core_spec or CoreSpec()
+    mode = "dry-run" if core_spec.kind == "fake" else "real"
+    bundle = make_core_bundle(core_spec, seed=0)
+    domain_data = load_domains(
+        config.domain_names,
+        seed=0,
+        max_bytes=int(config.max_domain_bytes),
+        synthetic_steps=int(config.synthetic_steps),
+        repo_root=repo_root,
+    )
+    started = time.monotonic()
+    headroom = run_headroom_gate(bundle, domain_data, config)
+    elapsed_s = time.monotonic() - started
+    core_params = (
+        int(sum(p.numel() for p in bundle.core.parameters()))
+        if bundle.source == "fake"
+        else int(bundle.core.num_parameters())
+    )
+    return {
+        "tool": "run_4m_life",
+        "kind": "4m_headroom_gate",
+        "plan": "TMT-UNIFIED-PLAN.md §7.1 ruler 6 (headroom gate) - gate only, no lives",
+        "mode": mode,
+        "device": "cpu",
+        "git_sha": git_sha(repo_root),
+        "date": time.strftime("%Y-%m-%d", time.gmtime()),
+        "config": config.to_dict(),
+        "config_hash": config.hash(),
+        "config_hash_method": (
+            "tmt3.config.hash_payload(RunnerConfig.to_dict()) = sha256 of the "
+            "canonical JSON (sorted keys, no whitespace, ensure_ascii)"
+        ),
+        "core": {
+            "name": bundle.name,
+            "source": bundle.source,
+            "params": core_params,
+            "tokenizer": tokenizer_provenance(bundle.tokenizer),
+        },
+        "domains_requested": list(config.domain_names),
+        "elapsed_s": round(elapsed_s, 2),
+        "result": headroom,
+    }
+
+
+def format_headroom_summary(artifact: Mapping) -> str:
+    """Compact gate-only summary: config hash, steps/domain, decisions, curve."""
+    result = artifact["result"]
+    lines = [
+        f"mode: {artifact['mode']}  core: {artifact['core']['name']}  "
+        f"config: {artifact['config_hash'][:12]}  "
+        f"steps/domain: {result['headroom_steps_per_domain']}  "
+        f"margin: {result['margin_se']:g} x SE",
+        f"kept: {result['kept']}  dropped: {result['dropped']}  "
+        f"loss_curve entries: {len(result['loss_curve'])}  "
+        f"elapsed: {artifact['elapsed_s']}s",
+    ]
+    for name, cell in result["domains"].items():
+        lines.append(
+            f"  {name:<13} {cell['decision']:<4} gap={cell['gap']:+.4f} "
+            f"threshold={cell['threshold']:.4f}  base={cell['base_ce']:.4f} "
+            f"joint={cell['joint_ce']:.4f}  SE={cell['pilot_se']:.4f}"
+        )
+    return "\n".join(lines)
+
+
 def _jsonable(payload):
     """Recursively convert numpy scalars/arrays so the artefact always dumps."""
     if isinstance(payload, Mapping):
@@ -2631,6 +2710,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--json", action="store_true", help="print the full artefact")
+    parser.add_argument(
+        "--headroom-only", action="store_true",
+        help=(
+            "run ONLY the headroom gate (no lives, no schedule) and write the "
+            "gate artefact; a passing gate never starts life work"
+        ),
+    )
     args = parser.parse_args(argv)
     if args.headroom_steps is not None:
         parser.error(
@@ -2664,6 +2750,15 @@ def main(argv: list[str] | None = None) -> int:
 
     spec = CoreSpec(kind=core_kind, model_dir=args.model_dir,
                     tokenizer_json=args.tokenizer_json)
+    if args.headroom_only:
+        artifact = run_headroom_only(config, core_spec=spec)
+        print(format_headroom_summary(artifact))
+        if args.json:
+            print(json.dumps(_jsonable(artifact), indent=2))
+        if args.out is not None:
+            path = write_artifact(artifact, args.out)
+            print(f"\nwrote {path}")
+        return 0
     artifact = run_schedule(config, core_spec=spec)
     print(format_summary(artifact))
     if args.json:

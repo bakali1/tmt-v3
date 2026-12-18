@@ -519,6 +519,37 @@ def test_cli_dry_run_writes_the_artefact(tmp_path):
     assert payload["run_card"]["n_lives"] == 22
 
 
+@requires_torch
+def test_cli_headroom_only_runs_only_the_gate(tmp_path, monkeypatch):
+    def no_life(*args, **kwargs):
+        raise AssertionError("--headroom-only must never run a life")
+
+    monkeypatch.setattr(runner, "run_life", no_life)
+    out = tmp_path / "4m_headroom_only.json"
+    assert runner.main([
+        "--dry-run", "--headroom-only",
+        "--domains", "synthetic", "repo_docs",
+        "--headroom-steps-per-domain", "1",
+        "--out", str(out),
+    ]) == 0
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["kind"] == "4m_headroom_gate"
+    assert "lives" not in payload and "schedule" not in payload
+    config = runner.RunnerConfig(
+        domain_names=("synthetic", "repo_docs"), headroom_steps_per_domain=1
+    )
+    assert payload["config_hash"] == config.hash()
+    headroom = payload["result"]
+    assert sorted(headroom["domains"]) == ["repo_docs", "synthetic"]
+    assert sorted(headroom["kept"] + headroom["dropped"]) == ["repo_docs", "synthetic"]
+    curve = headroom["loss_curve"]
+    assert [entry["domain"] for entry in curve] == ["repo_docs", "synthetic"]
+    assert all(math.isfinite(entry["loss"]) for entry in curve)
+    for cell in headroom["domains"].values():
+        assert cell["decision"] in ("keep", "drop")
+        assert math.isfinite(cell["gap"])
+
+
 # ---------------------------------------------------------------------------
 # real-core tokenization: HF tokenizer.json (BPE) vs the flat byte map
 # ---------------------------------------------------------------------------
