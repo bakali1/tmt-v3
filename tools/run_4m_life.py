@@ -1447,7 +1447,8 @@ class RunnerConfig:
     eval_blocks: int = 2
     max_domain_bytes: int = 2048
     synthetic_steps: int = 24
-    headroom_steps: int = 12
+    #: Headroom-gate optimizer steps PER DOMAIN (not a round-robin total).
+    headroom_steps_per_domain: int = 4
     lr: float = 1e-2
     retrieval_arm: str = "dense"
     retrieval_k: int = 2
@@ -1470,6 +1471,11 @@ class RunnerConfig:
             raise ValueError(f"seq_len must be >= 4, got {self.seq_len}")
         if int(self.steps_per_domain) < 0:
             raise ValueError(f"steps_per_domain must be >= 0, got {self.steps_per_domain}")
+        if int(self.headroom_steps_per_domain) < 0:
+            raise ValueError(
+                "headroom_steps_per_domain must be >= 0, got "
+                f"{self.headroom_steps_per_domain}"
+            )
 
     def to_dict(self) -> dict:
         return {
@@ -1483,7 +1489,7 @@ class RunnerConfig:
             "eval_blocks": int(self.eval_blocks),
             "max_domain_bytes": int(self.max_domain_bytes),
             "synthetic_steps": int(self.synthetic_steps),
-            "headroom_steps": int(self.headroom_steps),
+            "headroom_steps_per_domain": int(self.headroom_steps_per_domain),
             "lr": float(self.lr),
             "retrieval_arm": self.retrieval_arm,
             "retrieval_k": int(self.retrieval_k),
@@ -1498,8 +1504,10 @@ class RunnerConfig:
 
 
 #: Gate/dry-run configuration: tiny everywhere, the whole schedule in seconds.
-#: ``headroom_steps=24`` gives every dry-run domain a clear headroom margin.
-DRY_RUN_CONFIG = RunnerConfig(headroom_steps=24)
+#: ``headroom_steps_per_domain=8`` = the old 24 round-robin steps over the dry
+#: run's 3 domains, so every dry-run domain keeps a clear headroom margin
+#: (12/domain overfits the tiny core and drops synthetic).
+DRY_RUN_CONFIG = RunnerConfig(headroom_steps_per_domain=8)
 
 
 # ---------------------------------------------------------------------------
@@ -2278,12 +2286,23 @@ def run_headroom_gate(
         for name, data in domain_data.items()
     }
     names = sorted(chunks)
-    for step in range(int(config.headroom_steps)):
-        name = names[step % len(names)]
+    loss_curve: list[dict] = []
+    # Explicit per-domain steps: every domain gets exactly
+    # headroom_steps_per_domain optimizer steps (no round-robin modulo).
+    for name in names:
         if not chunks[name]:
             continue
-        _text, ids = rng.choice(chunks[name])
-        _optimizer_step(core, optimizer, [], ids, budget, "headroom_train")
+        for domain_step in range(int(config.headroom_steps_per_domain)):
+            _text, ids = rng.choice(chunks[name])
+            loss = _optimizer_step(core, optimizer, [], ids, budget, "headroom_train")
+            loss_curve.append(
+                {
+                    "step": len(loss_curve),
+                    "domain": name,
+                    "domain_step": domain_step,
+                    "loss": float(loss),
+                }
+            )
 
     joint_ce: dict[str, float] = {}
     for name, data in domain_data.items():
@@ -2295,11 +2314,17 @@ def run_headroom_gate(
     )
     return {
         **recorded,
-        "headroom_steps": int(config.headroom_steps),
+        "steps_per_domain": int(config.headroom_steps_per_domain),
+        "headroom_steps_per_domain": int(config.headroom_steps_per_domain),
+        "loss_curve": loss_curve,
         "rank": LORA_RANK,
         "lora_params": pretrained.count_trainable_parameters(core),
         "tokens": budget.ledger(),
         "pilot_se_note": "pilot SE = SE of the per-block eval CE (>= 2 blocks)",
+        "loss_curve_note": (
+            "one entry per headroom optimizer step: global step, domain, that "
+            "domain's step index and the training loss"
+        ),
     }
 
 
@@ -2538,7 +2563,8 @@ def format_summary(artifact: Mapping) -> str:
         f"(v)={card['param_match']['v']}: "
         f"{'MATCHED' if card['param_match']['iv_prime_equals_v'] else 'MISMATCH'}",
         "",
-        "headroom (§7.1.6, margin 5 x pilot SE):",
+        f"headroom (§7.1.6, margin 5 x pilot SE, "
+        f"{artifact['headroom']['headroom_steps_per_domain']} steps/domain):",
     ]
     for name, cell in artifact["headroom"]["domains"].items():
         lines.append(
@@ -2596,10 +2622,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--k-experts", type=int, default=None)
     parser.add_argument("--token-cap", type=int, default=None)
     parser.add_argument("--steps", type=int, default=None, help="sleep steps per domain")
-    parser.add_argument("--headroom-steps", type=int, default=None)
+    parser.add_argument(
+        "--headroom-steps-per-domain", type=int, default=None,
+        help="headroom gate optimizer steps per domain (replaces --headroom-steps)",
+    )
+    parser.add_argument(
+        "--headroom-steps", type=int, default=None, help=argparse.SUPPRESS,
+    )
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--json", action="store_true", help="print the full artefact")
     args = parser.parse_args(argv)
+    if args.headroom_steps is not None:
+        parser.error(
+            "--headroom-steps was replaced by --headroom-steps-per-domain (a "
+            "per-domain budget, not a round-robin total); pass "
+            "--headroom-steps-per-domain N instead"
+        )
 
     core_kind = args.core or "fake"
     if args.dry_run:
@@ -2620,8 +2658,8 @@ def main(argv: list[str] | None = None) -> int:
         overrides["token_cap"] = args.token_cap
     if args.steps is not None:
         overrides["steps_per_domain"] = args.steps
-    if args.headroom_steps is not None:
-        overrides["headroom_steps"] = args.headroom_steps
+    if args.headroom_steps_per_domain is not None:
+        overrides["headroom_steps_per_domain"] = args.headroom_steps_per_domain
     config = replace(DRY_RUN_CONFIG, **overrides)
 
     spec = CoreSpec(kind=core_kind, model_dir=args.model_dir,

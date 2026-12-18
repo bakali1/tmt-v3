@@ -327,6 +327,50 @@ def test_headroom_gate_end_to_end_keeps_a_learnable_domain(bundle):
         assert cell["pilot_se"] >= 0 and cell["reason"]
 
 
+def test_headroom_steps_per_domain_is_explicit_and_validated():
+    config = runner.RunnerConfig(headroom_steps_per_domain=3)
+    payload = config.to_dict()
+    assert payload["headroom_steps_per_domain"] == 3
+    assert "headroom_steps" not in payload  # the old total-vs-per-domain field is gone
+    assert runner.RunnerConfig().headroom_steps_per_domain == 4
+    with pytest.raises(ValueError, match="headroom_steps_per_domain"):
+        runner.RunnerConfig(headroom_steps_per_domain=-1)
+
+
+def test_cli_rejects_the_removed_headroom_steps_flag(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        runner.main(["--dry-run", "--headroom-steps", "4"])
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "--headroom-steps-per-domain" in err
+    assert "per-domain" in err
+
+
+@requires_torch
+def test_headroom_trains_each_domain_explicitly_and_records_the_loss_curve(artifact):
+    headroom = artifact["headroom"]
+    per_domain = int(runner.DRY_RUN_CONFIG.headroom_steps_per_domain)
+    assert per_domain >= 1
+    assert headroom["steps_per_domain"] == per_domain
+    assert headroom["headroom_steps_per_domain"] == per_domain
+    assert "headroom_steps" not in headroom
+    names = sorted(headroom["domains"])
+    assert names == sorted(runner.DRY_RUN_CONFIG.domain_names)
+    curve = headroom["loss_curve"]
+    # exactly one optimizer step per domain per configured step
+    assert len(curve) == len(names) * per_domain
+    # monotonic global step with no gaps
+    assert [entry["step"] for entry in curve] == list(range(len(curve)))
+    # explicit per-domain blocks in sorted order (not round-robin), each with
+    # its own step index and a finite loss
+    for index, name in enumerate(names):
+        block = curve[index * per_domain:(index + 1) * per_domain]
+        assert {entry["domain"] for entry in block} == {name}
+        assert [entry["domain_step"] for entry in block] == list(range(per_domain))
+        assert all(math.isfinite(entry["loss"]) for entry in block)
+    json.dumps(curve)  # every recorded value is JSONable as-is
+
+
 # ---------------------------------------------------------------------------
 # metrics: RETAIN 3 ways, gap-to-joint, NO-REGRESSION, recorded tokens
 # ---------------------------------------------------------------------------
