@@ -49,6 +49,15 @@ Metric contract (what this runner reads from ``train_arm``'s returned dict)
 Every field is recorded for every arm: a missing field is PENDING with a
 reason, never omitted (UNMEASURED != PASS).
 
+Precision, strictness and sync
+    --precision fp32|fp16-amp sets the training precision of every arm
+    (default fp32). --measure-inference is FP32 on the MX150 only (ArmModel
+    eval, no autocast): asking it for fp16-amp is a parser error. --sync
+    against a local TMT_HUB_REMOTE would mirror nothing, so it is refused
+    before any arm runs unless --allow-local-sync is passed. The delta kernel
+    never falls back to the reference path silently: DeltaBlock gets
+    extras allow_fallback=False unless --allow-fla-fallback is passed.
+
 Data and the MX150 floor
     --data PATH (repeatable) feeds the corpus sample to train_arm; a directory
     expands to its sorted file list and its root manifest.json sha256 is
@@ -93,6 +102,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from tmt3 import checkpoint_hub  # noqa: E402
 from tmt3.train import pretrain  # noqa: E402
 from tmt3.train.pretrain import BAKEOFF_ARMS, PretrainConfig  # noqa: E402
 
@@ -241,10 +251,17 @@ class BakeoffSettings:
     parity_tol: float | dict | None = None
     #: Fallback precision when an arm does not report its dtype.
     dtype: str = "float32"
+    #: Training precision of every arm (PretrainConfig.precision): one of
+    #: pretrain.PRECISIONS ("fp32" | "fp16-amp"). Explicit fp32 default.
+    precision: str = "fp32"
     #: Delta chunkwise kernel request for the hybrid arm (D1: compiled FLA
     #: Triton). Resolves to the reference path with a recorded reason when fla
     #: is unavailable; arms without delta layers report used=None.
     delta_kernel: str = "fla"
+    #: Let the delta kernel fall back to the reference path when fla is
+    #: unavailable. Strict by default: a bake-off/parity run must not silently
+    #: compare a different kernel than the one requested.
+    allow_fallback: bool = False
     #: Model shape every arm is built at (recorded in the artefact too).
     d_model: int = 640
     n_layers: int = 12
@@ -267,6 +284,10 @@ class BakeoffSettings:
     inference_repeats: int = INFERENCE_REPEATS
     inference_prompt_seed: int = INFERENCE_PROMPT_SEED
     sync: bool = False
+    #: Allow --sync when TMT_HUB_REMOTE resolves to the local backend. The
+    #: local hook would be a no-op mirror (remote None), so it is refused by
+    #: default before any arm runs.
+    allow_local_sync: bool = False
     out: Path = DEFAULT_OUT
     write: bool = True
 
@@ -335,6 +356,11 @@ class BakeoffSettings:
             raise ValueError(
                 f"unknown dtype {self.dtype!r}; expected one of "
                 f"{tuple(PARITY_TOL_BY_DTYPE)} (aliases {tuple(DTYPE_ALIASES)})"
+            )
+        if self.precision not in pretrain.PRECISIONS:
+            raise ValueError(
+                f"unknown precision {self.precision!r}; expected one of "
+                f"{pretrain.PRECISIONS}"
             )
         if self.screening_seed == self.winner_seed:
             raise ValueError(
@@ -1495,7 +1521,9 @@ def measure_inference(settings: BakeoffSettings | None = None) -> dict:
     settings = DEFAULT if settings is None else settings
     settings.validate()
     torch = _torch_or_raise("--measure-inference")
-    base = base_config(settings)
+    # ArmModel eval runs without autocast: the measurement is FP32 whatever
+    # training precision the settings carry (the CLI rejects fp16-amp here).
+    base = base_config(replace(settings, precision="fp32"))
     label, device_name, device_type = measured_device()
     arms = {
         arm: measure_arm_inference(arm, base, settings) for arm in settings.arms
@@ -1526,6 +1554,7 @@ def measure_inference(settings: BakeoffSettings | None = None) -> dict:
             "repeats": int(settings.inference_repeats),
             "prompt_seed": int(settings.inference_prompt_seed),
             "precision": "fp32",
+            "allow_fallback": bool(settings.allow_fallback),
             "torch": getattr(torch, "__version__", None),
         },
         "provenance": {
@@ -1716,6 +1745,7 @@ def base_config(settings: BakeoffSettings) -> PretrainConfig:
         batch_size=settings.batch_size,
         seq_len=settings.seq_len,
         seed=settings.screening_seed,
+        precision=settings.precision,
         sync=settings.sync,
         out_dir=settings.run_dir,
         extras={
@@ -1723,13 +1753,27 @@ def base_config(settings: BakeoffSettings) -> PretrainConfig:
             "bakeoff": True,
             "n_heads": settings.n_heads,
             "delta_kernel": settings.delta_kernel,
+            "allow_fallback": bool(settings.allow_fallback),
         },
     )
 
 
 def _open_sync_hook(settings: BakeoffSettings):
+    """Open the checkpoint sync hook, refusing a silent local no-op.
+
+    ``--sync`` with ``TMT_HUB_REMOTE`` resolving to the local backend would
+    open a hook whose remote is ``None``: every checkpoint would stay PENDING
+    and nothing would be mirrored. That is refused before any probe/training
+    unless ``--allow-local-sync`` says the no-op is intended.
+    """
     if not settings.sync:
         return None
+    remote_kind = checkpoint_hub.remote_kind()
+    if remote_kind == "local" and not settings.allow_local_sync:
+        raise RuntimeError(
+            "sync requested but TMT_HUB_REMOTE resolves to local; set "
+            "TMT_HUB_REMOTE=hf or pass --allow-local-sync"
+        )
     from tmt3.train import sync_hook
 
     return sync_hook.open_sync_hook(settings.run_dir)
@@ -1855,6 +1899,14 @@ def run_bakeoff(settings: BakeoffSettings | None = None) -> dict:
             },
             "arms": list(settings.arms),
             "labels": {arm: ARM_LABELS.get(arm, arm) for arm in settings.arms},
+            "precision": settings.precision,
+            "allow_fallback": bool(settings.allow_fallback),
+            "sync": {
+                "requested": bool(settings.sync),
+                "allow_local_sync": bool(settings.allow_local_sync),
+                "remote_kind": checkpoint_hub.remote_kind() if settings.sync else None,
+                "hook_opened": hook is not None,
+            },
         },
         "parity_tolerances": {
             "rule": (
@@ -2052,6 +2104,23 @@ def main(argv=None) -> int:
     parser.add_argument("--device", default=None,
                         help="recorded device label (cpu | t4 | mx150)")
     parser.add_argument(
+        "--precision",
+        choices=pretrain.PRECISIONS,
+        default=None,
+        help=(
+            "training precision of every arm (default fp32); "
+            "--measure-inference is fp32 only"
+        ),
+    )
+    parser.add_argument(
+        "--allow-fla-fallback",
+        action="store_true",
+        help=(
+            "let the delta kernel fall back to the reference path when fla is "
+            "unavailable (strict by default)"
+        ),
+    )
+    parser.add_argument(
         "--data",
         action="extend",
         nargs="+",
@@ -2089,7 +2158,19 @@ def main(argv=None) -> int:
         metavar="PATH",
         help="measure-inference artefact (device mx150) to inject before decide()",
     )
-    parser.add_argument("--sync", action="store_true", help="mirror checkpoints to HuggingFace")
+    parser.add_argument(
+        "--sync",
+        action="store_true",
+        help=(
+            "mirror checkpoints to the remote hub (a local TMT_HUB_REMOTE is "
+            "refused unless --allow-local-sync)"
+        ),
+    )
+    parser.add_argument(
+        "--allow-local-sync",
+        action="store_true",
+        help="allow --sync when TMT_HUB_REMOTE resolves to local (a no-op mirror)",
+    )
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--json", action="store_true", help="also print the full JSON")
     parser.add_argument("--no-write", action="store_true", help="do not write the artefact")
@@ -2114,6 +2195,16 @@ def main(argv=None) -> int:
             overrides["inference_repeats"] = args.repeats
         if args.prompt_len is not None:
             overrides["inference_prompt_len"] = args.prompt_len
+        if args.precision is not None:
+            if args.precision != "fp32":
+                parser.error(
+                    "--measure-inference is FP32 on the MX150 only "
+                    "(ArmModel eval without autocast); "
+                    f"--precision {args.precision} is not supported"
+                )
+            overrides["precision"] = args.precision
+        if args.allow_fla_fallback:
+            overrides["allow_fallback"] = True
         overrides["out"] = args.out if args.out is not None else DEFAULT_MX150_OUT
         if args.no_write:
             overrides["write"] = False
@@ -2141,6 +2232,10 @@ def main(argv=None) -> int:
         overrides["cap_ratio"] = args.cap_ratio
     if args.device:
         overrides["device"] = args.device
+    if args.precision is not None:
+        overrides["precision"] = args.precision
+    if args.allow_fla_fallback:
+        overrides["allow_fallback"] = True
     if args.data:
         try:
             files, provenance = resolve_data(args.data)
@@ -2154,6 +2249,8 @@ def main(argv=None) -> int:
         overrides["mx150_results"] = args.mx150_results
     if args.sync:
         overrides["sync"] = True
+    if args.allow_local_sync:
+        overrides["allow_local_sync"] = True
     if args.out is not None:
         overrides["out"] = args.out
     if args.no_write:

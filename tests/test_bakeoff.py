@@ -31,7 +31,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import run_bakeoff as bakeoff  # noqa: E402
-from tmt3.train import pretrain  # noqa: E402
+from tmt3.train import pretrain, sync_hook  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -973,6 +973,9 @@ def _tiny_settings(**overrides):
         inference_gen_tokens=3,
         inference_repeats=1,
         inference_prompt_seed=7,
+        # CPU has no FLA Triton kernel (and no CUDA): allow the recorded
+        # reference fallback so the inference measurement itself is exercised.
+        allow_fallback=True,
     )
     defaults.update(overrides)
     return _settings(**defaults)
@@ -1001,6 +1004,10 @@ def test_measure_inference_tiny_cpu_reports_floor_without_training(monkeypatch):
     assert config["d_model"] == 32
     assert config["n_layers"] == 2
     assert config["vocab"] == "byte"
+    # The MX150 measurement is FP32 (ArmModel eval, no autocast).
+    assert config["precision"] == "fp32"
+    # The CPU gate opted into the recorded reference fallback (no FLA here).
+    assert config["allow_fallback"] is True
 
     for arm in bakeoff.BAKEOFF_ARMS:
         record = artifact["arms"][arm]
@@ -1058,6 +1065,7 @@ def test_cli_measure_inference_dispatches_without_training(monkeypatch, tmp_path
     assert settings.arms == ("window", "hybrid")
     assert settings.out == out
     assert settings.write is True
+    assert settings.precision == "fp32"  # the settings default applies
 
     # default out for the mode is results/bakeoff_mx150.json
     seen.clear()
@@ -1281,3 +1289,196 @@ def test_mx150_command_points_at_measure_inference_mode():
     assert "--measure-inference" in command
     assert "results/bakeoff_mx150.json" in command
     assert "ssh" in command
+
+
+# ---------------------------------------------------------------------------
+# harness hardening: precision, strict FLA fallback, explicit sync
+# ---------------------------------------------------------------------------
+def _three_arms() -> dict:
+    return {
+        "window": _raw("window", 1.30),
+        "hybrid": _raw("hybrid", 1.10),
+        "tmt0": _raw("tmt0", 1.20),
+    }
+
+
+def test_settings_hardening_defaults_are_explicit():
+    settings = bakeoff.BakeoffSettings()
+    assert settings.precision == "fp32"
+    assert settings.allow_fallback is False
+    assert settings.allow_local_sync is False
+    settings.validate()
+
+
+def test_settings_validate_rejects_unknown_precision():
+    with pytest.raises(ValueError, match="precision"):
+        replace(bakeoff.QUICK, precision="bf16").validate()
+
+
+def test_base_config_passes_precision_and_strict_fallback():
+    cfg = bakeoff.base_config(bakeoff.QUICK)
+    assert cfg.precision == "fp32"
+    assert cfg.extras["allow_fallback"] is False
+
+    opted_in = replace(bakeoff.QUICK, precision="fp16-amp", allow_fallback=True)
+    cfg = bakeoff.base_config(opted_in)
+    assert cfg.precision == "fp16-amp"
+    assert cfg.extras["allow_fallback"] is True
+
+
+def test_artifact_provenance_records_precision_and_fallback(monkeypatch):
+    _install_fake(monkeypatch, _three_arms())
+    artifact = bakeoff.run_bakeoff(_settings())
+    provenance = artifact["provenance"]
+    assert provenance["precision"] == "fp32"
+    assert provenance["allow_fallback"] is False
+    assert provenance["sync"] == {
+        "requested": False,
+        "allow_local_sync": False,
+        "remote_kind": None,
+        "hook_opened": False,
+    }
+
+    artifact = bakeoff.run_bakeoff(_settings(precision="fp16-amp", allow_fallback=True))
+    provenance = artifact["provenance"]
+    assert provenance["precision"] == "fp16-amp"
+    assert provenance["allow_fallback"] is True
+
+
+def test_cli_precision_and_fallback_flags_reach_settings(monkeypatch):
+    _install_fake(monkeypatch, _three_arms())
+    seen: dict = {}
+    original = bakeoff.run_bakeoff
+
+    def spy(settings):
+        seen["settings"] = settings
+        return original(settings)
+
+    monkeypatch.setattr(bakeoff, "run_bakeoff", spy)
+    assert bakeoff.main(["--quick", "--no-write"]) == 0
+    assert seen["settings"].precision == "fp32"
+    assert seen["settings"].allow_fallback is False
+    assert seen["settings"].allow_local_sync is False
+
+    assert (
+        bakeoff.main(
+            ["--quick", "--precision", "fp16-amp", "--allow-fla-fallback", "--no-write"]
+        )
+        == 0
+    )
+    assert seen["settings"].precision == "fp16-amp"
+    assert seen["settings"].allow_fallback is True
+
+
+def test_measure_inference_rejects_fp16_amp_via_parser(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        bakeoff.main(["--measure-inference", "--precision", "fp16-amp", "--no-write"])
+    assert excinfo.value.code == 2
+    assert "FP32" in capsys.readouterr().err
+
+
+def test_cli_measure_inference_accepts_explicit_fp32(monkeypatch):
+    stub = {
+        "tool": "run_bakeoff",
+        "mode": "measure_inference",
+        "device": "mx150",
+        "arms": {
+            arm: {
+                "status": "MEASURED",
+                "label": bakeoff.ARM_LABELS[arm],
+                "inference_tok_s": 20.0,
+                "inference_p99_ms": 100.0,
+                "vram_mb": 1000.0,
+            }
+            for arm in bakeoff.BAKEOFF_ARMS
+        },
+    }
+    seen: dict = {}
+
+    def fake_measure(settings):
+        seen["settings"] = settings
+        return stub
+
+    monkeypatch.setattr(bakeoff, "measure_inference", fake_measure)
+    assert bakeoff.main(["--measure-inference", "--precision", "fp32", "--no-write"]) == 0
+    assert seen["settings"].precision == "fp32"
+
+
+def test_sync_with_local_remote_is_refused_before_training(monkeypatch, tmp_path):
+    monkeypatch.delenv("TMT_HUB_REMOTE", raising=False)
+    calls: list = []
+    _install_fake(monkeypatch, _three_arms(), calls=calls)
+
+    with pytest.raises(RuntimeError, match="TMT_HUB_REMOTE.*--allow-local-sync"):
+        bakeoff.run_bakeoff(_settings(sync=True, run_dir=str(tmp_path / "run")))
+
+    assert calls == []  # refused before the throughput probes or any training
+
+
+def test_sync_with_local_remote_allowed_by_flag(monkeypatch, tmp_path):
+    monkeypatch.delenv("TMT_HUB_REMOTE", raising=False)
+    calls: list = []
+    _install_fake(monkeypatch, _three_arms(), calls=calls)
+
+    artifact = bakeoff.run_bakeoff(
+        _settings(
+            sync=True,
+            allow_local_sync=True,
+            run_dir=str(tmp_path / "run"),
+        )
+    )
+
+    assert calls  # training still ran
+    assert artifact["provenance"]["sync"] == {
+        "requested": True,
+        "allow_local_sync": True,
+        "remote_kind": "local",
+        "hook_opened": True,
+    }
+
+
+def test_sync_with_hf_remote_is_accepted(monkeypatch, tmp_path):
+    monkeypatch.setenv("TMT_HUB_REMOTE", "hf")
+    calls: list = []
+    _install_fake(monkeypatch, _three_arms(), calls=calls)
+
+    class FakeHook:
+        drained = 0
+
+        def drain_at_exit(self, budget_s=600.0):
+            self.drained += 1
+            return None
+
+    hook = FakeHook()
+    opened: dict = {}
+
+    def fake_open(run_dir, **kwargs):
+        opened["run_dir"] = run_dir
+        return hook
+
+    monkeypatch.setattr(sync_hook, "open_sync_hook", fake_open)
+    artifact = bakeoff.run_bakeoff(_settings(sync=True, run_dir=str(tmp_path / "run")))
+
+    assert opened["run_dir"] == str(tmp_path / "run")
+    assert hook.drained == 1
+    assert artifact["provenance"]["sync"]["remote_kind"] == "hf"
+    assert artifact["provenance"]["sync"]["hook_opened"] is True
+
+
+def test_cli_allow_local_sync_flag_reaches_settings(monkeypatch, tmp_path):
+    monkeypatch.delenv("TMT_HUB_REMOTE", raising=False)
+    _install_fake(monkeypatch, _three_arms())
+    monkeypatch.setattr(
+        bakeoff, "QUICK", replace(bakeoff.QUICK, run_dir=str(tmp_path / "run"))
+    )
+    seen: dict = {}
+    original = bakeoff.run_bakeoff
+
+    def spy(settings):
+        seen["settings"] = settings
+        return original(settings)
+
+    monkeypatch.setattr(bakeoff, "run_bakeoff", spy)
+    assert bakeoff.main(["--quick", "--sync", "--allow-local-sync", "--no-write"]) == 0
+    assert seen["settings"].sync is True
+    assert seen["settings"].allow_local_sync is True
