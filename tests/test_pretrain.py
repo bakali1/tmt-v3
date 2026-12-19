@@ -630,6 +630,158 @@ def test_next_batch_indices_rejects_an_empty_training_set():
         pretrain._next_batch_indices([], np.random.default_rng(0), 0, 4)
 
 
+# ---------------------------------------------------------------------------
+# memory-safe byte path + ids_cache + batched eval
+# ---------------------------------------------------------------------------
+
+
+def test_encode_ids_byte_path_is_a_uint8_view_not_a_list():
+    class ByteFrontend:
+        kind = "byte"
+
+    payload = bytes(range(256))
+    ids = pretrain._encode_ids(ByteFrontend(), payload)
+    assert isinstance(ids, np.ndarray)
+    assert ids.dtype == np.uint8
+    assert ids.tobytes() == payload
+    # zero-copy: the array is a view over the payload, not 256 boxed ints
+    assert ids.base is payload or np.shares_memory(ids, np.frombuffer(payload, np.uint8))
+
+
+def test_packed_windows_preserve_the_byte_dtype():
+    ids = np.frombuffer(bytes(range(64)), dtype=np.uint8)
+    windows = pretrain._packed_windows(ids, seq_len=8)
+    assert windows.dtype == np.uint8
+    assert windows.shape == (64 // 9, 9)
+    # non-byte ids keep their dtype too (never forced through uint8)
+    bpe = np.arange(64, dtype=np.int64)
+    assert pretrain._packed_windows(bpe, seq_len=8).dtype == np.int64
+
+
+@requires_torch
+def test_ids_cache_is_reused_without_reading_or_encoding_the_payload(
+    tmp_path, hub_dir, fakes, monkeypatch
+):
+    cache = np.frombuffer(DATA, dtype=np.uint8)  # read-only view, like a memmap
+
+    def boom(*args, **kwargs):
+        raise AssertionError("ids_cache must skip _as_bytes/_encode_ids")
+
+    monkeypatch.setattr(pretrain, "_as_bytes", boom)
+    monkeypatch.setattr(pretrain, "_encode_ids", boom)
+    metrics = pretrain.train_arm(
+        tiny_cfg(tmp_path, arm="window", extras={"n_heads": 2, "promote_every": 2}),
+        None,
+        ids_cache=cache,
+    )
+    assert metrics["ids_source"] == "ids_cache"
+    assert math.isfinite(metrics["loss"])
+    assert metrics["checkpoints"]
+
+
+@requires_torch
+def test_ids_cache_rejects_bad_shapes_and_out_of_range_byte_ids(tmp_path, hub_dir, fakes):
+    cfg = tiny_cfg(tmp_path, arm="window", extras={"n_heads": 2, "promote_every": 2})
+    with pytest.raises(ValueError, match="1-D"):
+        pretrain.train_arm(cfg, None, ids_cache=np.zeros((2, 2), dtype=np.uint8))
+    with pytest.raises(ValueError, match="empty"):
+        pretrain.train_arm(cfg, None, ids_cache=np.zeros(0, dtype=np.uint8))
+    with pytest.raises(ValueError, match=r"\[0, 255\]"):
+        pretrain.train_arm(cfg, None, ids_cache=np.array([0, 256], dtype=np.int64))
+
+
+@requires_torch
+def test_batched_eval_matches_the_per_window_loop(tmp_path, hub_dir, fakes):
+    """Batch 16 vs one window at a time: same per-window mean/SE semantics."""
+    base = {"n_heads": 2, "promote_every": 2}
+    one = pretrain.train_arm(
+        tiny_cfg(tmp_path, arm="window", out_dir=str(tmp_path / "one"),
+                 extras={**base, "eval_batch": 1}),
+        DATA,
+    )
+    many = pretrain.train_arm(
+        tiny_cfg(tmp_path, arm="window", out_dir=str(tmp_path / "many"),
+                 extras={**base, "eval_batch": 16}),
+        DATA,
+    )
+    assert many["eval"]["batch"] == 16
+    assert one["eval_windows_total"] == many["eval_windows_total"]
+    assert one["eval_windows_used"] == many["eval_windows_used"]
+    assert many["bpb"] == pytest.approx(one["bpb"], abs=1e-6)
+    assert many["bpb_se"] == pytest.approx(one["bpb_se"], abs=1e-6)
+
+
+@requires_torch
+def test_eval_actually_batches_and_subsamples(tmp_path, hub_dir, fakes, monkeypatch):
+    shapes: list[tuple[int, ...]] = []
+    original = pretrain.ArmModel.forward
+
+    def recording(self, ids):
+        if not self.training:  # eval only: the promotion's validation pass
+            shapes.append(tuple(ids.shape))
+        return original(self, ids)
+
+    monkeypatch.setattr(pretrain.ArmModel, "forward", recording)
+    metrics = pretrain.train_arm(
+        tiny_cfg(tmp_path, arm="window",
+                 extras={"n_heads": 2, "promote_every": 2, "eval_batch": 2}),
+        DATA,
+    )
+    total = metrics["eval_windows_total"]
+    expected = [(min(2, total - i), 8) for i in range(0, total, 2)]
+    promotions = len(metrics["eval"]["per_promotion"])  # step 2 + final step 3
+    assert shapes == expected * promotions  # really fed B windows per forward
+    assert metrics["eval_windows_used"] == total
+    assert metrics["eval"]["subsampled"] is False
+
+    shapes.clear()
+    capped = pretrain.train_arm(
+        tiny_cfg(tmp_path, arm="window", out_dir=str(tmp_path / "capped"),
+                 extras={"n_heads": 2, "promote_every": 2, "eval_max_windows": 1}),
+        DATA,
+    )
+    assert capped["eval_windows_total"] == total
+    assert capped["eval_windows_used"] == 1
+    assert capped["eval"]["subsampled"] is True
+    assert capped["eval"]["stride"] == total  # every total-th window from 0
+
+
+@requires_torch
+def test_invalid_eval_batch_or_cap_is_rejected(tmp_path, hub_dir, fakes):
+    for extras in ({"eval_batch": 0}, {"eval_max_windows": 0}):
+        cfg = tiny_cfg(
+            tmp_path, arm="window", extras={"n_heads": 2, "promote_every": 2, **extras}
+        )
+        with pytest.raises(ValueError, match="must be >= 1"):
+            pretrain.train_arm(cfg, DATA)
+
+
+@requires_torch
+def test_resume_with_ids_cache_reproduces_the_unbroken_run(tmp_path, hub_dir, fakes):
+    cache = np.frombuffer(DATA, dtype=np.uint8)
+    full = pretrain.train_arm(
+        tiny_cfg(tmp_path, arm="window", steps=4, out_dir=str(tmp_path / "full")),
+        DATA,
+        ids_cache=cache,
+    )
+    mid = hub.pull(hub.load_manifest(full["checkpoints"][0]))
+    resumed = pretrain.train_arm(
+        tiny_cfg(
+            tmp_path,
+            arm="window",
+            steps=4,
+            out_dir=str(tmp_path / "resumed"),
+            resume_from=str(mid),
+        ),
+        None,
+        ids_cache=cache,
+    )
+    assert resumed["resume_step"] == 2
+    assert resumed["bpb"] == full["bpb"]
+    assert resumed["val_loss"] == full["val_loss"]
+    assert resumed["eval_windows_total"] == full["eval_windows_total"]
+
+
 @requires_torch
 def test_tiny_stream_smaller_than_the_batch_still_trains(
     tmp_path, hub_dir, fakes, monkeypatch

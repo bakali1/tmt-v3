@@ -16,10 +16,12 @@ Recipe (defaults)
     500M tokens = 61,035 steps at 8192 tokens/step; a promotion/eval every 5,000
     steps (40.96M tokens - 12 intermediate promotions) + the final one, and an
     explicit extra checkpoint/eval at the 100M-token milestone (step 12,208).
-    ``val_fraction`` 0.001 (~161 windows at a 165M-token corpus) is the internal
-    validation split. Wall-clock hard cap 11 h - at the measured 1.32 CU/h that
-    is <= 14.52 CU, i.e. >= 43.84 CU left from a 58.36 CU balance - with an
-    abort guard at <= 41.0 CU.
+    ``val_fraction`` 0.01 (~5,900 windows at a 600M-token corpus) is the internal
+    validation split; internal val is IN-DOMAIN (held-out windows of the
+    FineWeb-Edu training stream), while the ``eval``/``eval_shift`` probes are
+    OUT-OF-DOMAIN transfer probes. Wall-clock hard cap 11 h - at the measured
+    1.32 CU/h that is <= 14.52 CU, i.e. >= 43.84 CU left from a 58.36 CU
+    balance - with an abort guard at <= 41.0 CU.
 
 How a run is organised (thin, resumable, observable)
     The trainer promotes at segment boundaries only, so the runner drives one
@@ -27,28 +29,54 @@ How a run is organised (thin, resumable, observable)
     milestone + the final step) and chains them through the trainer's own
     ``resume_from`` path: weights, AdamW moments, GradScaler, RNG, data order and
     the step/token counters are restored exactly on the same device, so the
-    split run reproduces the unbroken one. Each segment returns that promotion's
-    bpb/bpb_se, loss, tok/s, skipped steps and its checkpoint; the checkpoint
-    supplies the optimizer-state count, and the optional external eval re-scores
-    it read-only. The wall-clock cap is checked before every segment, so the
+    split run reproduces the unbroken one. The corpus is loaded ONCE into a
+    uint8 id array (memmap for a single file) and handed to every segment as
+    ``train_arm(..., ids_cache=...)``, so the 14 promotion segments never
+    re-read/re-encode it. Each segment returns that promotion's bpb/bpb_se,
+    loss, tok/s, skipped steps and its checkpoint; the checkpoint supplies the
+    optimizer-state count, and the optional external eval re-scores it
+    read-only. The wall-clock cap is checked before every segment, so the
     overshoot is bounded by one promotion interval.
+
+Per-promotion artefacts and disk hygiene
+    Every promotion writes ``results/phase3-window-step{N}.json`` (the final
+    consolidated artefact stays ``results/phase3-window.json``) and copies the
+    trainer's ``metrics_<arm>.json`` to ``metrics_<arm>-step{N}.json`` before the
+    next segment can overwrite it. After each promotion - and once more after a
+    verified HF drain - superseded intermediate checkpoints are pruned from
+    ``run_dir/checkpoints``, always keeping the latest checkpoint (the next
+    resume), the 100M milestone, the best-val checkpoint and the final one; a
+    checkpoint is only deleted when its bytes re-verify in the local hub.
 
 Sync
     ``--sync`` requires ``hub.remote_kind() == "hf"`` (``TMT_HUB_REMOTE=hf``).
     A local remote is a no-op mirror, so it is refused - there is deliberately
     no ``--allow-local-sync`` bypass. The runner enqueues each promotion
     manifest itself (promoted=True, retain=None, final only for the last one)
-    and drains at exit; a FAILED drain stops the run loudly.
+    and drains at exit; a FAILED drain stops the run loudly. Promotions are
+    enqueued under the dedicated ``phase3-`` namespace so
+    ``--resume-from-hub`` can never pick up a smoke-run checkpoint.
+
+Resume from the HF mirror (``--resume-from-hub``)
+    Requires ``TMT_HUB_REMOTE=hf``. Selects the newest Phase 3 checkpoint by
+    tag on the mirror (never the global ``refs/latest.json``, which a smoke run
+    can move), downloads its blob through the hub remote, re-hashes it,
+    cross-checks the pinned store fields via ``hub.pull`` and verifies the
+    run-dir copy before resuming. A candidate that fails verification is
+    skipped with its reason and the next one is tried.
 
 External eval (decision: OFF by default)
     ``--eval-probes`` opts in to CE on the ``eval``/``eval_shift`` probe sets
     (``--eval-probe NAME=PATH`` overrides; a missing path is recorded SKIPPED,
-    never silently dropped). The CE ruler (tmt3.eval.ce_ruler) scores every
-    held-out byte with a forward pass, so this roughly doubles-to-triples the
-    eval cost - off by default keeps the pre-registration honest about it.
-    Probe bytes are only ever read in eval mode, never trained on, and the
-    overlap guard runs against the training corpus when ``--eval-overlap-guard``
-    is on (the default).
+    never silently dropped). When enabled it runs ONLY at the 100M milestone
+    (step 12,208) and the final promotion (step 61,035), keeping every
+    intermediate promotion cheap; CE/bpb per probe set are recorded at those
+    two points. The CE ruler (tmt3.eval.ce_ruler) scores every held-out byte
+    with a forward pass, so this roughly doubles-to-triples the eval cost -
+    off by default keeps the pre-registration honest about it. Probe bytes are
+    only ever read in eval mode, never trained on, and the overlap guard runs
+    against the training corpus when ``--eval-overlap-guard`` is on (the
+    default).
 
 Pre-registration
     ``--print-config-hash`` / ``--dry-run`` resolve the config and print
@@ -76,7 +104,7 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -132,7 +160,9 @@ EFFECTIVE_BATCH_TOKENS = 8192
 DEFAULT_TOKENS = 500_000_000
 DEFAULT_PROMOTE_EVERY = 5_000
 DEFAULT_MILESTONE_TOKENS = 100_000_000
-DEFAULT_VAL_FRACTION = 0.001
+DEFAULT_VAL_FRACTION = 0.01
+DEFAULT_EVAL_BATCH = 16
+DEFAULT_EVAL_MAX_WINDOWS = 4096
 DEFAULT_MAX_WALL_HOURS = 11.0
 DEFAULT_ABORT_BELOW_CU = 41.0
 #: Measured T4 billing rate (RESULTS.md: 3.08 CU for a 2.33 h bake-off run ~ 1.32 CU/h).
@@ -149,14 +179,48 @@ NO_REGRESSION_TOL = 0.02
 #: Probe set names used by --eval-probes when no explicit --eval-probe is passed.
 DEFAULT_PROBE_SETS = (("eval", "eval"), ("eval_shift", "eval_shift"))
 
+#: Dedicated Phase 3 namespace on the HF mirror. Smoke runs never use it, so
+#: --resume-from-hub can never pick a smoke checkpoint (it also deliberately
+#: ignores the global refs/latest.json pointer, which a smoke run could move).
+PHASE3_HUB_PREFIX = "phase3-"
+_PHASE3_HUB_TAG = re.compile(r"^phase3-window-(?:final-)?step(\d+)$")
+
 PREREG_SCHEMA = "tmt3.phase3.prereg.v1"
 ARTIFACT_SCHEMA = "tmt3.phase3.artifact.v1"
 
 VAL_WINDOWS_NOTE = (
-    "val_fraction 0.001 holds out 0.1% of the packed windows for internal "
-    "validation (~161 windows at a 165M-token corpus; train_arm computes the "
-    "exact count from the pinned corpus)"
+    "val_fraction 0.01 holds out 1% of the packed windows for internal "
+    "validation (~5,900 windows at a 600M-token corpus; train_arm computes the "
+    "exact count from the pinned corpus). Internal val is IN-DOMAIN; the "
+    "eval/eval_shift probes are OUT-OF-DOMAIN transfer probes"
 )
+
+#: What each number measures - recorded in every artefact so an in-domain val
+#: CE is never read as a transfer result (or the other way around).
+EVAL_SEMANTICS = {
+    "internal_val": {
+        "domain": "IN-DOMAIN",
+        "note": (
+            "held-out packed windows of the Phase 3 FineWeb-Edu training "
+            "corpus (train_arm's val split), scored as per-window CE mean ± SE"
+        ),
+        "batch": DEFAULT_EVAL_BATCH,
+        "max_windows": DEFAULT_EVAL_MAX_WINDOWS,
+    },
+    "external_probes": {
+        "domain": "OUT-OF-DOMAIN",
+        "sets": ["eval", "eval_shift"],
+        "note": (
+            "read-only transfer probes scored with the CE ruler; never trained "
+            "on, and only run at the 100M milestone and the final promotion "
+            "when --eval-probes is enabled"
+        ),
+    },
+    "comparability": (
+        "internal val and probe CE measure different distributions; they are "
+        "recorded side by side but must not be compared directly"
+    ),
+}
 
 _STEP_RE = re.compile(r"step(\d+)")
 
@@ -194,6 +258,9 @@ class Phase3Config:
     #: Extra checkpoint/eval trigger at this many tokens (0 disables it).
     milestone_tokens: int = DEFAULT_MILESTONE_TOKENS
     val_fraction: float = DEFAULT_VAL_FRACTION
+    #: Internal-val eval batch and the deterministic stride cap (VRAM/time).
+    eval_batch: int = DEFAULT_EVAL_BATCH
+    eval_max_windows: int = DEFAULT_EVAL_MAX_WINDOWS
 
     # -- guards ------------------------------------------------------------
     max_wall_hours: float = DEFAULT_MAX_WALL_HOURS
@@ -212,6 +279,8 @@ class Phase3Config:
     sync: bool = False
     resume: bool = False
     resume_from: str | None = None
+    #: Pull the newest verified Phase 3 checkpoint from the HF mirror first.
+    resume_from_hub: bool = False
     eval_probes: bool = False
     eval_overlap_guard: bool = True
     probe_sets: tuple[tuple[str, str], ...] = ()
@@ -290,12 +359,20 @@ class Phase3Config:
                 for accum in (1, 2, 4, 8)
                 if micro * accum * self.seq_len == EFFECTIVE_BATCH_TOKENS
             ]
+            overshoot = (
+                f" A b{self.batch_size} micro-batch at seq_len {self.seq_len} is "
+                f"already {self.batch_size * self.seq_len} tokens/step, and "
+                "accumulation can only multiply it - it cannot restore "
+                f"{EFFECTIVE_BATCH_TOKENS}."
+                if self.batch_size * self.seq_len >= EFFECTIVE_BATCH_TOKENS
+                else ""
+            )
             raise Phase3Error(
                 f"effective batch = batch_size({self.batch_size}) x "
                 f"grad_accum({self.grad_accum}) x seq_len({self.seq_len}) = "
                 f"{effective} tokens != locked {EFFECTIVE_BATCH_TOKENS}; valid "
                 f"(micro-batch, grad-accum) pairs at seq_len {self.seq_len}: "
-                f"{', '.join(valid)}"
+                f"{', '.join(valid)}.{overshoot}"
             )
         if self.promote_every < 1:
             raise Phase3Error(f"promote_every must be >= 1, got {self.promote_every!r}")
@@ -305,6 +382,15 @@ class Phase3Config:
             )
         if not 0.0 < float(self.val_fraction) < 1.0:
             raise Phase3Error(f"val_fraction must be in (0, 1), got {self.val_fraction!r}")
+        for name in ("eval_batch", "eval_max_windows"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise Phase3Error(f"{name} must be an int >= 1, got {value!r}")
+        if self.resume_from is not None and self.resume_from_hub:
+            raise Phase3Error(
+                "--resume-from (local path) and --resume-from-hub are mutually "
+                "exclusive: pick one source"
+            )
         if not float(self.max_wall_hours) > 0:
             raise Phase3Error(
                 f"max_wall_hours must be > 0, got {self.max_wall_hours!r}"
@@ -356,6 +442,19 @@ def resolve_probe_sets(cfg: Phase3Config) -> list[tuple[str, str]]:
     return list(DEFAULT_PROBE_SETS)
 
 
+def probe_promotion(cfg: Phase3Config, step: int) -> bool:
+    """True iff out-of-domain probes run at this promotion.
+
+    ``--eval-probes`` is off by default; when enabled the probes run ONLY at
+    the 100M milestone and the final promotion, so the intermediate 5,000-step
+    promotions stay cheap (the CE ruler scores every held-out byte).
+    """
+    if not cfg.eval_probes:
+        return False
+    step = int(step)
+    return step == cfg.milestone_step or step == int(cfg.total_steps)
+
+
 def prereg_payload(
     cfg: Phase3Config, corpus: dict, probe_sets: list[tuple[str, str]] | None = None
 ) -> dict:
@@ -393,6 +492,11 @@ def prereg_payload(
         "eval": {
             "eval_probes": bool(cfg.eval_probes),
             "probe_sets": [list(pair) for pair in probe_sets],
+            "probe_schedule": "100M milestone and final promotion only",
+            "probe_domain": "OUT-OF-DOMAIN transfer probes",
+            "internal_val_domain": "IN-DOMAIN FineWeb-Edu held-out windows",
+            "internal_val_batch": cfg.eval_batch,
+            "internal_val_max_windows": cfg.eval_max_windows,
         },
     }
 
@@ -561,12 +665,19 @@ def latest_checkpoint(out_dir: Path) -> Path | None:
 
 
 def start_checkpoint(cfg: Phase3Config) -> Path | None:
-    """The checkpoint a resumed run starts from (``--resume-from`` wins)."""
+    """The checkpoint a resumed run starts from (``--resume-from`` wins).
+
+    Precedence: an explicit local ``--resume-from`` path, then
+    ``--resume-from-hub`` (newest verified Phase 3 checkpoint pulled from the
+    HF mirror into ``run_dir``), then ``--resume`` (newest local checkpoint).
+    """
     if cfg.resume_from is not None:
         path = Path(cfg.resume_from)
         if not path.is_file():
             raise Phase3Error(f"--resume-from checkpoint does not exist: {path}")
         return path
+    if cfg.resume_from_hub:
+        return resume_from_hub(Path(cfg.run_dir))
     if cfg.resume:
         path = latest_checkpoint(Path(cfg.run_dir))
         if path is None:
@@ -576,6 +687,84 @@ def start_checkpoint(cfg: Phase3Config) -> Path | None:
             )
         return path
     return None
+
+
+# ---------------------------------------------------------------------------
+# resume from the HF mirror (Phase 3 namespace only - never smoke checkpoints)
+# ---------------------------------------------------------------------------
+def phase3_hub_tag(tag: str) -> str:
+    """Namespace a promotion tag under the Phase 3 prefix (idempotent)."""
+    tag = str(tag)
+    return tag if tag.startswith(PHASE3_HUB_PREFIX) else PHASE3_HUB_PREFIX + tag
+
+
+def phase3_hub_candidates(remote) -> list[dict]:
+    """Phase 3 manifests on the remote, newest step first.
+
+    Only tags in the Phase 3 namespace are considered. ``refs/latest.json`` is
+    deliberately not consulted: it is a single global pointer that a smoke run
+    can move, and Phase 3 resume must never pull a smoke checkpoint.
+    """
+    rows: list[dict] = []
+    for tag in remote.list_tags():
+        match = _PHASE3_HUB_TAG.match(str(tag))
+        if not match:
+            continue
+        sha256 = remote.remote_sha256(tag)
+        if sha256 is None:
+            continue
+        rows.append({"step": int(match.group(1)), "tag": str(tag), "sha256": str(sha256)})
+    return sorted(rows, key=lambda row: (row["step"], row["tag"]), reverse=True)
+
+
+def resume_from_hub(run_dir: str | Path, *, remote=None) -> Path:
+    """Pull the newest verified Phase 3 checkpoint from HF into ``run_dir``.
+
+    Requires ``TMT_HUB_REMOTE=hf``. The blob is downloaded through the hub
+    remote, re-hashed, cross-checked against the manifest's pinned store fields
+    by ``hub.pull`` and finally verified at its run-dir destination - a resume
+    never starts from unverified bytes. A newer candidate that fails
+    verification is skipped with its reason and the next one is tried.
+    """
+    kind = hub.remote_kind()
+    if kind != SYNC_REMOTE_REQUIRED:
+        raise Phase3Error(
+            f"--resume-from-hub needs TMT_HUB_REMOTE={SYNC_REMOTE_REQUIRED!r}, "
+            f"got {kind!r} (the Phase 3 namespace lives on the HF mirror)"
+        )
+    if remote is None:
+        remote = hub.open_remote()
+    candidates = phase3_hub_candidates(remote)
+    if not candidates:
+        raise Phase3Error(
+            f"no Phase 3 checkpoint on {hub.hf_repo_id()!r} "
+            f"(tags prefixed {PHASE3_HUB_PREFIX!r}); smoke refs are never used"
+        )
+    failures: list[str] = []
+    for candidate in candidates:
+        try:
+            manifest = remote.download_manifest(candidate["sha256"])
+            if _PHASE3_HUB_TAG.match(manifest.tag) is None:
+                raise hub.HubCorruptionError(
+                    f"manifest record is tagged {manifest.tag!r}, outside the "
+                    "Phase 3 namespace"
+                )
+            remote.download_blob(manifest.sha256)
+            checkout = hub.pull(manifest)
+        except hub.HubError as exc:
+            failures.append(f"{candidate['tag']}: {type(exc).__name__}: {exc}")
+            continue
+        dest = Path(run_dir) / "checkpoints" / f"{manifest.tag}.npz"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(Path(checkout).read_bytes())
+        if not hub.verify(dest, manifest):
+            failures.append(f"{candidate['tag']}: run-dir copy did not verify")
+            dest.unlink(missing_ok=True)
+            continue
+        return dest
+    raise Phase3Error(
+        "no Phase 3 checkpoint could be verified: " + "; ".join(failures)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -599,6 +788,8 @@ def pretrain_config(
         "n_heads": cfg.n_heads,
         "promote_every": cfg.promote_every if promote_every is None else promote_every,
         "val_fraction": cfg.val_fraction,
+        "eval_batch": cfg.eval_batch,
+        "eval_max_windows": cfg.eval_max_windows,
         "grad_clip": cfg.grad_clip,
     }
     if cfg.grad_accum != 1:
@@ -683,6 +874,166 @@ def checkpoint_summary(path: str | Path) -> dict:
         "best_bpb": extra.get("best_bpb"),
         "has_grad_scaler": "grad_scaler" in extra,
     }
+
+
+# ---------------------------------------------------------------------------
+# disk hygiene: prune superseded intermediates, never the resume point
+# ---------------------------------------------------------------------------
+def checkpoint_step(path: str | Path) -> int | None:
+    """Step parsed from a checkpoint file name, or None when unparsable."""
+    match = _STEP_RE.search(Path(path).stem)
+    return int(match.group(1)) if match else None
+
+
+def checkpoint_keep_set(
+    checkpoints,
+    *,
+    latest: str | Path | None = None,
+    best_val: str | Path | None = None,
+    milestone_step: int | None = None,
+    final_step: int | None = None,
+) -> set[Path]:
+    """The protected checkpoints of one prune pass (pure: paths in, paths out).
+
+    Always kept: the latest checkpoint (the next segment resumes from it), the
+    100M milestone checkpoint, the best-val checkpoint and the final
+    checkpoint. Everything else in ``checkpoints`` is a superseded
+    intermediate and may be pruned once its bytes are safe in the hub.
+    """
+    paths = [Path(path) for path in checkpoints]
+    keep: set[Path] = set()
+    if latest is not None:
+        keep.add(Path(latest))
+    if best_val is not None:
+        keep.add(Path(best_val))
+    for path in paths:
+        step = checkpoint_step(path)
+        if step is None:
+            continue
+        if milestone_step is not None and step == int(milestone_step):
+            keep.add(path)
+        if final_step is not None and step == int(final_step):
+            keep.add(path)
+    return keep
+
+
+def plan_prune(checkpoints, keep) -> dict[str, list[Path]]:
+    """Split checkpoints into ``keep``/``prune`` lists (pure, order preserving)."""
+    keep_set = {Path(path) for path in keep}
+    candidates = [Path(path) for path in checkpoints]
+    return {
+        "keep": [path for path in candidates if path in keep_set],
+        "prune": [path for path in candidates if path not in keep_set],
+    }
+
+
+def best_val_checkpoint(run_dir: str | Path) -> Path | None:
+    """The checkpoint where best bpb first reached its minimum (metadata only).
+
+    Each checkpoint records the session-best bpb at save time; that value is
+    non-increasing, so the earliest checkpoint carrying the global minimum is
+    the improving one. Reads only the npz metadata, never the weights.
+    """
+    best: tuple[float, int, Path] | None = None
+    for path in sorted((Path(run_dir) / "checkpoints").glob("*.npz")):
+        try:
+            summary = checkpoint_summary(path)
+        except Phase3Error:
+            continue
+        value, step = summary.get("best_bpb"), summary.get("step")
+        if value is None or step is None:
+            continue
+        row = (float(value), int(step), path)
+        if best is None or row[:2] < best[:2]:
+            best = row
+    return None if best is None else best[2]
+
+
+def prune_checkpoints(run_dir: str | Path, *, keep, dry_run: bool = False) -> dict:
+    """Delete superseded run-dir checkpoints whose bytes are safe in the hub.
+
+    A checkpoint is only ever removed when its manifest resolves in the local
+    hub AND the hub blob re-hashes to it: the content-addressed copy is the
+    source of truth, and anything without a verified hub copy is kept with its
+    reason. ``keep`` is :func:`checkpoint_keep_set` (latest, 100M, best-val,
+    final).
+    """
+    root = Path(run_dir) / "checkpoints"
+    plan = plan_prune(sorted(root.glob("*.npz")), keep)
+    removed: list[dict] = []
+    skipped: list[dict] = []
+    for path in plan["prune"]:
+        try:
+            manifest = hub.load_manifest(path.stem)
+        except hub.HubError as exc:
+            skipped.append({"path": str(path), "reason": f"no hub manifest: {exc}"})
+            continue
+        if not hub.verify(hub.blob_path(manifest.sha256), manifest):
+            skipped.append(
+                {"path": str(path), "reason": "hub bytes do not verify"}
+            )
+            continue
+        size = path.stat().st_size
+        if not dry_run:
+            path.unlink()
+        removed.append({"path": str(path), "bytes": size, "sha256": manifest.sha256})
+    return {
+        "dry_run": bool(dry_run),
+        "kept": [str(path) for path in plan["keep"]],
+        "removed": removed,
+        "skipped": skipped,
+        "bytes_freed": sum(item["bytes"] for item in removed),
+    }
+
+
+# ---------------------------------------------------------------------------
+# corpus ids: ONE load for the whole run (uint8, memmap when possible)
+# ---------------------------------------------------------------------------
+def corpus_ids(files) -> np.ndarray:
+    """One uint8 id array for the resolved corpus files, loaded once.
+
+    The byte front-end is the identity, so the corpus bytes ARE the token ids:
+    a single file is memmapped (no copy, page-cache friendly) and several files
+    are copied once into one preallocated array. Passing this to
+    ``train_arm(..., ids_cache=...)`` removes the per-segment full-corpus
+    reload/re-encode across the 14 promotion segments.
+    """
+    paths = [Path(path) for path in files]
+    if not paths:
+        raise Phase3Error("corpus_ids needs at least one corpus file")
+    total = sum(path.stat().st_size for path in paths)
+    if total <= 0:
+        raise Phase3Error("corpus is empty: at least one byte is required")
+    if len(paths) == 1:
+        return np.memmap(paths[0], dtype=np.uint8, mode="r", shape=(total,))
+    ids = np.empty(total, dtype=np.uint8)
+    offset = 0
+    for path in paths:
+        chunk = np.fromfile(path, dtype=np.uint8)
+        ids[offset : offset + chunk.size] = chunk
+        offset += chunk.size
+    return ids[:offset]
+
+
+# ---------------------------------------------------------------------------
+# per-promotion artefacts (never one overwritten metrics file)
+# ---------------------------------------------------------------------------
+def promotion_artifact_path(out: str | Path, step: int) -> Path:
+    """``results/phase3-window-step{N}.json`` next to the consolidated artefact."""
+    out = Path(out)
+    return out.with_name(f"{out.stem}-step{int(step)}.json")
+
+
+def copy_trainer_metrics(
+    run_dir: str | Path, arm: str, step: int
+) -> Path | None:
+    """Copy ``metrics_<arm>.json`` to its step-named file before it is overwritten."""
+    source = Path(run_dir) / f"metrics_{arm}.json"
+    if not source.is_file():
+        return None
+    dest = Path(run_dir) / f"metrics_{arm}-step{int(step):06d}.json"
+    dest.write_bytes(source.read_bytes())
+    return dest
 
 
 # ---------------------------------------------------------------------------
@@ -854,6 +1205,7 @@ def evaluate_probe_set(
         "path": str(path),
         "row": result.as_row(),
         "nats_per_byte": result.nats_per_byte,
+        "bpb": result.nats_per_byte / math.log(2.0),
         "se": result.se,
         "per_domain": result.per_domain,
         "per_domain_se": result.per_domain_se,
@@ -990,18 +1342,47 @@ DESIGN_NOTES = {
         "weights, AdamW, GradScaler, RNG, data order and counters exactly, and each "
         "segment returns that promotion's metrics without duplicating the loop"
     ),
+    "memory": (
+        "the corpus is loaded ONCE as uint8 ids (memmap for one file) and reused "
+        "by every segment via train_arm(ids_cache=...); packed windows stay uint8 "
+        "and are converted to long only per training/eval batch. A 600 MB corpus "
+        "is ~600 MB, not ~17 GB of Python ints / 4.8 GB int64"
+    ),
     "external_eval": (
-        "OFF by default; --eval-probes opts in. Probes are scored read-only with "
-        "the CE ruler at every promotion, never trained on"
+        "OFF by default; --eval-probes opts in and then runs ONLY at the 100M "
+        "milestone and the final promotion. Probes are scored read-only with the "
+        "CE ruler, never trained on. Internal val is IN-DOMAIN; probes are "
+        "OUT-OF-DOMAIN transfer measurements"
+    ),
+    "internal_eval": (
+        "batched validation (default 16, cfg.extras['eval_batch']), per-window CE "
+        "via reduction='none' so mean/SE semantics match the old one-at-a-time "
+        "loop; above 4096 val windows a deterministic stride subsample bounds one "
+        "promotion to ~1-3 min and eval_windows_used/total are recorded"
     ),
     "grad_accum": (
         "micro-batch x grad-accum is validated to keep the effective batch at "
         "8,192 tokens; a non-1 accumulation is refused at run time while "
-        "train_arm has no accumulation support (never a silent downgrade)"
+        "train_arm has no accumulation support (never a silent downgrade). b16/b32 "
+        "are not enabled: at seq_len 1024 b16 is already 16,384 tokens/step and "
+        "accumulation only multiplies"
     ),
     "sync": (
         "--sync requires TMT_HUB_REMOTE=hf; the local hub is a no-op mirror and "
-        "there is deliberately no --allow-local-sync bypass"
+        "there is deliberately no --allow-local-sync bypass. Promotions are "
+        "enqueued under the dedicated phase3- namespace"
+    ),
+    "disk_hygiene": (
+        "after each promotion (and after a verified HF drain) superseded "
+        "intermediates are pruned from run_dir/checkpoints, always keeping the "
+        "latest checkpoint (next resume), the 100M milestone, the best-val and the "
+        "final one; deletion requires the bytes to re-verify in the local hub"
+    ),
+    "resume_from_hub": (
+        "--resume-from-hub needs TMT_HUB_REMOTE=hf; it selects the newest Phase 3 "
+        "manifest by tag from the mirror (never the global latest ref, which a "
+        "smoke run can move), downloads, re-hashes, cross-checks the pinned store "
+        "fields and verifies the run-dir copy before resuming"
     ),
     "wall_clock": (
         "the 11 h cap is checked before every segment, so overshoot is bounded by "
@@ -1053,7 +1434,37 @@ def base_artifact(
         "guards": guards,
         "sync": sync,
         "design": dict(DESIGN_NOTES),
+        "eval_semantics": _jsonable(
+            {
+                **EVAL_SEMANTICS,
+                "internal_val": {
+                    **EVAL_SEMANTICS["internal_val"],
+                    "val_fraction": cfg.val_fraction,
+                    "batch": cfg.eval_batch,
+                    "max_windows": cfg.eval_max_windows,
+                },
+            }
+        ),
+        "external_eval_schedule": {
+            "enabled": bool(cfg.eval_probes),
+            "promotion_steps": (
+                sorted(
+                    {
+                        step
+                        for step in (cfg.milestone_step, cfg.total_steps)
+                        if step is not None
+                    }
+                )
+                if cfg.eval_probes
+                else []
+            ),
+            "note": (
+                "when --eval-probes is on, the out-of-domain probes run only at "
+                "the 100M milestone and the final promotion"
+            ),
+        },
         "promotions": [],
+        "disk_hygiene": {"passes": []},
         "milestone_100m": {
             "status": (
                 "DISABLED"
@@ -1158,6 +1569,8 @@ def promotion_record(
         "tok_per_s": metrics.get("tok_per_s"),
         "skipped_steps": metrics.get("skipped_steps"),
         "optimizer_steps": metrics.get("optimizer_steps"),
+        "eval_windows_used": metrics.get("eval_windows_used"),
+        "eval_windows_total": metrics.get("eval_windows_total"),
     }
     tags = metrics.get("checkpoints") or []
     return {
@@ -1177,6 +1590,20 @@ def promotion_record(
     }
 
 
+def promotion_artifact(artifact: dict, record: dict, metrics: dict, step: int) -> dict:
+    """One self-contained per-promotion artefact (written under its step name)."""
+    return {
+        "tool": "run_phase3",
+        "schema": ARTIFACT_SCHEMA,
+        "date": timestamp(),
+        "config_hash": artifact["prereg"]["config_hash"],
+        "step": int(step),
+        "milestone_100m": bool(record.get("milestone_100m")),
+        "promotion": record,
+        "trainer_metrics": metrics,
+    }
+
+
 def run_phase3(cfg: Phase3Config) -> dict:
     """Run the pre-registered Phase 3 schedule as resume-chained segments."""
     cfg.validate()
@@ -1189,6 +1616,21 @@ def run_phase3(cfg: Phase3Config) -> dict:
         cfg, data_files=data_files, data_provenance=data_provenance
     )
     artifact["status"] = "RUNNING"
+
+    # ONE corpus load for every segment: uint8 ids (memmap for a single file),
+    # handed to train_arm as ids_cache so the 14 promotions never re-read it.
+    corpus = corpus_ids(data_files)
+    artifact["memory"] = {
+        "ids_cache": {
+            "dtype": str(corpus.dtype),
+            "tokens": int(corpus.size),
+            "loaded_once": True,
+            "backing": (
+                "numpy memmap" if isinstance(corpus, np.memmap) else "one uint8 array"
+            ),
+        },
+        "windows": "uint8 packed windows; converted to long per batch only",
+    }
 
     start_ckpt = start_checkpoint(cfg)
     start_step = checkpoint_summary(start_ckpt)["step"] if start_ckpt is not None else 0
@@ -1204,9 +1646,10 @@ def run_phase3(cfg: Phase3Config) -> dict:
             "it is not re-evaluated as a milestone"
         )
     artifact["resume"] = {
-        "requested": bool(cfg.resume or cfg.resume_from),
+        "requested": bool(cfg.resume or cfg.resume_from or cfg.resume_from_hub),
         "resume": bool(cfg.resume),
         "resume_from_arg": cfg.resume_from,
+        "resume_from_hub": bool(cfg.resume_from_hub),
         "start_checkpoint": None if start_ckpt is None else str(start_ckpt),
         "start_step": start_step,
         "note": (
@@ -1234,6 +1677,32 @@ def run_phase3(cfg: Phase3Config) -> dict:
     previous_step = start_step
     previous_checkpoint = None if start_ckpt is None else str(start_ckpt)
     failure: BaseException | None = None
+
+    def prune_now(step: int, latest: Path, when: str) -> None:
+        """Keep latest/100M/best-val/final; delete only hub-verified others."""
+        candidates = sorted((Path(cfg.run_dir) / "checkpoints").glob("*.npz"))
+        keep = checkpoint_keep_set(
+            candidates,
+            latest=latest,
+            best_val=best_val_checkpoint(cfg.run_dir),
+            milestone_step=cfg.milestone_step,
+            final_step=cfg.total_steps,
+        )
+        # The newest checkpoint on disk is what a later --resume would pick:
+        # never prune it, even when the run just failed before recording it.
+        newest = latest_checkpoint(Path(cfg.run_dir))
+        if newest is not None:
+            keep.add(newest)
+        report = prune_checkpoints(cfg.run_dir, keep=keep)
+        report.update(
+            step=int(step),
+            when=when,
+            kept_steps=sorted(
+                checkpoint_step(path) for path in keep if checkpoint_step(path) is not None
+            ),
+        )
+        artifact["disk_hygiene"]["passes"].append(report)
+
     try:
         for index, end in enumerate(boundaries):
             elapsed_h = (
@@ -1249,14 +1718,16 @@ def run_phase3(cfg: Phase3Config) -> dict:
                 steps=end,
                 resume=bool(cfg.resume and first),
                 resume_from=(
-                    cfg.resume_from
+                    (str(start_ckpt) if start_ckpt is not None else None)
                     if first
                     else previous_checkpoint
                 ),
                 promote_every=0,
             )
             segment_started = time.monotonic()
-            metrics = pretrain.train_arm(segment, data_files)
+            # ids_cache: the corpus was loaded once above; data_files is not
+            # read again by the trainer for this segment.
+            metrics = pretrain.train_arm(segment, data_files, ids_cache=corpus)
             wall_s = time.monotonic() - segment_started
             tags = metrics.get("checkpoints") or []
             if not tags:
@@ -1265,13 +1736,31 @@ def run_phase3(cfg: Phase3Config) -> dict:
                 )
             checkpoint = Path(cfg.run_dir) / "checkpoints" / f"{tags[-1]}.npz"
             summary = checkpoint_summary(checkpoint)
-            external = evaluate_promotion(
-                cfg,
-                segment,
-                checkpoint,
-                resolve_probe_sets(cfg),
-                data_files=data_files,
-            )
+            if not cfg.eval_probes:
+                external = evaluate_promotion(
+                    cfg,
+                    segment,
+                    checkpoint,
+                    resolve_probe_sets(cfg),
+                    data_files=data_files,
+                )
+            elif probe_promotion(cfg, end):
+                external = evaluate_promotion(
+                    cfg,
+                    segment,
+                    checkpoint,
+                    resolve_probe_sets(cfg),
+                    data_files=data_files,
+                )
+            else:
+                external = {
+                    "status": "SKIPPED",
+                    "reason": (
+                        "out-of-domain probes run only at the 100M milestone and "
+                        "the final promotion (--eval-probes schedule)"
+                    ),
+                    "sets": {},
+                }
             record = promotion_record(
                 step=end,
                 metrics=metrics,
@@ -1282,14 +1771,20 @@ def run_phase3(cfg: Phase3Config) -> dict:
                 milestone=(end == cfg.milestone_step),
             )
             record["checkpoint_path"] = str(checkpoint)
+            copied = copy_trainer_metrics(cfg.run_dir, cfg.arm, end)
+            record["trainer_metrics_path"] = None if copied is None else str(copied)
             if hook is not None and metrics.get("final_manifest"):
                 no_regression = (
                     None
                     if best_bpb is None or metrics.get("bpb") is None
                     else bool(metrics["bpb"] <= best_bpb * (1.0 + NO_REGRESSION_TOL))
                 )
+                manifest = hub.Manifest.from_dict(metrics["final_manifest"])
+                # Dedicated Phase 3 namespace: resume-from-hub filters on it
+                # and can never pick a smoke-run checkpoint.
+                enqueued = replace(manifest, tag=phase3_hub_tag(manifest.tag))
                 entry = hook.enqueue(
-                    hub.Manifest.from_dict(metrics["final_manifest"]),
+                    enqueued,
                     promoted=True,
                     retain=None,
                     no_regression=no_regression,
@@ -1301,9 +1796,15 @@ def run_phase3(cfg: Phase3Config) -> dict:
                     "state": entry.state,
                     "final": entry.final,
                     "no_regression": entry.no_regression,
+                    "hub_tag": enqueued.tag,
                 }
                 artifact["sync"]["enqueued"].append(entry.to_dict())
             artifact["promotions"].append(record)
+            if cfg.write:
+                write_artifact(
+                    promotion_artifact(artifact, record, metrics, end),
+                    promotion_artifact_path(cfg.out, end),
+                )
             if end == cfg.milestone_step:
                 artifact["milestone_100m"].update(
                     status="RECORDED", promotion_step=end
@@ -1315,6 +1816,8 @@ def run_phase3(cfg: Phase3Config) -> dict:
                     else min(best_bpb, metrics["bpb"])
                 )
             previous_step, previous_checkpoint = end, str(checkpoint)
+            # Never prune the checkpoint the next segment resumes from.
+            prune_now(end, checkpoint, "promotion")
     except BaseException as exc:  # noqa: BLE001 - recorded, then re-raised
         failure = exc
         artifact["status"] = "FAILED"
@@ -1338,6 +1841,13 @@ def run_phase3(cfg: Phase3Config) -> dict:
                 artifact["sync"]["entries"] = [
                     entry.to_dict() for entry in hook.queue.entries()
                 ]
+        if artifact["promotions"]:
+            last = artifact["promotions"][-1]
+            prune_now(
+                last["step"],
+                Path(last["checkpoint_path"]),
+                "after_sync" if hook is not None else "final",
+            )
 
     last = artifact["promotions"][-1] if artifact["promotions"] else None
     complete = last is not None and last["step"] == cfg.total_steps
@@ -1453,7 +1963,11 @@ def build_parser() -> argparse.ArgumentParser:
     budget.add_argument("--milestone-tokens", type=int, default=None,
                         help="extra checkpoint/eval trigger (default 100M; 0 disables)")
     budget.add_argument("--val-fraction", type=float, default=None,
-                        help="internal validation split (default 0.001)")
+                        help="internal validation split (default 0.01)")
+    budget.add_argument("--eval-batch", type=int, default=None,
+                        help="internal-val eval batch (default 16)")
+    budget.add_argument("--eval-max-windows", type=int, default=None,
+                        help="cap val windows per eval via a deterministic stride (default 4096)")
 
     guards = parser.add_argument_group("guards")
     guards.add_argument("--max-wall-hours", type=float, default=None,
@@ -1486,8 +2000,12 @@ def build_parser() -> argparse.ArgumentParser:
                           help="resume the newest checkpoint under --run-dir")
     io_group.add_argument("--resume-from", default=None, metavar="PATH",
                           help="explicit checkpoint (.npz) to resume from")
+    io_group.add_argument("--resume-from-hub", action="store_true",
+                          help="pull the newest verified Phase 3 checkpoint from the "
+                               "HF mirror first (requires TMT_HUB_REMOTE=hf)")
     io_group.add_argument("--eval-probes", action="store_true",
-                          help="score eval/ and eval_shift/ CE read-only at every promotion")
+                          help="score eval/ and eval_shift/ CE read-only at the 100M "
+                               "milestone and the final promotion")
     io_group.add_argument("--eval-probe", action="append", default=None,
                           metavar="NAME=PATH", help="probe set override (repeatable)")
     io_group.add_argument("--no-eval-overlap-guard", action="store_true",
@@ -1529,6 +2047,8 @@ def config_from_args(args, parser: argparse.ArgumentParser) -> Phase3Config:
         ("promote_every", args.promote_every),
         ("milestone_tokens", args.milestone_tokens),
         ("val_fraction", args.val_fraction),
+        ("eval_batch", args.eval_batch),
+        ("eval_max_windows", args.eval_max_windows),
         ("max_wall_hours", args.max_wall_hours),
         ("abort_below_cu", args.abort_below_cu),
         ("cu_per_hour", args.cu_per_hour),
@@ -1545,6 +2065,9 @@ def config_from_args(args, parser: argparse.ArgumentParser) -> Phase3Config:
     overrides["sync"] = bool(args.sync)
     overrides["resume"] = bool(args.resume)
     overrides["resume_from"] = args.resume_from
+    overrides["resume_from_hub"] = bool(args.resume_from_hub)
+    if args.resume_from and args.resume_from_hub:
+        parser.error("--resume-from and --resume-from-hub are mutually exclusive")
     overrides["write"] = not args.no_write
     overrides["eval_probes"] = bool(args.eval_probes)
     overrides["eval_overlap_guard"] = not args.no_eval_overlap_guard

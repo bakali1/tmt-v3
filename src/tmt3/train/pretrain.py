@@ -759,10 +759,34 @@ def _as_bytes(data: Any) -> bytes:
     )
 
 
-def _encode_ids(frontend: FrontEnd, payload: bytes) -> list[int]:
+def _encode_ids(frontend: FrontEnd, payload: bytes):
+    """Token ids for ``payload``; the byte front-end stays a uint8 array.
+
+    ``byte`` is the identity front-end, so it returns ``np.frombuffer`` - a
+    zero-copy uint8 view - instead of a Python list of ints: a 600 MB corpus is
+    600M boxed ints (~17 GB) as a list but 600 MB as uint8. Other front-ends
+    keep their list of token ids.
+    """
     if getattr(frontend, "kind", "byte") == "byte":
-        return list(payload)
+        return np.frombuffer(payload, dtype=np.uint8)
     return frontend.encode(payload.decode("utf-8", errors="replace"))
+
+
+def _packed_windows(ids: np.ndarray, seq_len: int) -> np.ndarray:
+    """``[n_windows, seq_len + 1]`` packed windows, preserving the id dtype.
+
+    A byte stream stays uint8 end to end (600M tokens ~ 600 MB); it is only
+    converted to ``long`` per batch inside the training/eval loop. Tiny streams
+    are tiled until one train + one val window fit.
+    """
+    ids = np.asarray(ids)
+    if ids.size == 0:
+        raise ValueError("no ids: at least one token is required")
+    need = int(seq_len) + 1
+    while ids.size < 2 * need:  # tiny streams: tile to fill one train + one val
+        ids = np.concatenate([ids, ids])
+    n_windows = int(ids.size // need)
+    return ids[: n_windows * need].reshape(n_windows, need)
 
 
 def _split_windows(inputs, targets, val_fraction: float = 0.1):
@@ -975,7 +999,12 @@ def _restore_resume_checkpoint(
     }
 
 
-def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
+def train_arm(
+    cfg: PretrainConfig,
+    data: Any,
+    sync_hook: Any = None,
+    ids_cache: np.ndarray | None = None,
+) -> dict:
     """Train one arm and return metrics (bpb±SE, tok/s, parity, checkpoint tags).
 
     ``data`` is any form :func:`_as_bytes` accepts (bytes, str, path, numpy
@@ -984,6 +1013,13 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
     ``drain_at_exit``); when omitted and ``cfg.sync`` is set, the hook is
     opened for ``cfg.out_dir``. A FAILED drain at session end raises and the
     run stops.
+
+    ``ids_cache`` is the optional already-encoded token-id stream (1-D numpy
+    array): when given, ``data`` is not read or encoded again, so a caller that
+    loaded the corpus once (e.g. a uint8 memmap) can chain several resume
+    segments without re-reading it. For the byte front-end the ids must be
+    uint8 bytes; a non-byte front-end also needs ``data`` to derive bytes per
+    token for bpb.
 
     Resume: ``cfg.resume_from`` loads that checkpoint; ``cfg.resume=True``
     loads the newest checkpoint under ``out_dir/checkpoints``. Weights,
@@ -1011,6 +1047,12 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
     tolerance = float(cfg.extras.get("no_regression_tol", 0.02))
     clip = float(cfg.extras.get("grad_clip", 1.0))
     val_fraction = float(cfg.extras.get("val_fraction", 0.1))
+    eval_batch = int(cfg.extras.get("eval_batch", 16))
+    eval_max_windows = int(cfg.extras.get("eval_max_windows", 4096))
+    if eval_batch < 1:
+        raise ValueError(f"eval_batch must be >= 1, got {eval_batch}")
+    if eval_max_windows < 1:
+        raise ValueError(f"eval_max_windows must be >= 1, got {eval_max_windows}")
 
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
@@ -1052,18 +1094,44 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
 
     # -- packed sequences ---------------------------------------------------
     frontend = model.frontend
-    payload = _as_bytes(data)
-    tokens = _encode_ids(frontend, payload)
-    if not tokens:
-        raise ValueError("data is empty: at least one token is required")
-    # Bits-per-byte needs bytes per token; the byte arm is exactly 1.
-    bytes_per_token = (len(payload) / len(tokens)) if len(tokens) else 1.0
-    ids = np.asarray(tokens, dtype=np.int64)
-    need = seq_len + 1
-    while ids.size < 2 * need:  # tiny streams: tile to fill one train + one val
-        ids = np.concatenate([ids, ids])
-    n_windows = int(ids.size // need)
-    windows = torch.from_numpy(ids[: n_windows * need].reshape(n_windows, need).copy())
+    byte_frontend = getattr(frontend, "kind", "byte") == "byte"
+    if ids_cache is not None:
+        # The caller already holds the corpus ids (one load, e.g. a memmap):
+        # never re-read/re-encode the payload per resume segment.
+        ids = np.asarray(ids_cache)
+        if ids.ndim != 1:
+            raise ValueError(f"ids_cache must be 1-D, got shape {ids.shape}")
+        if ids.size == 0:
+            raise ValueError("ids_cache is empty: at least one token is required")
+        if byte_frontend:
+            bytes_per_token = 1.0  # byte front-end: exactly one token per byte
+        elif data is not None:
+            payload = _as_bytes(data)
+            bytes_per_token = len(payload) / ids.size
+        else:
+            raise ValueError(
+                "data is required with ids_cache for a non-byte front-end "
+                "(bytes per token cannot be inferred from token ids)"
+            )
+        ids_source = "ids_cache"
+    else:
+        payload = _as_bytes(data)
+        tokens = _encode_ids(frontend, payload)
+        if len(tokens) == 0:
+            raise ValueError("data is empty: at least one token is required")
+        # Bits-per-byte needs bytes per token; the byte arm is exactly 1.
+        bytes_per_token = (len(payload) / len(tokens)) if len(tokens) else 1.0
+        ids = np.asarray(tokens)
+        ids_source = "data"
+    if byte_frontend:
+        # Never upcast the byte path: 600M tokens must stay ~600 MB, not 4.8 GB.
+        if ids.dtype != np.uint8:
+            if ids.dtype.kind not in "iu" or int(ids.min()) < 0 or int(ids.max()) > 255:
+                raise ValueError("byte front-end ids must be integers in [0, 255]")
+            ids = ids.astype(np.uint8)
+    else:
+        ids = np.asarray(ids, dtype=np.int64)
+    windows = torch.from_numpy(_packed_windows(ids, seq_len).copy())
     inputs, targets = windows[:, :-1], windows[:, 1:]
     train_x, train_y, val_x, val_y = _split_windows(inputs, targets, val_fraction)
     n_train = int(train_x.shape[0])
@@ -1076,6 +1144,7 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
 
     # -- loss / eval --------------------------------------------------------
     def forward_loss(x, y):
+        x, y = x.long(), y.long()  # byte windows stay uint8 until the batch
         with torch.autocast(
             device_type=device.type, dtype=torch.float16, enabled=use_amp
         ):
@@ -1084,21 +1153,44 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
                 logits.reshape(-1, logits.size(-1)), y.reshape(-1)
             )
 
-    def eval_metrics():
+    def eval_indices(n_windows: int) -> tuple[list[int], int]:
+        """Deterministic stride subsample of the val windows (bounded pass).
+
+        One window at a time is ~0.4 s, so ~5,900 val windows would be ~40 min
+        per promotion. Every ``stride``-th window from 0 keeps the estimate
+        representative and bounds one eval to ~1-3 min; ``eval_windows_used`` /
+        ``eval_windows_total`` are recorded so a subsampled number is never
+        silent.
+        """
+        stride = max(1, math.ceil(n_windows / eval_max_windows))
+        return list(range(0, n_windows, stride))[:eval_max_windows], stride
+
+    #: Per-promotion eval facts (batch size, windows used/total, stride).
+    eval_history: dict[int, dict] = {}
+
+    def eval_metrics(step: int):
         model.eval()
-        losses = []
+        n_val = int(val_x.shape[0])
+        indices, stride = eval_indices(n_val)
+        losses: list[float] = []
         with torch.no_grad(), torch.autocast(
             device_type=device.type, dtype=torch.float16, enabled=use_amp
         ):
-            for i in range(int(val_x.shape[0])):
-                logits = model(val_x[i : i + 1].to(device))
-                losses.append(
-                    float(
-                        torch.nn.functional.cross_entropy(
-                            logits.reshape(-1, logits.size(-1)),
-                            val_y[i : i + 1].to(device).reshape(-1),
-                        )
-                    )
+            for start in range(0, len(indices), eval_batch):
+                chunk = indices[start : start + eval_batch]
+                x = val_x[chunk].to(device).long()
+                y = val_y[chunk].to(device).long()
+                logits = model(x)
+                per_token = torch.nn.functional.cross_entropy(
+                    logits.reshape(-1, logits.size(-1)),
+                    y.reshape(-1),
+                    reduction="none",
+                )
+                # [B, seq] -> one CE per window: the same per-window mean the
+                # one-at-a-time loop computed, so mean/SE semantics are unchanged.
+                losses.extend(
+                    float(value)
+                    for value in per_token.reshape(len(chunk), seq_len).mean(dim=1)
                 )
         model.train()
         val_loss = float(np.mean(losses))
@@ -1108,6 +1200,14 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
             else 0.0
         )
         to_bpb = 1.0 / (_LN2 * bytes_per_token)
+        eval_history[int(step)] = {
+            "batch": eval_batch,
+            "max_windows": eval_max_windows,
+            "windows_used": len(losses),
+            "windows_total": n_val,
+            "stride": stride,
+            "subsampled": len(losses) < n_val,
+        }
         return val_loss, val_loss * to_bpb, spread * to_bpb
 
     # -- promotions + checkpoint sync --------------------------------------
@@ -1143,7 +1243,7 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
                 f"state ({reason}). A checkpoint without optimizer state is not "
                 "resumable; refusing to write it."
             )
-        val_loss, bpb, bpb_se = eval_metrics()
+        val_loss, bpb, bpb_se = eval_metrics(step)
         # RETAIN is a CL-ruler quantity: not measured during pretraining, so
         # it stays None (UNMEASURED is never a pass). NO-REGRESSION is measured
         # against the best bpb seen so far in this session.
@@ -1246,6 +1346,7 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
     elapsed = time.perf_counter() - started
 
     val_loss, bpb, bpb_se = promote(steps, final=True)
+    final_eval = eval_history.get(int(steps), {})
     metrics = {
         "arm": cfg.arm,
         "seed": seed,
@@ -1258,6 +1359,23 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
         "val_loss": val_loss,
         "bpb": bpb,
         "bpb_se": bpb_se,
+        "ids_source": ids_source,
+        "eval": {
+            "batch": eval_batch,
+            "max_windows": eval_max_windows,
+            "windows_used": final_eval.get("windows_used"),
+            "windows_total": final_eval.get("windows_total"),
+            "stride": final_eval.get("stride"),
+            "subsampled": final_eval.get("subsampled"),
+            "per_promotion": {str(step): info for step, info in eval_history.items()},
+            "val_domain": "IN-DOMAIN held-out packed windows of the training stream",
+            "subsample_rule": (
+                "deterministic stride: every ceil(n_windows / max_windows)-th "
+                "window from 0, capped at max_windows"
+            ),
+        },
+        "eval_windows_used": final_eval.get("windows_used"),
+        "eval_windows_total": final_eval.get("windows_total"),
         "tok_per_s": (
             (tokens_seen - start_tokens) / elapsed if elapsed > 0 else float("inf")
         ),

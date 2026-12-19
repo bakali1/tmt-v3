@@ -62,7 +62,7 @@ def _no_training(*args, **kwargs):
 def _fake_train_arm(calls):
     """A stand-in segment: writes a real checkpoint and returns trainer metrics."""
 
-    def fake(cfg, data):
+    def fake(cfg, data, ids_cache=None):
         calls.append(
             {
                 "steps": cfg.steps,
@@ -70,6 +70,7 @@ def _fake_train_arm(calls):
                 "resume_from": cfg.resume_from,
                 "batch_size": cfg.batch_size,
                 "extras": dict(cfg.extras),
+                "ids_cache": ids_cache,
             }
         )
         run_dir = Path(cfg.out_dir)
@@ -85,6 +86,12 @@ def _fake_train_arm(calls):
             extra_state={"skipped_steps": 0, "optimizer_steps": cfg.steps},
         )
         manifest = hub.push(path, tag=tag)
+        # the real trainer writes metrics_<arm>.json before returning; the
+        # runner must copy it under the step name before the next segment
+        # overwrites it.
+        (run_dir / "metrics_window.json").write_text(
+            json.dumps({"arm": "window", "step": cfg.steps}), encoding="utf-8"
+        )
         return {
             "arm": "window",
             "seed": 0,
@@ -132,9 +139,11 @@ def test_dry_run_json_resolves_the_locked_recipe(corpus, capsys):
     trainer = recipe["pretrain"]
     assert trainer["arm"] == "window"
     assert trainer["batch_size"] == 8
-    assert trainer["extras"]["val_fraction"] == 0.001
+    assert trainer["extras"]["val_fraction"] == 0.01
     assert trainer["extras"]["promote_every"] == 5_000
     assert trainer["extras"]["n_heads"] == 8
+    assert trainer["extras"]["eval_batch"] == 16
+    assert trainer["extras"]["eval_max_windows"] == 4096
 
 
 def test_corpus_manifest_sha_changes_the_prereg_hash(corpus):
@@ -385,7 +394,25 @@ def test_fake_run_records_promotions_and_chains_resume(
         tmp_path / "run" / "checkpoints" / "window-final-step000002.npz"
     )
     assert calls[0]["extras"]["promote_every"] == 0  # one promotion per segment
+    # the corpus is loaded ONCE and the same uint8 ids object is reused
+    assert calls[0]["ids_cache"] is calls[1]["ids_cache"]
+    assert calls[0]["ids_cache"].dtype == np.uint8
+    assert calls[0]["ids_cache"].size == 6600  # a.txt + b.txt, manifest excluded
     assert [record["step"] for record in artifact["promotions"]] == [2, 4]
+
+    # per-promotion artefacts: never one overwritten file (the consolidated
+    # results/phase3-window.json stays the final artefact)
+    for step in (2, 4):
+        per_step = json.loads(
+            (tmp_path / f"phase3-window-step{step}.json").read_text()
+        )
+        assert per_step["step"] == step
+        assert per_step["promotion"]["step"] == step
+        assert per_step["trainer_metrics"]["steps"] == step
+        copied = tmp_path / "run" / f"metrics_window-step{step:06d}.json"
+        assert json.loads(copied.read_text()) == {"arm": "window", "step": step}
+        assert artifact["promotions"][step // 2 - 1]["trainer_metrics_path"] == str(copied)
+    assert out.is_file()
 
     first = artifact["promotions"][0]
     for key in (
@@ -425,6 +452,278 @@ def test_wall_clock_cap_stops_before_the_next_segment(corpus, tmp_path, monkeypa
     assert artifact["status"] == "STOPPED_WALL_CLOCK"
     assert artifact["promotions"] == []
     assert artifact["wall_clock"]["stopped"] is True
+
+
+# ---------------------------------------------------------------------------
+# memory-safe corpus load, eval schedule and per-promotion artefacts
+# ---------------------------------------------------------------------------
+def test_val_fraction_default_is_one_percent():
+    assert phase3.DEFAULT_VAL_FRACTION == 0.01
+    cfg = phase3.Phase3Config()
+    assert cfg.val_fraction == 0.01
+    assert phase3.pretrain_config(cfg, steps=10).extras["val_fraction"] == 0.01
+    assert phase3.prereg_payload(cfg, {})["budget"]["val_fraction"] == 0.01
+
+
+def test_artifact_records_which_numbers_are_in_and_out_of_domain():
+    artifact = phase3.scaffold_artifact(phase3.Phase3Config())
+    semantics = artifact["eval_semantics"]
+    assert semantics["internal_val"]["domain"] == "IN-DOMAIN"
+    assert semantics["external_probes"]["domain"] == "OUT-OF-DOMAIN"
+    assert "not be compared" in semantics["comparability"]
+    assert artifact["recipe"]["val_windows_note"].startswith("val_fraction 0.01")
+
+
+def test_probe_schedule_is_milestone_and_final_only():
+    cfg = phase3.Phase3Config(
+        tokens=6 * 8192, milestone_tokens=2 * 8192, eval_probes=True
+    )
+    assert cfg.milestone_step == 2
+    assert phase3.probe_promotion(cfg, 2) is True
+    assert phase3.probe_promotion(cfg, 4) is False  # intermediate: no probes
+    assert phase3.probe_promotion(cfg, 6) is True  # final
+    assert phase3.probe_promotion(phase3.Phase3Config(), 61_035) is False  # off
+    assert phase3.probe_promotion(phase3.Phase3Config(eval_probes=True), 61_035) is True
+
+
+def test_probes_run_only_at_the_milestone_and_final(corpus, hub_dir, tmp_path, monkeypatch):
+    scored: list[int] = []
+    monkeypatch.setattr(phase3.pretrain, "train_arm", _fake_train_arm([]))
+
+    def fake_eval(cfg, segment, checkpoint, probe_sets, *, data_files=()):
+        scored.append(segment.steps)
+        return {"status": "MEASURED", "sets": {"eval": {"bpb": 1.0}}}
+
+    monkeypatch.setattr(phase3, "evaluate_promotion", fake_eval)
+    cfg = phase3.Phase3Config(
+        tokens=6 * 8192,
+        promote_every=2,
+        milestone_tokens=2 * 8192,
+        eval_probes=True,
+        data=(str(corpus),),
+        run_dir=tmp_path / "run",
+        out=tmp_path / "artifact.json",
+    )
+    artifact = phase3.run_phase3(cfg)
+    statuses = {
+        record["step"]: record["external_eval"]["status"]
+        for record in artifact["promotions"]
+    }
+    assert statuses == {2: "MEASURED", 4: "SKIPPED", 6: "MEASURED"}
+    assert scored == [2, 6]  # the CE ruler never runs at the intermediate promotion
+    assert artifact["external_eval_schedule"]["promotion_steps"] == [2, 6]
+
+
+# ---------------------------------------------------------------------------
+# disk hygiene: keep-set and verified pruning
+# ---------------------------------------------------------------------------
+def _make_checkpoint(path, step, *, best_bpb=None, push=True):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    extra = {} if best_bpb is None else {"best_bpb": best_bpb}
+    hub.save_checkpoint(
+        path,
+        params={"w": np.ones(2)},
+        optimizer={"w.m": np.zeros(2)},
+        rng=np.random.default_rng(step),
+        stream_pos=step,
+        step=step,
+        extra_state=extra,
+    )
+    return hub.push(path, tag=path.stem) if push else None
+
+
+def test_keep_set_protects_latest_milestone_best_and_final(tmp_path):
+    paths = {
+        step: tmp_path / "checkpoints" / f"window-step{step:06d}.npz"
+        for step in (2, 4, 6, 8, 10)
+    }
+    for path in paths.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    keep = phase3.checkpoint_keep_set(
+        paths.values(),
+        latest=paths[10],
+        best_val=paths[6],
+        milestone_step=4,
+        final_step=None,
+    )
+    assert keep == {paths[10], paths[6], paths[4]}
+
+    plan = phase3.plan_prune(sorted(paths.values()), keep)
+    assert plan["keep"] == [paths[4], paths[6], paths[10]]
+    assert plan["prune"] == [paths[2], paths[8]]
+    # the resume point survives even when it is the only role it carries
+    assert phase3.checkpoint_keep_set(paths.values(), latest=paths[10]) == {paths[10]}
+
+
+def test_best_val_checkpoint_is_the_earliest_global_minimum(tmp_path, hub_dir):
+    run = tmp_path / "run"
+    for step, value in ((2, 1.0), (4, 0.5), (6, 0.5), (8, 0.7)):
+        _make_checkpoint(run / "checkpoints" / f"window-step{step:06d}.npz", step,
+                         best_bpb=value)
+    assert phase3.best_val_checkpoint(run).name == "window-step000004.npz"
+
+
+def test_prune_deletes_only_hub_verified_superseded_checkpoints(tmp_path, hub_dir):
+    run = tmp_path / "run"
+    paths = {}
+    for step in (2, 4, 6):
+        path = run / "checkpoints" / f"window-step{step:06d}.npz"
+        _make_checkpoint(path, step)
+        paths[step] = path
+    unverified = run / "checkpoints" / "window-step000008.npz"
+    unverified.write_bytes(b"not a checkpoint")  # no hub manifest: never deleted
+    size = paths[4].stat().st_size
+
+    report = phase3.prune_checkpoints(run, keep={paths[2], paths[6]})
+
+    assert [Path(item["path"]) for item in report["removed"]] == [paths[4]]
+    assert report["bytes_freed"] == size
+    assert not paths[4].exists()
+    assert paths[2].exists() and paths[6].exists() and unverified.exists()
+    assert [item["path"] for item in report["skipped"]] == [str(unverified)]
+
+    dry = phase3.prune_checkpoints(run, keep={paths[6]}, dry_run=True)
+    assert [Path(item["path"]) for item in dry["removed"]] == [paths[2]]
+    assert paths[2].exists()  # dry run never deletes
+
+
+# ---------------------------------------------------------------------------
+# resume from the HF mirror (Phase 3 namespace only)
+# ---------------------------------------------------------------------------
+class FakeRemote:
+    """The slice of the HF remote resume-from-hub uses, in memory."""
+
+    def __init__(self, manifests, blobs=None, corrupt=()):
+        self.manifests = {manifest.tag: manifest for manifest in manifests}
+        self.blobs = dict(blobs or {})
+        self.corrupt = set(corrupt)
+        self.downloaded: list[str] = []
+
+    def list_tags(self):
+        return sorted(self.manifests)
+
+    def remote_sha256(self, tag):
+        manifest = self.manifests.get(tag)
+        return None if manifest is None else manifest.sha256
+
+    def download_manifest(self, sha256):
+        for manifest in self.manifests.values():
+            if manifest.sha256 == sha256:
+                return manifest
+        raise hub.ManifestNotFoundError(sha256)
+
+    def download_blob(self, sha256, *, hub_dir=None):
+        self.downloaded.append(sha256)
+        if sha256 in self.corrupt:
+            raise hub.HubCorruptionError(f"remote blob {sha256[:12]} is corrupt")
+        dest = hub.blob_path(sha256, hub_dir)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(Path(self.blobs[sha256]).read_bytes())
+        return dest
+
+
+def _hub_checkpoint(tmp_path, step, *, tag=None):
+    path = tmp_path / f"ck{step}.npz"
+    manifest = _make_checkpoint(path, step, push=False)
+    manifest = hub.push(path, tag=tag or f"phase3-window-step{step:06d}")
+    return path, manifest
+
+
+def test_resume_from_hub_pulls_the_newest_phase3_checkpoint(tmp_path, hub_dir, monkeypatch):
+    monkeypatch.setenv(hub.REMOTE_ENV, "hf")
+    smoke_path, smoke = _hub_checkpoint(tmp_path, 99, tag="window-step000099")
+    old_path, old = _hub_checkpoint(tmp_path, 2, tag="phase3-window-step000002")
+    new_path, new = _hub_checkpoint(tmp_path, 4, tag="phase3-window-final-step000004")
+    remote = FakeRemote(
+        [smoke, old, new],
+        {smoke.sha256: smoke_path, old.sha256: old_path, new.sha256: new_path},
+    )
+    run = tmp_path / "run"
+
+    got = phase3.resume_from_hub(run, remote=remote)
+
+    assert got == run / "checkpoints" / f"{new.tag}.npz"
+    assert hub.verify(got, new)
+    assert remote.downloaded[0] == new.sha256  # newest Phase 3 first, no smoke
+
+
+def test_resume_from_hub_requires_the_hf_remote(tmp_path, hub_dir, monkeypatch):
+    path, manifest = _hub_checkpoint(tmp_path, 2)
+    remote = FakeRemote([manifest], {manifest.sha256: path})
+    monkeypatch.setenv(hub.REMOTE_ENV, "local")
+    with pytest.raises(phase3.Phase3Error, match="TMT_HUB_REMOTE"):
+        phase3.resume_from_hub(tmp_path / "run", remote=remote)
+
+
+def test_resume_from_hub_never_uses_smoke_tags(tmp_path, hub_dir, monkeypatch):
+    monkeypatch.setenv(hub.REMOTE_ENV, "hf")
+    smoke_path, smoke = _hub_checkpoint(tmp_path, 7, tag="smoke-step000007")
+    remote = FakeRemote([smoke], {smoke.sha256: smoke_path})
+    with pytest.raises(phase3.Phase3Error, match="no Phase 3 checkpoint"):
+        phase3.resume_from_hub(tmp_path / "run", remote=remote)
+
+
+def test_resume_from_hub_skips_a_corrupt_newest_and_uses_the_next(
+    tmp_path, hub_dir, monkeypatch
+):
+    monkeypatch.setenv(hub.REMOTE_ENV, "hf")
+    old_path, old = _hub_checkpoint(tmp_path, 2, tag="phase3-window-step000002")
+    new_path, new = _hub_checkpoint(tmp_path, 4, tag="phase3-window-final-step000004")
+    remote = FakeRemote(
+        [old, new],
+        {old.sha256: old_path, new.sha256: new_path},
+        corrupt={new.sha256},
+    )
+    got = phase3.resume_from_hub(tmp_path / "run", remote=remote)
+    assert got == tmp_path / "run" / "checkpoints" / f"{old.tag}.npz"
+    assert hub.verify(got, old)
+
+
+def test_start_checkpoint_pulls_from_hub_first(tmp_path, monkeypatch):
+    pulled = tmp_path / "run" / "checkpoints" / "phase3-window-step000002.npz"
+    monkeypatch.setattr(phase3, "resume_from_hub", lambda run_dir: pulled)
+    cfg = phase3.Phase3Config(resume_from_hub=True, run_dir=tmp_path / "run")
+    assert phase3.start_checkpoint(cfg) == pulled
+    with pytest.raises(phase3.Phase3Error, match="mutually exclusive"):
+        phase3.Phase3Config(
+            resume_from="local.npz", resume_from_hub=True
+        ).validate()
+    with pytest.raises(SystemExit) as excinfo:
+        phase3.main(["--dry-run", "--resume-from", "a.npz", "--resume-from-hub"])
+    assert excinfo.value.code == 2
+
+
+def test_promotions_enqueue_under_the_phase3_namespace(
+    corpus, hub_dir, tmp_path, monkeypatch
+):
+    from tmt3.consolidate import sync
+    from tmt3.train import sync_hook as hook_module
+
+    monkeypatch.setattr(phase3.pretrain, "train_arm", _fake_train_arm([]))
+    hook = hook_module.SyncHook(
+        sync.SyncQueue(tmp_path / "queue.jsonl", policy=sync.SyncPolicy.pretraining()),
+        None,
+    )
+    monkeypatch.setattr(phase3, "open_phase3_sync_hook", lambda cfg: hook)
+    cfg = phase3.Phase3Config(
+        tokens=4 * 8192,
+        promote_every=2,
+        data=(str(corpus),),
+        run_dir=tmp_path / "run",
+        out=tmp_path / "artifact.json",
+        sync=True,
+    )
+    artifact = phase3.run_phase3(cfg)
+
+    tags = [entry.tag for entry in hook.queue.entries()]
+    assert tags == [
+        "phase3-window-final-step000002",
+        "phase3-window-final-step000004",
+    ]
+    assert all(tag.startswith(phase3.PHASE3_HUB_PREFIX) for tag in tags)
+    assert artifact["promotions"][0]["sync"]["hub_tag"] == tags[0]
+
 
 
 # ---------------------------------------------------------------------------
