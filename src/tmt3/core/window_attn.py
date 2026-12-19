@@ -23,6 +23,7 @@ declared role is an error, never a silent ``weight`` default.
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 from dataclasses import dataclass
@@ -98,6 +99,196 @@ def _apply_rope(x, cos, sin):
     return apply_rope(x, cos, sin)
 
 
+if torch is not None:
+    class _FusedLinearBias(torch.autograd.Function):
+        """NN GEMM linear projection with bias, using the shared transpose."""
+
+        @staticmethod
+        def forward(ctx, x, weight, bias):
+            from tmt3.core import _triton_tmt0
+
+            lead = tuple(x.shape[:-1])
+            k_dim = x.shape[-1]
+            n_dim = weight.shape[0]
+            x2 = x.contiguous().reshape(-1, k_dim)
+            wt = _triton_tmt0.transpose_2d(weight.contiguous())
+            if bias is None:
+                y = torch.mm(x2, wt)
+            else:
+                y = torch.addmm(bias, x2, wt)
+            ctx.save_for_backward(x2, weight)
+            ctx.x_shape = tuple(x.shape)
+            ctx.n = n_dim
+            return y.reshape(*lead, n_dim)
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            x2, weight = ctx.saved_tensors
+            n_dim = ctx.n
+            go2 = grad_out.contiguous().reshape(-1, n_dim)
+            gx = torch.mm(go2, weight) if ctx.needs_input_grad[0] else None
+            gw = torch.mm(go2.t(), x2) if ctx.needs_input_grad[1] else None
+            gb = go2.sum(dim=0) if ctx.needs_input_grad[2] else None
+            if gx is not None:
+                gx = gx.reshape(ctx.x_shape)
+            return gx, gw, gb
+
+    class _EfficientWindowAttention(torch.autograd.Function):
+            """Sliding-window SDPA through PyTorch's memory-efficient kernels.
+
+            Forward uses the natively windowed memory-efficient kernel.  On
+            SM50/SM61 its backward kernel does not initialise ``grad_query`` for
+            query blocks whose window misses the first key block, and its
+            lower-right+window mask handling is inconsistent.  We therefore drive
+            the same kernel in query blocks of 64 tokens:
+
+            * query blocks wholly before ``window`` use the causal lower-right mask
+              with the window parameter (no window truncation is active there);
+            * later blocks use the lower-right causal mask without a window and a
+              small additive bias that masks the lower window edge.
+
+            Every block's window touches its first key block, so ``grad_query`` is
+            fully written; ``grad_key``/``grad_value`` block contributions are
+            summed into the full-sequence buffers.  This is exact (bitwise on the
+            target shape) and avoids the uninitialised-gradient bug without any
+            allocator assumptions.
+            """
+
+            @staticmethod
+            def forward(ctx, q, k, v, window, scale):
+                fn = getattr(torch.ops.aten, "_efficient_attention_forward", None)
+                if fn is None:
+                    raise RuntimeError("memory-efficient attention is unavailable")
+                q = q.contiguous()
+                k = k.contiguous()
+                v = v.contiguous()
+                out, lse, seed, offset, max_q, max_k = fn(
+                    q,
+                    k,
+                    v,
+                    bias=None,
+                    cu_seqlens_q=None,
+                    cu_seqlens_k=None,
+                    max_seqlen_q=None,
+                    max_seqlen_k=None,
+                    dropout_p=0.0,
+                    custom_mask_type=1,
+                    compute_log_sumexp=True,
+                    scale=float(scale),
+                    window_size=int(window),
+                )
+                ctx.save_for_backward(q, k, v, out, lse, seed, offset)
+                ctx.window = int(window)
+                ctx.scale = float(scale)
+                return out
+
+            @staticmethod
+            def backward(ctx, grad_out):
+                fn = getattr(torch.ops.aten, "_efficient_attention_backward", None)
+                if fn is None:
+                    raise RuntimeError("memory-efficient attention backward is unavailable")
+                q, k, v, out, lse, seed, offset = ctx.saved_tensors
+                b, t, h, d = q.shape
+                window = ctx.window
+                scale = ctx.scale
+                grad_out = grad_out.contiguous()
+                dq = torch.empty_like(q)
+                dk = torch.zeros_like(k)
+                dv = torch.zeros_like(v)
+                chunk = 64
+
+                # Leading chunk: up to window + 64 query rows can share one call
+                # with top-left causality.  Every query block in it is visited at
+                # key_start == 0, so the kernel's direct store initialises all of
+                # dQ; the kernel also sums its own dK/dV internally, avoiding
+                # repeated cross-chunk accumulation.
+                first_end = min(t, window + chunk)
+                gq, gk, gv, _ = fn(
+                    grad_out[:, :first_end],
+                    q[:, :first_end],
+                    k[:, :first_end],
+                    v[:, :first_end],
+                    None,
+                    out[:, :first_end],
+                    None,
+                    None,
+                    first_end,
+                    first_end,
+                    lse[:, :, :first_end],
+                    0.0,
+                    seed,
+                    offset,
+                    1,
+                    False,
+                    scale=scale,
+                    window_size=window,
+                )
+                dq[:, :first_end].copy_(gq)
+                dk[:, :first_end].add_(gk)
+                dv[:, :first_end].add_(gv)
+
+                # Remaining 64-row query blocks: shifted lower-right causality plus
+                # a tiny additive bias for the lower window edge.  Each call has
+                # one query block, so key_start == 0 again initialises all of dQ.
+                lower_bias = None
+                for t0 in range(first_end, t, chunk):
+                    t1 = min(t, t0 + chunk)
+                    q_len = t1 - t0
+                    k0 = max(0, t0 - window)
+                    kv_len = min(t, t1) - k0
+                    if lower_bias is None:
+                        q_idx = torch.arange(q_len, device=q.device)[:, None]
+                        k_idx = torch.arange(kv_len, device=q.device)[None, :]
+                        mask = torch.zeros(
+                            q_len, kv_len, device=q.device, dtype=q.dtype
+                        ).masked_fill(k_idx <= q_idx, float("-inf"))
+                        lower_bias = mask.view(1, 1, q_len, kv_len).expand(
+                            b, h, q_len, kv_len
+                        )
+                    gq, gk, gv, _ = fn(
+                        grad_out[:, t0:t1],
+                        q[:, t0:t1],
+                        k[:, k0:k0 + kv_len],
+                        v[:, k0:k0 + kv_len],
+                        lower_bias,
+                        out[:, t0:t1],
+                        None,
+                        None,
+                        q_len,
+                        kv_len,
+                        lse[:, :, t0:t1],
+                        0.0,
+                        seed,
+                        offset,
+                        2,
+                        False,
+                        scale=scale,
+                    )
+                    dq[:, t0:t1].copy_(gq)
+                    dk[:, k0:k0 + kv_len].add_(gk)
+                    dv[:, k0:k0 + kv_len].add_(gv)
+                return dq, dk, dv, None, None
+
+
+def _can_use_efficient_window(x, seq_len: int, window: int) -> bool:
+    """Whether the exact block-chunked memory-efficient path can run this call."""
+    if torch is None or x is None:
+        return False
+    try:
+        if not x.is_cuda or x.dtype != torch.float32:
+            return False
+        if seq_len <= 0 or seq_len % 64 or window <= 0 or window % 64:
+            return False
+        if x.shape[-1] > 128 or x.shape[-1] % 8:
+            return False
+        return (
+            hasattr(torch.ops.aten, "_efficient_attention_forward")
+            and hasattr(torch.ops.aten, "_efficient_attention_backward")
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class WindowAttention:
     """Multi-head causal sliding-window attention with RoPE and bounded KV."""
 
@@ -134,6 +325,26 @@ class WindowAttention:
         self._rope_cache: dict[str, tuple[Any, Any]] = {}
 
     # -- internals ---------------------------------------------------------
+    def _linear(self, x, lin):
+        """Linear projection using the fast NN GEMM path where available."""
+        t = torch
+        if (
+            t is not None
+            and x.is_cuda
+            and x.dtype == t.float32
+            and lin.weight.is_cuda
+            and (lin.bias is None or lin.bias.is_cuda)
+            and lin.weight.dtype == t.float32
+        ):
+            try:
+                from tmt3.core import _triton_tmt0
+
+                if _triton_tmt0.triton_available():
+                    return _FusedLinearBias.apply(x, lin.weight, lin.bias)
+            except Exception:  # noqa: BLE001 - fall back to PyTorch Linear
+                pass
+        return lin(x)
+
     def _rope_tables(self, n_pos: int, device: Any = None):
         """``(cos, sin)`` of shape ``[n_pos, d_head // 2]``, float32."""
         half = self.d_head // 2
@@ -182,10 +393,37 @@ class WindowAttention:
             raise ValueError("x must contain at least one token")
         h, dh = self.n_heads, self.d_head
 
-        q, k, v = self.qkv(x).chunk(3, dim=-1)
-        q = q.view(b, seq, h, dh).transpose(1, 2)  # [B, H, T, D]
-        k = k.view(b, seq, h, dh).transpose(1, 2)
-        v = v.view(b, seq, h, dh).transpose(1, 2)
+        use_fast_layout = False
+        if (
+            kv_cache is None
+            and torch.is_grad_enabled()
+            and x.is_cuda
+            and x.dtype == torch.float32
+            and self.qkv.weight.is_cuda
+            and self.qkv.bias is not None
+            and self.qkv.bias.is_cuda
+            and self.qkv.weight.dtype == torch.float32
+        ):
+            try:
+                from tmt3.core import _triton_window_attn
+
+                use_fast_layout = _triton_window_attn.triton_available()
+            except Exception:  # noqa: BLE001
+                use_fast_layout = False
+
+        if use_fast_layout:
+            from tmt3.core import _triton_window_attn
+
+            qkv = _FusedLinearBias.apply(x, self.qkv.weight, None)
+            cos, sin = self._rope_tables(seq, device=x.device)
+            q, k, v = _triton_window_attn.QKVBiasRoPELayout.apply(
+                qkv, self.qkv.bias, cos, sin
+            )
+        else:
+            q, k, v = self._linear(x, self.qkv).chunk(3, dim=-1)
+            q = q.view(b, seq, h, dh).transpose(1, 2)  # [B, H, T, D]
+            k = k.view(b, seq, h, dh).transpose(1, 2)
+            v = v.view(b, seq, h, dh).transpose(1, 2)
 
         if kv_cache is None:
             past_k = past_v = None
@@ -204,6 +442,31 @@ class WindowAttention:
                 if past_v.shape != past_k.shape:
                     raise ValueError("kv_cache k and v shapes differ")
 
+        if use_fast_layout:
+            # q/k/v are already RoPE-rotated and contiguous in [B, T, H, D].
+            scale = 1.0 / math.sqrt(dh)
+            if _can_use_efficient_window(q, seq, self.window):
+                out = _EfficientWindowAttention.apply(q, k, v, self.window, scale)
+            else:
+                mask = self._window_mask(seq, seq, 0, x.device, q.dtype)
+                out = t.nn.functional.scaled_dot_product_attention(
+                    q.transpose(1, 2),
+                    k.transpose(1, 2),
+                    v.transpose(1, 2),
+                    attn_mask=mask,
+                    scale=scale,
+                ).transpose(1, 2)
+            out = out.reshape(b, seq, d)
+            out = self._linear(out, self.o)
+            keep = min(seq, self.window)
+            # View with the public [B, H, L, D] cache shape; no copy needed.
+            new_cache = WindowKVCache(
+                k=k[:, seq - keep:].transpose(1, 2),
+                v=v[:, seq - keep:].transpose(1, 2),
+                pos=seq,
+            )
+            return out, new_cache
+
         cos, sin = self._rope_tables(offset + seq, device=x.device)
         q = _apply_rope(q, cos[offset:], sin[offset:])
         k = _apply_rope(k, cos[offset:], sin[offset:])
@@ -216,17 +479,29 @@ class WindowAttention:
         kv_len = k_all.shape[2]
         prefix = kv_len - seq
 
-        if prefix == 0 and kv_len <= self.window:
-            out = t.nn.functional.scaled_dot_product_attention(
-                q, k_all, v_all, is_causal=True
+        if prefix == 0 and _can_use_efficient_window(q.transpose(1, 2).contiguous(), seq, self.window):
+            # Fallback (e.g. cache-shaped layout): use the native kernel.
+            out = _EfficientWindowAttention.apply(
+                q.transpose(1, 2).contiguous(),
+                k_all.transpose(1, 2).contiguous(),
+                v_all.transpose(1, 2).contiguous(),
+                self.window,
+                1.0 / math.sqrt(dh),
             )
+            out = out.reshape(b, seq, d)
         else:
-            mask = self._window_mask(seq, kv_len, prefix, x.device, q.dtype)
-            out = t.nn.functional.scaled_dot_product_attention(
-                q, k_all, v_all, attn_mask=mask
-            )
+            if prefix == 0 and kv_len <= self.window:
+                out = t.nn.functional.scaled_dot_product_attention(
+                    q, k_all, v_all, is_causal=True
+                )
+            else:
+                mask = self._window_mask(seq, kv_len, prefix, x.device, q.dtype)
+                out = t.nn.functional.scaled_dot_product_attention(
+                    q, k_all, v_all, attn_mask=mask
+                )
+            out = out.transpose(1, 2).reshape(b, seq, d)
 
-        out = self.o(out.transpose(1, 2).reshape(b, seq, d))
+        out = self._linear(out, self.o)
 
         keep = min(kv_len, self.window)
         new_cache = WindowKVCache(
