@@ -14,7 +14,7 @@ retagged, resumed or modified.
 | Phase 3 result | final bpb 1.38411 +/- 0.00367 (internal val); probes eval 1.32470, eval_shift 1.30798 | phase3-window.json |
 | Probe bytes | eval 120,000 B / 6 slices (tinystories_valid, wiki_tinystories_005); eval_shift 60,000 B / 3 slices (tinystories_v2gpt4_valid) | phase3-window.json |
 | Recipe | lr 3e-4 constant (never decayed), wd 0.1, clip 1.0, batch 8 x 1024, fp16-amp + torch.compile on T4 | phase3-window.json recipe |
-| rima | MX150 4096 MiB (torch sees 4034), driver 580.178.04, sm_61, torch 2.7.1+cu126, Triton 3.3.1, 8 cores, 11.8 GB RAM | measured via ssh |
+| rima | MX150 4096 MiB (torch sees 4034), driver 580.178.04, sm_61, torch 2.7.1+cu126 (pinned; PyTorch `2.14` (`cu126`) is the final prebuilt Pascal/sm_61 wheel release - no upgrades), Triton 3.3.1, 8 cores, 11.8 GB RAM | measured via ssh |
 
 Correction to the working brief: the "~39.5M params / 158 MB" figure is stale.
 The repo's measured count is 49.36M (SwiGLU MLP = 3 matrices/layer), and the

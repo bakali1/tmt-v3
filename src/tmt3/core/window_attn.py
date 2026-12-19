@@ -23,13 +23,20 @@ declared role is an error, never a silent ``weight`` default.
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 from dataclasses import dataclass
 from typing import Any
 
 from tmt3.core.param_roles import ROLES
-from tmt3.core.rope import DEFAULT_ROPE_BASE, RoPE, apply_rope, rope_tables
+from tmt3.core.rope import (
+    DEFAULT_ROPE_BASE,
+    RoPE,
+    apply_rope,
+    apply_rope_complex,
+    rope_tables,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +73,83 @@ def _require_torch():
     return torch
 
 
+# ---------------------------------------------------------------------------
+# capability gate: Pascal (MX150 / sm_61) FP32 kernels
+# ---------------------------------------------------------------------------
+#: Environment flag that opts into the Pascal FP32 Triton / SM61 kernel line.
+MX150_KERNELS_ENV = "TMT_MX150_KERNELS"
+#: The only CUDA compute capability those kernels are validated on (MX150).
+MX150_COMPUTE_CAPABILITY = (6, 1)
+
+
+def _autocast_active(t) -> bool:
+    """True when any torch autocast context (CUDA or CPU) is active."""
+    fn = getattr(t, "is_autocast_enabled", None)
+    if fn is not None:
+        for args in ((), ("cuda",), ("cpu",)):
+            try:
+                if fn(*args):
+                    return True
+            except TypeError:
+                continue
+            except Exception:  # noqa: BLE001
+                continue
+    return False
+
+
+def mx150_kernels_enabled(device=None, dtype=None) -> bool:
+    """Single capability gate for the Pascal (MX150 / sm_61) FP32 kernels.
+
+    The Triton / NN-GEMM / SM61 memory-efficient attention workaround line is
+    reachable ONLY when ALL hold:
+
+    * env ``TMT_MX150_KERNELS=1`` (explicit opt-in, off by default);
+    * the CUDA device compute capability is exactly ``(6, 1)``;
+    * activations are ``float32`` (never FP16 or any AMP dtype);
+    * no torch autocast context is active;
+    * not tracing under ``torch.compile``.
+
+    Every entry point that could touch ``_triton_window_attn``, the fused
+    NN-GEMM linear or ``_EfficientWindowAttention`` checks this predicate; when
+    it is False the layer takes the existing pure-torch window attention path.
+    """
+    if os.environ.get(MX150_KERNELS_ENV) != "1":
+        return False
+    t = torch
+    if t is None:
+        return False
+    try:
+        if dtype is None:
+            dtype = t.float32
+        if dtype != t.float32:
+            return False
+        if _autocast_active(t):
+            return False
+        compiler = getattr(t, "compiler", None)
+        if compiler is not None:
+            is_compiling = getattr(compiler, "is_compiling", None)
+            if is_compiling is not None and is_compiling():
+                return False
+        else:
+            dynamo = getattr(t, "_dynamo", None)
+            if dynamo is not None and getattr(
+                dynamo, "is_compiling", lambda: False
+            )():
+                return False
+        if device is None:
+            if not t.cuda.is_available():
+                return False
+            cap = t.cuda.get_device_capability()
+        else:
+            dev = t.device(device)
+            if dev.type != "cuda":
+                return False
+            cap = t.cuda.get_device_capability(dev)
+        return tuple(int(part) for part in cap) == MX150_COMPUTE_CAPABILITY
+    except Exception:  # noqa: BLE001 - any probe failure means "disabled"
+        return False
+
+
 @dataclass
 class WindowKVCache:
     """Bounded KV cache for :class:`WindowAttention`.
@@ -74,18 +158,88 @@ class WindowKVCache:
     recent already-rotated keys/values. ``pos`` is the absolute position of the
     next token to be fed (the RoPE offset), so it keeps counting past
     truncation.
+
+    ``ring`` selects the two cache contracts:
+
+    * ``ring=False`` (the default, and everything :meth:`WindowAttention.forward`
+      returns): a VALUE cache. ``k``/``v`` are exactly the cached keys/values
+      and are never mutated - every call returns a new cache.
+    * ``ring=True``: a SERVING WORKSPACE built by :func:`ring_cache_from`.
+      ``k``/``v`` are preallocated ``[B, H, capacity, D]`` buffers, token ``p``
+      lives in slot ``p % capacity`` and :meth:`WindowAttention.forward_ring_`
+      appends in place. This is what removes the per-step ``torch.cat`` and the
+      repeated cache copies from the serving loop; it is mutable by design and
+      the serving loop owns it (a value cache is never mutated).
     """
 
     k: Any
     v: Any
     pos: int = 0
+    ring: bool = False
 
     @property
     def length(self) -> int:
         """Number of cached key/value positions (never more than the window)."""
         if self.k is None:
             return 0
+        if self.ring:
+            # A ring workspace is append-only from position 0, so the valid
+            # entries are min(pos, capacity).
+            return min(int(self.pos), int(self.k.shape[2]))
         return int(self.k.shape[2])
+
+    @property
+    def capacity(self) -> int:
+        """Allocated slots (``k.shape[2]``); only meaningful for a ring cache."""
+        if self.k is None:
+            return 0
+        return int(self.k.shape[2])
+
+
+def ring_cache_from(cache: WindowKVCache, capacity: int) -> WindowKVCache:
+    """Copy a value cache into a fresh preallocated ring workspace.
+
+    The returned cache has ``[B, H, capacity, D]`` zeroed buffers with the
+    cached tokens placed at their absolute slots (``slot = position %
+    capacity``), so the serving loop can append in place without ever growing
+    or reallocating. ``capacity`` is normally the layer's ``window``: a full
+    buffer then holds exactly the window, and single-query attention over it
+    needs no mask (key order does not matter without a causal mask).
+
+    The input cache is not modified and not referenced by the result.
+    """
+    t = _require_torch()
+    if not isinstance(cache, WindowKVCache):
+        raise TypeError(f"cache must be a WindowKVCache, got {type(cache)!r}")
+    if cache.ring:
+        raise ValueError("ring_cache_from expects a value cache, got a ring cache")
+    if cache.k is None:
+        raise ValueError("cannot build a ring cache from an empty cache")
+    capacity = int(capacity)
+    if capacity < 1:
+        raise ValueError(f"capacity must be >= 1, got {capacity}")
+    k_src, v_src = cache.k, cache.v
+    if k_src.dim() != 4 or v_src.shape != k_src.shape:
+        raise ValueError(
+            f"value cache must be [B, H, L, D] with matching v, got "
+            f"{tuple(k_src.shape)} / {tuple(v_src.shape)}"
+        )
+    b, h, length, dh = (int(s) for s in k_src.shape)
+    pos = int(cache.pos)
+    keep = min(length, capacity)
+    k = t.zeros(b, h, capacity, dh, device=k_src.device, dtype=k_src.dtype)
+    v = t.zeros(b, h, capacity, dh, device=v_src.device, dtype=v_src.dtype)
+    # Oldest kept source entry is absolute position pos - keep; it lives in
+    # slot (pos - keep) % capacity and the following entries wrap from there.
+    start = (pos - keep) % capacity
+    first = min(keep, capacity - start)
+    if first:
+        k[:, :, start:start + first].copy_(k_src[:, :, length - keep:length - keep + first])
+        v[:, :, start:start + first].copy_(v_src[:, :, length - keep:length - keep + first])
+    if keep > first:
+        k[:, :, :keep - first].copy_(k_src[:, :, length - keep + first:])
+        v[:, :, :keep - first].copy_(v_src[:, :, length - keep + first:])
+    return WindowKVCache(k=k, v=v, pos=pos, ring=True)
 
 
 def _apply_rope(x, cos, sin):
@@ -96,6 +250,204 @@ def _apply_rope(x, cos, sin):
     under AMP, then casts back to the input dtype).
     """
     return apply_rope(x, cos, sin)
+
+
+if torch is not None:
+    class _FusedLinearBias(torch.autograd.Function):
+        """NN GEMM linear projection with bias, using the shared transpose."""
+
+        @staticmethod
+        def forward(ctx, x, weight, bias):
+            lead = tuple(x.shape[:-1])
+            k_dim = x.shape[-1]
+            n_dim = weight.shape[0]
+            x2 = x.contiguous().reshape(-1, k_dim)
+            wc = weight.contiguous()
+            wt = wc.t()
+            try:
+                from tmt3.core import _triton_tmt0
+
+                if _triton_tmt0.triton_available():
+                    wt = _triton_tmt0.transpose_2d(wc)
+            except Exception:  # noqa: BLE001 - pure-torch transpose fallback
+                pass
+            if bias is None:
+                y = torch.mm(x2, wt)
+            else:
+                y = torch.addmm(bias, x2, wt)
+            ctx.save_for_backward(x2, weight)
+            ctx.x_shape = tuple(x.shape)
+            ctx.n = n_dim
+            return y.reshape(*lead, n_dim)
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            x2, weight = ctx.saved_tensors
+            n_dim = ctx.n
+            go2 = grad_out.contiguous().reshape(-1, n_dim)
+            gx = torch.mm(go2, weight) if ctx.needs_input_grad[0] else None
+            gw = torch.mm(go2.t(), x2) if ctx.needs_input_grad[1] else None
+            gb = go2.sum(dim=0) if ctx.needs_input_grad[2] else None
+            if gx is not None:
+                gx = gx.reshape(ctx.x_shape)
+            return gx, gw, gb
+
+    class _EfficientWindowAttention(torch.autograd.Function):
+            """Sliding-window SDPA through PyTorch's memory-efficient kernels.
+
+            Forward uses the natively windowed memory-efficient kernel.  On
+            SM50/SM61 its backward kernel does not initialise ``grad_query`` for
+            query blocks whose window misses the first key block, and its
+            lower-right+window mask handling is inconsistent.  We therefore drive
+            the same kernel in query blocks of 64 tokens:
+
+            * query blocks wholly before ``window`` use the causal lower-right mask
+              with the window parameter (no window truncation is active there);
+            * later blocks use the lower-right causal mask without a window and a
+              small additive bias that masks the lower window edge.
+
+            Every block's window touches its first key block, so ``grad_query`` is
+            fully written; ``grad_key``/``grad_value`` block contributions are
+            summed into the full-sequence buffers.  This is exact (bitwise on the
+            target shape) and avoids the uninitialised-gradient bug without any
+            allocator assumptions.
+            """
+
+            @staticmethod
+            def forward(ctx, q, k, v, window, scale):
+                fn = getattr(torch.ops.aten, "_efficient_attention_forward", None)
+                if fn is None:
+                    raise RuntimeError("memory-efficient attention is unavailable")
+                q = q.contiguous()
+                k = k.contiguous()
+                v = v.contiguous()
+                out, lse, seed, offset, max_q, max_k = fn(
+                    q,
+                    k,
+                    v,
+                    bias=None,
+                    cu_seqlens_q=None,
+                    cu_seqlens_k=None,
+                    max_seqlen_q=None,
+                    max_seqlen_k=None,
+                    dropout_p=0.0,
+                    custom_mask_type=1,
+                    compute_log_sumexp=True,
+                    scale=float(scale),
+                    window_size=int(window),
+                )
+                ctx.save_for_backward(q, k, v, out, lse, seed, offset)
+                ctx.window = int(window)
+                ctx.scale = float(scale)
+                return out
+
+            @staticmethod
+            def backward(ctx, grad_out):
+                fn = getattr(torch.ops.aten, "_efficient_attention_backward", None)
+                if fn is None:
+                    raise RuntimeError("memory-efficient attention backward is unavailable")
+                q, k, v, out, lse, seed, offset = ctx.saved_tensors
+                b, t, h, d = q.shape
+                window = ctx.window
+                scale = ctx.scale
+                grad_out = grad_out.contiguous()
+                dq = torch.empty_like(q)
+                dk = torch.zeros_like(k)
+                dv = torch.zeros_like(v)
+                chunk = 64
+
+                # Leading chunk: up to window + 64 query rows can share one call
+                # with top-left causality.  Every query block in it is visited at
+                # key_start == 0, so the kernel's direct store initialises all of
+                # dQ; the kernel also sums its own dK/dV internally, avoiding
+                # repeated cross-chunk accumulation.
+                first_end = min(t, window + chunk)
+                gq, gk, gv, _ = fn(
+                    grad_out[:, :first_end],
+                    q[:, :first_end],
+                    k[:, :first_end],
+                    v[:, :first_end],
+                    None,
+                    out[:, :first_end],
+                    None,
+                    None,
+                    first_end,
+                    first_end,
+                    lse[:, :, :first_end],
+                    0.0,
+                    seed,
+                    offset,
+                    1,
+                    False,
+                    scale=scale,
+                    window_size=window,
+                )
+                dq[:, :first_end].copy_(gq)
+                dk[:, :first_end].add_(gk)
+                dv[:, :first_end].add_(gv)
+
+                # Remaining 64-row query blocks: shifted lower-right causality plus
+                # a tiny additive bias for the lower window edge.  Each call has
+                # one query block, so key_start == 0 again initialises all of dQ.
+                lower_bias = None
+                for t0 in range(first_end, t, chunk):
+                    t1 = min(t, t0 + chunk)
+                    q_len = t1 - t0
+                    k0 = max(0, t0 - window)
+                    kv_len = min(t, t1) - k0
+                    if lower_bias is None:
+                        q_idx = torch.arange(q_len, device=q.device)[:, None]
+                        k_idx = torch.arange(kv_len, device=q.device)[None, :]
+                        mask = torch.zeros(
+                            q_len, kv_len, device=q.device, dtype=q.dtype
+                        ).masked_fill(k_idx <= q_idx, float("-inf"))
+                        lower_bias = mask.view(1, 1, q_len, kv_len).expand(
+                            b, h, q_len, kv_len
+                        )
+                    gq, gk, gv, _ = fn(
+                        grad_out[:, t0:t1],
+                        q[:, t0:t1],
+                        k[:, k0:k0 + kv_len],
+                        v[:, k0:k0 + kv_len],
+                        lower_bias,
+                        out[:, t0:t1],
+                        None,
+                        None,
+                        q_len,
+                        kv_len,
+                        lse[:, :, t0:t1],
+                        0.0,
+                        seed,
+                        offset,
+                        2,
+                        False,
+                        scale=scale,
+                    )
+                    dq[:, t0:t1].copy_(gq)
+                    dk[:, k0:k0 + kv_len].add_(gk)
+                    dv[:, k0:k0 + kv_len].add_(gv)
+                return dq, dk, dv, None, None
+
+
+def _can_use_efficient_window(x, seq_len: int, window: int) -> bool:
+    """Whether the exact block-chunked memory-efficient path can run this call."""
+    if torch is None or x is None:
+        return False
+    if not mx150_kernels_enabled(getattr(x, "device", None), getattr(x, "dtype", None)):
+        return False
+    try:
+        if not x.is_cuda or x.dtype != torch.float32:
+            return False
+        if seq_len <= 0 or seq_len % 64 or window <= 0 or window % 64:
+            return False
+        if x.shape[-1] > 128 or x.shape[-1] % 8:
+            return False
+        return (
+            hasattr(torch.ops.aten, "_efficient_attention_forward")
+            and hasattr(torch.ops.aten, "_efficient_attention_backward")
+        )
+    except Exception:  # noqa: BLE001
+        return False
 
 
 class WindowAttention:
@@ -132,8 +484,30 @@ class WindowAttention:
 
         # RoPE tables grow on demand (doubling); float32 always (plan §5).
         self._rope_cache: dict[str, tuple[Any, Any]] = {}
+        #: Serving-path complex rotation (cos + i sin) per device, same tables.
+        self._rope_rot_cache: dict[str, Any] = {}
 
     # -- internals ---------------------------------------------------------
+    def _linear(self, x, lin):
+        """Linear projection using the fast NN GEMM path where available."""
+        t = torch
+        if (
+            t is not None
+            and mx150_kernels_enabled(x.device, x.dtype)
+            and x.is_cuda
+            and lin.weight.is_cuda
+            and (lin.bias is None or lin.bias.is_cuda)
+            and lin.weight.dtype == t.float32
+        ):
+            try:
+                from tmt3.core import _triton_tmt0
+
+                if _triton_tmt0.triton_available():
+                    return _FusedLinearBias.apply(x, lin.weight, lin.bias)
+            except Exception:  # noqa: BLE001 - fall back to PyTorch Linear
+                pass
+        return lin(x)
+
     def _rope_tables(self, n_pos: int, device: Any = None):
         """``(cos, sin)`` of shape ``[n_pos, d_head // 2]``, float32."""
         half = self.d_head // 2
@@ -147,6 +521,22 @@ class WindowAttention:
             self._rope_cache[key] = cached
         cos, sin = cached
         return cos[:n_pos], sin[:n_pos]
+
+    def _rope_rot(self, n_pos: int, device: Any = None):
+        """``cos + i sin`` of shape ``[n_pos, d_head // 2]`` (complex64).
+
+        Same tables as :meth:`_rope_tables`, cached as one complex rotation so
+        the serving step pays a single complex multiply instead of the
+        elementwise chain of :func:`~tmt3.core.rope.apply_rope`.
+        """
+        t = _require_torch()
+        key = str(device)
+        cached = self._rope_rot_cache.get(key)
+        if cached is None or cached.shape[0] < n_pos:
+            cos, sin = self._rope_tables(n_pos, device)
+            cached = t.complex(cos, sin)
+            self._rope_rot_cache[key] = cached
+        return cached[:n_pos]
 
     def _window_mask(self, q_len: int, kv_len: int, prefix: int, device, dtype):
         """Additive ``[q_len, kv_len]`` mask: 0 allowed, -inf outside the window.
@@ -182,10 +572,37 @@ class WindowAttention:
             raise ValueError("x must contain at least one token")
         h, dh = self.n_heads, self.d_head
 
-        q, k, v = self.qkv(x).chunk(3, dim=-1)
-        q = q.view(b, seq, h, dh).transpose(1, 2)  # [B, H, T, D]
-        k = k.view(b, seq, h, dh).transpose(1, 2)
-        v = v.view(b, seq, h, dh).transpose(1, 2)
+        use_fast_layout = False
+        if (
+            kv_cache is None
+            and torch.is_grad_enabled()
+            and mx150_kernels_enabled(x.device, x.dtype)
+            and x.is_cuda
+            and self.qkv.weight.is_cuda
+            and self.qkv.bias is not None
+            and self.qkv.bias.is_cuda
+            and self.qkv.weight.dtype == torch.float32
+        ):
+            try:
+                from tmt3.core import _triton_window_attn
+
+                use_fast_layout = _triton_window_attn.triton_available()
+            except Exception:  # noqa: BLE001
+                use_fast_layout = False
+
+        if use_fast_layout:
+            from tmt3.core import _triton_window_attn
+
+            qkv = _FusedLinearBias.apply(x, self.qkv.weight, None)
+            cos, sin = self._rope_tables(seq, device=x.device)
+            q, k, v = _triton_window_attn.QKVBiasRoPELayout.apply(
+                qkv, self.qkv.bias, cos, sin
+            )
+        else:
+            q, k, v = self._linear(x, self.qkv).chunk(3, dim=-1)
+            q = q.view(b, seq, h, dh).transpose(1, 2)  # [B, H, T, D]
+            k = k.view(b, seq, h, dh).transpose(1, 2)
+            v = v.view(b, seq, h, dh).transpose(1, 2)
 
         if kv_cache is None:
             past_k = past_v = None
@@ -204,9 +621,41 @@ class WindowAttention:
                 if past_v.shape != past_k.shape:
                     raise ValueError("kv_cache k and v shapes differ")
 
-        cos, sin = self._rope_tables(offset + seq, device=x.device)
-        q = _apply_rope(q, cos[offset:], sin[offset:])
-        k = _apply_rope(k, cos[offset:], sin[offset:])
+        if use_fast_layout:
+            # q/k/v are already RoPE-rotated and contiguous in [B, T, H, D].
+            scale = 1.0 / math.sqrt(dh)
+            if _can_use_efficient_window(q, seq, self.window):
+                out = _EfficientWindowAttention.apply(q, k, v, self.window, scale)
+            else:
+                mask = self._window_mask(seq, seq, 0, x.device, q.dtype)
+                out = t.nn.functional.scaled_dot_product_attention(
+                    q.transpose(1, 2),
+                    k.transpose(1, 2),
+                    v.transpose(1, 2),
+                    attn_mask=mask,
+                    scale=scale,
+                ).transpose(1, 2)
+            out = out.reshape(b, seq, d)
+            out = self._linear(out, self.o)
+            keep = min(seq, self.window)
+            # View with the public [B, H, L, D] cache shape; no copy needed.
+            new_cache = WindowKVCache(
+                k=k[:, seq - keep:].transpose(1, 2),
+                v=v[:, seq - keep:].transpose(1, 2),
+                pos=seq,
+            )
+            return out, new_cache
+
+        if seq == 1:
+            # One-token step: same tables, one complex multiply instead of the
+            # elementwise chain (launch-bound at serving batch 1).
+            rot = self._rope_rot(offset + 1, device=x.device)
+            q = apply_rope_complex(q, rot[offset:])
+            k = apply_rope_complex(k, rot[offset:])
+        else:
+            cos, sin = self._rope_tables(offset + seq, device=x.device)
+            q = _apply_rope(q, cos[offset:], sin[offset:])
+            k = _apply_rope(k, cos[offset:], sin[offset:])
 
         if past_k is not None:
             k_all = t.cat((past_k, k), dim=2)
@@ -216,17 +665,39 @@ class WindowAttention:
         kv_len = k_all.shape[2]
         prefix = kv_len - seq
 
-        if prefix == 0 and kv_len <= self.window:
-            out = t.nn.functional.scaled_dot_product_attention(
-                q, k_all, v_all, is_causal=True
+        if prefix == 0 and _can_use_efficient_window(
+            q.transpose(1, 2).contiguous(), seq, self.window
+        ):
+            # Gated MX150 path: exact block-chunked memory-efficient kernel.
+            out = _EfficientWindowAttention.apply(
+                q.transpose(1, 2).contiguous(),
+                k_all.transpose(1, 2).contiguous(),
+                v_all.transpose(1, 2).contiguous(),
+                self.window,
+                1.0 / math.sqrt(dh),
             )
+            out = out.reshape(b, seq, d)
+            out = self._linear(out, self.o)
         else:
-            mask = self._window_mask(seq, kv_len, prefix, x.device, q.dtype)
-            out = t.nn.functional.scaled_dot_product_attention(
-                q, k_all, v_all, attn_mask=mask
-            )
-
-        out = self.o(out.transpose(1, 2).reshape(b, seq, d))
+            if seq == 1:
+                # A single query is the newest token: every key is in its past,
+                # so no causal mask is needed - only the window bound. Slice to
+                # the last `window` keys (a view) and skip building the mask.
+                if kv_len > self.window:
+                    k_all = k_all[:, :, kv_len - self.window:]
+                    v_all = v_all[:, :, kv_len - self.window:]
+                out = t.nn.functional.scaled_dot_product_attention(q, k_all, v_all)
+            elif prefix == 0 and kv_len <= self.window:
+                out = t.nn.functional.scaled_dot_product_attention(
+                    q, k_all, v_all, is_causal=True
+                )
+            else:
+                mask = self._window_mask(seq, kv_len, prefix, x.device, q.dtype)
+                out = t.nn.functional.scaled_dot_product_attention(
+                    q, k_all, v_all, attn_mask=mask
+                )
+            out = out.transpose(1, 2).reshape(b, seq, d)
+            out = self._linear(out, self.o)
 
         keep = min(kv_len, self.window)
         new_cache = WindowKVCache(
@@ -235,6 +706,69 @@ class WindowAttention:
             pos=offset + seq,
         )
         return out, new_cache
+
+    def forward_ring_(self, x, cache: WindowKVCache):
+        """One-token step that appends to a ring workspace IN PLACE.
+
+        ``x`` is ``[B, 1, d_model]`` and ``cache`` is a ``ring=True`` cache from
+        :func:`ring_cache_from` (capacity == ``window``). The new key/value is
+        written to slot ``pos % capacity`` and the cache's ``pos`` advances; no
+        tensor is grown, concatenated or reallocated. Returns ``out`` only -
+        ``cache`` is the (mutated) next state.
+
+        Attention needs no mask: with one query, every cached key is in its
+        past, and a full buffer holds exactly the last ``window`` tokens, so
+        the result equals the value-cache path up to kernel summation order.
+        """
+        t = _require_torch()
+        if x.dim() != 3 or x.shape[1] != 1:
+            raise ValueError(f"x must be [B, 1, d_model], got shape {tuple(x.shape)}")
+        b, _, d = x.shape
+        if d != self.d_model:
+            raise ValueError(f"expected d_model={self.d_model}, got {d}")
+        if not isinstance(cache, WindowKVCache) or not cache.ring:
+            raise TypeError("forward_ring_ needs a ring WindowKVCache workspace")
+        h, dh = self.n_heads, self.d_head
+        capacity = cache.capacity
+        if capacity != self.window:
+            raise ValueError(
+                f"ring capacity {capacity} != window {self.window}: a full buffer "
+                "must hold exactly the window"
+            )
+        if (
+            cache.k.dim() != 4
+            or tuple(cache.k.shape[:2]) != (b, h)
+            or cache.k.shape[2:] != (capacity, dh)
+            or cache.v.shape != cache.k.shape
+        ):
+            raise ValueError(
+                f"ring cache shape mismatch: expected [B, H, {capacity}, {dh}] "
+                f"for B={b}, H={h}, got {tuple(cache.k.shape)}"
+            )
+        pos = int(cache.pos)
+
+        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        q = q.view(b, 1, h, dh).transpose(1, 2)  # [B, H, 1, D]
+        k = k.view(b, 1, h, dh).transpose(1, 2)
+        v = v.view(b, 1, h, dh).transpose(1, 2)
+
+        rot = self._rope_rot(pos + 1, device=x.device)
+        q = apply_rope_complex(q, rot[pos:])
+        k = apply_rope_complex(k, rot[pos:])
+
+        slot = pos % capacity
+        cache.k[:, :, slot:slot + 1].copy_(k)
+        cache.v[:, :, slot:slot + 1].copy_(v)
+        used = min(pos + 1, capacity)
+        if used == capacity:
+            k_all, v_all = cache.k, cache.v
+        else:
+            k_all, v_all = cache.k[:, :, :used], cache.v[:, :, :used]
+
+        out = t.nn.functional.scaled_dot_product_attention(q, k_all, v_all)
+        out = self.o(out.transpose(1, 2).reshape(b, 1, d))
+        cache.pos = pos + 1
+        return out
 
     def parameters(self):
         """Trainable tensors, in a stable order: qkv weight/bias, o weight/bias."""
