@@ -326,6 +326,113 @@ def test_guard_envelope_refuses_bad_cap_or_floor():
     assert phase3.guard_report(phase3.Phase3Config())["ok"] is None
 
 
+def test_resume_step_constant_derives_from_the_phase_b_measurement():
+    assert phase3.RESUME_STEP_TOK_PER_S == 27_806.89
+    assert phase3.RESUME_SECONDS_PER_STEP == pytest.approx(8192 / 27_806.89)
+    assert phase3.RESUME_SECONDS_PER_STEP == pytest.approx(0.294603, abs=1e-6)
+
+
+def test_guard_prices_only_the_remaining_steps_when_resuming_from_the_hub(
+    tmp_path, hub_dir, monkeypatch
+):
+    """A --resume-from-hub relaunch from step 10,000 costs ~4.18 h, not 11 h."""
+    monkeypatch.setenv(hub.REMOTE_ENV, "hf")
+    path, manifest = _hub_checkpoint(tmp_path, 10_000)
+    remote = FakeRemote([manifest], {manifest.sha256: path})
+    cfg = phase3.Phase3Config(
+        resume_from_hub=True,
+        run_dir=tmp_path / "run",
+        colab_balance_cu=54.63,  # refused as 54.63 - 14.52 < 41 before the fix
+    )
+
+    report = phase3.guard_report(cfg, remote=remote)
+
+    assert report["resume_requested"] is True
+    assert report["start_step"] == 10_000
+    assert report["remaining_steps"] == 61_035 - 10_000
+    assert report["projected_hours"] == pytest.approx(4.18, abs=0.01)
+    assert report["projected_spend_cu"] == pytest.approx(5.51, abs=0.02)
+    assert report["projected_balance_cu"] == pytest.approx(49.12, abs=0.02)
+    assert report["ok"] is True
+    assert phase3.check_guards(cfg, remote=remote)["ok"] is True
+
+
+def test_guard_prices_a_local_resume_from_the_checkpoint_step(tmp_path, hub_dir):
+    path = tmp_path / "run" / "checkpoints" / "window-step010000.npz"
+    _make_checkpoint(path, 10_000)
+    report = phase3.guard_report(
+        phase3.Phase3Config(resume_from=str(path), colab_balance_cu=54.63)
+    )
+    assert report["start_step"] == 10_000
+    assert report["remaining_steps"] == 61_035 - 10_000
+    assert report["projected_spend_cu"] == pytest.approx(5.51, abs=0.02)
+
+
+def test_guard_without_a_resume_keeps_the_full_cap_projection():
+    report = phase3.guard_report(phase3.Phase3Config(colab_balance_cu=58.36))
+    assert report["resume_requested"] is False
+    assert report["start_step"] is None
+    assert report["remaining_steps"] is None
+    assert report["projected_hours"] == 11.0
+    assert report["projected_spend_cu"] == pytest.approx(14.52)
+    assert report["projected_balance_cu"] == pytest.approx(43.84)
+
+
+def test_guard_falls_back_to_the_full_cap_when_the_resume_step_is_unresolved(
+    tmp_path, hub_dir, monkeypatch
+):
+    monkeypatch.setenv(hub.REMOTE_ENV, "hf")
+
+    def fallback(cfg, **kwargs):
+        report = phase3.guard_report(cfg, **kwargs)
+        assert report["resume_requested"] is True
+        assert report["start_step"] is None
+        assert report["remaining_steps"] is None
+        assert report["projected_hours"] == 11.0
+        assert report["projected_spend_cu"] == pytest.approx(14.52)
+        return report
+
+    # no Phase 3 tag on the remote: never assume a resume point
+    fallback(
+        phase3.Phase3Config(resume_from_hub=True, colab_balance_cu=58.36),
+        remote=FakeRemote([]),
+    )
+
+    # a hub error is the same fallback
+    class _BrokenRemote:
+        def list_tags(self):
+            raise hub.HubError("offline")
+
+    fallback(
+        phase3.Phase3Config(resume_from_hub=True, colab_balance_cu=58.36),
+        remote=_BrokenRemote(),
+    )
+
+    # an unreadable --resume-from checkpoint is the same fallback
+    bogus = tmp_path / "bogus.npz"
+    bogus.write_bytes(b"not a checkpoint")
+    fallback(phase3.Phase3Config(resume_from=str(bogus), colab_balance_cu=58.36))
+
+
+def test_guard_still_refuses_a_resume_when_the_balance_is_below_the_floor(
+    tmp_path, hub_dir
+):
+    path = tmp_path / "run" / "checkpoints" / "window-step010000.npz"
+    _make_checkpoint(path, 10_000)
+    cfg = phase3.Phase3Config(resume_from=str(path), colab_balance_cu=44.0)
+    report = phase3.guard_report(cfg)
+    assert report["start_step"] == 10_000
+    assert report["projected_balance_cu"] == pytest.approx(38.49, abs=0.02)
+    assert report["ok"] is False
+    assert "abort floor" in report["reason"]
+    with pytest.raises(phase3.Phase3Error, match="abort floor"):
+        phase3.check_guards(cfg)
+    # a balance at/below the floor itself is refused too
+    assert phase3.guard_report(
+        phase3.Phase3Config(resume_from=str(path), colab_balance_cu=40.0)
+    )["ok"] is False
+
+
 def test_colab_usage_parsing():
     text = "Balance: 58.36 CU\nUsage rate: 1.32 CU/hr\nActive assignments: 0"
     assert phase3.parse_colab_usage(text) == {

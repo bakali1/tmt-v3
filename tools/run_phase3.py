@@ -22,7 +22,10 @@ Recipe (defaults)
     FineWeb-Edu training stream), while the ``eval``/``eval_shift`` probes are
     OUT-OF-DOMAIN transfer probes. Wall-clock hard cap 11 h - at the measured
     1.32 CU/h that is <= 14.52 CU, i.e. >= 43.84 CU left from a 58.36 CU
-    balance - with an abort guard at <= 41.0 CU.
+    balance - with an abort guard at <= 41.0 CU. A resume prices only the
+    REMAINING steps at the accepted Phase B throughput
+    (``RESUME_STEP_TOK_PER_S``), capped at the same 11 h; an unresolvable
+    resume point falls back to the full cap.
 
 How a run is organised (thin, resumable, observable)
     The trainer promotes at segment boundaries only, so the runner drives one
@@ -169,6 +172,16 @@ LOCKED_SEED = 0
 
 #: Effective batch in tokens: micro-batch x grad accumulation x seq_len.
 EFFECTIVE_BATCH_TOKENS = 8192
+
+#: Accepted Phase B throughput measurement on the T4 target for one locked
+#: 8,192-token step: b8 + torch.compile reaches 27,806.89 tok/s, i.e.
+#: 8192 / 27,806.89 ~ 0.294603 s per optimizer step. This ONLY tightens the
+#: budget projection of the guard when a run resumes (it prices
+#: total_steps - start_step instead of the full schedule); it never relaxes the
+#: hard max_wall_hours cap (the projection is capped at it) nor the CU abort
+#: floor.
+RESUME_STEP_TOK_PER_S = 27_806.89
+RESUME_SECONDS_PER_STEP = EFFECTIVE_BATCH_TOKENS / RESUME_STEP_TOK_PER_S
 
 DEFAULT_TOKENS = 500_000_000
 DEFAULT_PROMOTE_EVERY = 2_500
@@ -597,18 +610,74 @@ def config_hash(
 # ---------------------------------------------------------------------------
 # guards: wall-clock cap and CU abort floor
 # ---------------------------------------------------------------------------
-def guard_report(cfg: Phase3Config) -> dict:
-    """Audit the 11 h / 41 CU envelope; ``ok`` is None until a balance is known.
+def resume_start_step(cfg: Phase3Config, *, remote=None) -> int | None:
+    """The step the next resume would start from, or None when unresolvable.
+
+    Never downloads a checkpoint: ``--resume-from`` reads the local checkpoint
+    metadata, ``--resume-from-hub`` lists the Phase 3 tags on the hub remote
+    (via :func:`phase3_hub_candidates` - never the global ``refs/latest.json``,
+    which a smoke run can move), and ``--resume`` reads the newest local
+    checkpoint's metadata. Any failure (hub error, unreadable checkpoint, no
+    remote) returns None so the caller falls back to the full max_wall_hours
+    projection instead of ever assuming a resume point.
+    """
+    try:
+        if cfg.resume_from is not None:
+            return int(checkpoint_summary(cfg.resume_from)["step"])
+        if cfg.resume_from_hub:
+            if hub.remote_kind() != SYNC_REMOTE_REQUIRED:
+                return None
+            remote = hub.open_remote() if remote is None else remote
+            if remote is None:
+                return None
+            candidates = phase3_hub_candidates(remote)
+            return int(candidates[0]["step"]) if candidates else None
+        if cfg.resume:
+            path = latest_checkpoint(Path(cfg.run_dir))
+            return None if path is None else int(checkpoint_summary(path)["step"])
+    except (hub.HubError, Phase3Error, OSError, KeyError, TypeError, ValueError):
+        return None
+    return None
+
+
+def guard_report(
+    cfg: Phase3Config, *, remote=None, start_step: int | None = None
+) -> dict:
+    """Audit the wall-clock / CU envelope; ``ok`` is None until a balance is known.
 
     Never raises: the dry run records the same block, and a False ``ok`` is
     turned into a refusal by :func:`check_guards` before any training.
+
+    When a resume is requested the projection prices only the steps still
+    ahead: ``start_step`` is resolved from the resume checkpoint (see
+    :func:`resume_start_step`; ``remote``/``start_step`` let a test inject a
+    fake remote or a known step) and the wall hours are
+    ``(total_steps - start_step) * RESUME_SECONDS_PER_STEP / 3600``, capped at
+    ``max_wall_hours``. RESUME_SECONDS_PER_STEP comes from the accepted Phase B
+    measurement (b8 + torch.compile, 27,806.89 tok/s); this only tightens the
+    projection for a resume - the hard max_wall_hours cap and the CU abort
+    floor still apply, and an unresolvable resume falls back to pricing the
+    full max_wall_hours.
     """
     rate = (
         float(cfg.colab_usage_rate)
         if cfg.colab_usage_rate is not None
         else float(cfg.cu_per_hour)
     )
-    projected = float(cfg.max_wall_hours) * rate
+    resume_requested = bool(cfg.resume or cfg.resume_from or cfg.resume_from_hub)
+    if start_step is None and resume_requested:
+        start_step = resume_start_step(cfg, remote=remote)
+    remaining_steps = (
+        None if start_step is None else max(0, int(cfg.total_steps) - int(start_step))
+    )
+    if remaining_steps is None:
+        projected_hours = float(cfg.max_wall_hours)
+    else:
+        projected_hours = min(
+            float(cfg.max_wall_hours),
+            remaining_steps * RESUME_SECONDS_PER_STEP / 3600.0,
+        )
+    projected = projected_hours * rate
     balance = None if cfg.colab_balance_cu is None else float(cfg.colab_balance_cu)
     projected_balance = None if balance is None else balance - projected
     ok: bool | None = None
@@ -616,16 +685,27 @@ def guard_report(cfg: Phase3Config) -> dict:
     if balance is not None:
         ok = bool(balance > cfg.abort_below_cu and projected_balance >= cfg.abort_below_cu)
         if not ok:
+            if remaining_steps is None:
+                basis = f"{cfg.max_wall_hours:g} h x {rate:g} CU/h"
+            else:
+                basis = (
+                    f"{projected_hours:.2f} h for {remaining_steps} remaining steps "
+                    f"(resume from step {start_step}) x {rate:g} CU/h"
+                )
             reason = (
                 f"balance {balance:g} CU - projected spend {projected:.2f} CU "
-                f"({cfg.max_wall_hours:g} h x {rate:g} CU/h) = "
-                f"{projected_balance:.2f} CU < abort floor {cfg.abort_below_cu:g} CU"
+                f"({basis}) = {projected_balance:.2f} CU < abort floor "
+                f"{cfg.abort_below_cu:g} CU"
             )
     return {
         "max_wall_hours": float(cfg.max_wall_hours),
         "abort_below_cu": float(cfg.abort_below_cu),
         "cu_per_hour": float(cfg.cu_per_hour),
         "usage_rate_cu_per_hour": rate,
+        "resume_requested": resume_requested,
+        "start_step": None if start_step is None else int(start_step),
+        "remaining_steps": remaining_steps,
+        "projected_hours": projected_hours,
         "balance_cu": balance,
         "projected_spend_cu": projected,
         "projected_balance_cu": projected_balance,
@@ -640,9 +720,11 @@ def guard_report(cfg: Phase3Config) -> dict:
     }
 
 
-def check_guards(cfg: Phase3Config) -> dict:
+def check_guards(
+    cfg: Phase3Config, *, remote=None, start_step: int | None = None
+) -> dict:
     """The guard report, refusing to start when the cap/floor envelope is violated."""
-    report = guard_report(cfg)
+    report = guard_report(cfg, remote=remote, start_step=start_step)
     if report["ok"] is False:
         raise Phase3Error(f"CU guard refuses this run: {report['reason']}")
     return report
@@ -1702,6 +1784,7 @@ def scaffold_artifact(
     *,
     data_files: list[Path] | None = None,
     data_provenance: dict | None = None,
+    guards: dict | None = None,
 ) -> dict:
     """Resolve the config and build the artefact without training (dry-run core)."""
     cfg.validate()
@@ -1716,7 +1799,7 @@ def scaffold_artifact(
         config_hash_value=hash_payload(payload),
         corpus=corpus,
         data_provenance=data_provenance,
-        guards=guard_report(cfg),
+        guards=guard_report(cfg) if guards is None else guards,
         sync=sync_block(cfg),
     )
 
@@ -1800,10 +1883,13 @@ def run_phase3(cfg: Phase3Config) -> dict:
     if not cfg.data:
         raise Phase3Error("--data is required to train (omit it only for --dry-run)")
     check_grad_accum_support(cfg)
-    check_guards(cfg)
+    guards = check_guards(cfg)
     data_files, data_provenance = resolve_corpus(cfg)
     artifact = scaffold_artifact(
-        cfg, data_files=data_files, data_provenance=data_provenance
+        cfg,
+        data_files=data_files,
+        data_provenance=data_provenance,
+        guards=guards,
     )
     artifact["status"] = "RUNNING"
 
@@ -2347,6 +2433,7 @@ def format_dry_run(result: dict, *, hash_only: bool, as_json: bool) -> str:
         f"milestone_step {recipe['milestone_step']}",
         f"corpus_manifest_sha256 {result['corpus']['manifest_sha256']}",
         f"guards ok={result['guards']['ok']} "
+        f"projected_hours={result['guards']['projected_hours']:.2f} "
         f"projected_spend_cu={result['guards']['projected_spend_cu']:.2f} "
         f"projected_balance_cu={result['guards']['projected_balance_cu']}",
         f"sync requested={result['sync']['requested']} "
