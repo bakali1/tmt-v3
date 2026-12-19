@@ -4,6 +4,7 @@ runs/
 checkpoints/
 results/*.json
 !results/.gitkeep
+results/phase4a/
 *.npz
 *.pt
 *.ckpt

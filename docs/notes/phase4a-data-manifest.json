@@ -1,0 +1,859 @@
+{
+  "budgets_bytes": {
+    "fw_replay": 3500000,
+    "fw_retain_eval": 1800000,
+    "t1": 2600000,
+    "t2": 2500000,
+    "t3": 2500000
+  },
+  "builder": {
+    "tool": "tools/build_phase4a_data.py",
+    "versions": {
+      "huggingface_hub": "2.7.0",
+      "numpy": "2.5.5",
+      "pyarrow": "26.0.1",
+      "python": "3.14.10"
+    }
+  },
+  "built_utc": "2026-12-19T22:38:39Z",
+  "disjointness": {
+    "fw_replay": {
+      "rows": [
+        0,
+        672
+      ],
+      "shard": "sample/10BT/001_00000.parquet"
+    },
+    "fw_retain_eval": {
+      "rows": [
+        0,
+        405
+      ],
+      "shard": "sample/10BT/002_00000.parquet"
+    },
+    "phase3_fineweb": {
+      "note": "Phase 3 used rows 0-124524 of shard 000_00000 only",
+      "rows": [
+        0,
+        124524
+      ],
+      "shard": "sample/10BT/000_00000.parquet"
+    },
+    "proof": "replay, retain_eval and Phase 3 use three different parquet shards, so their row ranges and document id sets are disjoint by construction; the document-id sha256 values differ and Gate A1 checks the bytes"
+  },
+  "domains": {
+    "fw_replay": {
+      "budget_bytes": 3500000,
+      "bytes": 3498824,
+      "config": "sample-10BT",
+      "doc_count": 673,
+      "doc_ids_sha256": "9715e06a74aa9467eb9d7a2cb2e79f18e1ce0956ec7c782775a2713e70437395",
+      "first_doc_id": "<urn:uuid:b586aede-fa40-432a-9d38-f07d0fc8ed89>",
+      "last_doc_id": "<urn:uuid:fc9de452-7a2c-4a57-813e-b15fd8be8ac3>",
+      "license": "odc-by",
+      "name": "fw_replay",
+      "repo_id": "HuggingFaceFW/fineweb-edu",
+      "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+      "row_count": 673,
+      "row_range_read": [
+        0,
+        673
+      ],
+      "row_range_used": [
+        0,
+        672
+      ],
+      "rows_scanned": 674,
+      "selection": "shard rows in file order from row 0; whole documents kept; documents joined with '\\n\\n' + trailing newline until the byte budget",
+      "sha256": "828671bae00b0124831c547e35e26815ab0bbfbb7a77844842a51c75b6904075",
+      "source_file_sha256": "3fcf2dc69cd52503986276d3d2d26a8c356d0f2ea28a0de4fdbda8cf87755693",
+      "source_files": [
+        "sample/10BT/001_00000.parquet"
+      ],
+      "source_rows_total": 729000
+    },
+    "fw_retain_eval": {
+      "budget_bytes": 1800000,
+      "bytes": 1796003,
+      "config": "sample-10BT",
+      "doc_count": 406,
+      "doc_ids_sha256": "d3d3eaea5f91ff1c9a8972edb1985df2a45507fdca76be438893f901c966fc9c",
+      "first_doc_id": "<urn:uuid:7bec52bc-1470-4ca3-8c8d-95716693a48a>",
+      "last_doc_id": "<urn:uuid:a85d57ed-53c9-4870-9080-40a4527a5e4a>",
+      "license": "odc-by",
+      "name": "fw_retain_eval",
+      "repo_id": "HuggingFaceFW/fineweb-edu",
+      "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+      "row_count": 406,
+      "row_range_read": [
+        0,
+        406
+      ],
+      "row_range_used": [
+        0,
+        405
+      ],
+      "rows_scanned": 407,
+      "selection": "shard rows in file order from row 0; whole documents kept; documents joined with '\\n\\n' + trailing newline until the byte budget",
+      "sha256": "b76bf9e57535acea1e25e56eb22f70447e077910027db2423ef61cbca680c77e",
+      "source_file_sha256": "547ae182d132c9f06b6ce63149567208ea9f57630bfd9b1a2938e504f0c9ebd7",
+      "source_files": [
+        "sample/10BT/002_00000.parquet"
+      ],
+      "source_rows_total": 727000
+    },
+    "synth_fact_eval": {
+      "bytes": 36485,
+      "file": "synth_fact_eval.txt",
+      "generator": "tools/make_synth_facts.py",
+      "license": "generated (repo code); no third-party content",
+      "lines": 323,
+      "name": "synth_fact_eval",
+      "seed": 0,
+      "sha256": "42bf8b2abb59c8e4233d7fa425fa5c776f028796d1d88dc5dd3f80a93ffaab51"
+    },
+    "synth_train": {
+      "bytes": 223820,
+      "file": "synth_train.txt",
+      "generator": "tools/make_synth_facts.py",
+      "license": "generated (repo code); no third-party content",
+      "lines": 1081,
+      "name": "synth_train",
+      "seed": 0,
+      "sha256": "61549de1e6d92d43982f949c0f09123e790562d15e0df0f0e055b5d39f00cf1c"
+    },
+    "t1": {
+      "budget_bytes": 2600000,
+      "bytes": 2599980,
+      "config": null,
+      "domain": "technical documentation",
+      "files": [
+        {
+          "bytes": 4926,
+          "path": "Doc/README.rst"
+        },
+        {
+          "bytes": 723,
+          "path": "Doc/c-api/abstract.rst"
+        },
+        {
+          "bytes": 2829,
+          "path": "Doc/deprecations/c-api-pending-removal-in-3.14.rst"
+        },
+        {
+          "bytes": 613,
+          "path": "Doc/distributing/index.rst"
+        },
+        {
+          "bytes": 2146,
+          "path": "Doc/extending/building.rst"
+        },
+        {
+          "bytes": 34130,
+          "path": "Doc/faq/design.rst"
+        },
+        {
+          "bytes": 59462,
+          "path": "Doc/glossary.rst"
+        },
+        {
+          "bytes": 9367,
+          "path": "Doc/howto/annotations.rst"
+        },
+        {
+          "bytes": 9414,
+          "path": "Doc/installing/index.rst"
+        },
+        {
+          "bytes": 16855,
+          "path": "Doc/library/2to3.rst"
+        },
+        {
+          "bytes": 66314,
+          "path": "Doc/reference/compound_stmts.rst"
+        },
+        {
+          "bytes": 4631,
+          "path": "Doc/tutorial/appendix.rst"
+        },
+        {
+          "bytes": 38398,
+          "path": "Doc/using/cmdline.rst"
+        },
+        {
+          "bytes": 2722,
+          "path": "Doc/c-api/allocation.rst"
+        },
+        {
+          "bytes": 1033,
+          "path": "Doc/deprecations/c-api-pending-removal-in-3.15.rst"
+        },
+        {
+          "bytes": 12640,
+          "path": "Doc/extending/embedding.rst"
+        },
+        {
+          "bytes": 10795,
+          "path": "Doc/faq/extending.rst"
+        },
+        {
+          "bytes": 26172,
+          "path": "Doc/howto/argparse.rst"
+        },
+        {
+          "bytes": 6960,
+          "path": "Doc/library/__future__.rst"
+        },
+        {
+          "bytes": 138549,
+          "path": "Doc/reference/datamodel.rst"
+        },
+        {
+          "bytes": 4507,
+          "path": "Doc/tutorial/appetite.rst"
+        },
+        {
+          "bytes": 29868,
+          "path": "Doc/using/configure.rst"
+        },
+        {
+          "bytes": 2777,
+          "path": "Doc/c-api/apiabiversion.rst"
+        },
+        {
+          "bytes": 1963,
+          "path": "Doc/deprecations/c-api-pending-removal-in-future.rst"
+        },
+        {
+          "bytes": 58244,
+          "path": "Doc/extending/extending.rst"
+        },
+        {
+          "bytes": 20121,
+          "path": "Doc/faq/general.rst"
+        },
+        {
+          "bytes": 343,
+          "path": "Doc/howto/clinic.rst"
+        },
+        {
+          "bytes": 12596,
+          "path": "Doc/library/__main__.rst"
+        },
+        {
+          "bytes": 15655,
+          "path": "Doc/reference/executionmodel.rst"
+        },
+        {
+          "bytes": 37042,
+          "path": "Doc/tutorial/classes.rst"
+        },
+        {
+          "bytes": 461,
+          "path": "Doc/using/editors.rst"
+        },
+        {
+          "bytes": 29824,
+          "path": "Doc/c-api/arg.rst"
+        },
+        {
+          "bytes": 423,
+          "path": "Doc/deprecations/index.rst"
+        },
+        {
+          "bytes": 2878,
+          "path": "Doc/extending/index.rst"
+        },
+        {
+          "bytes": 3058,
+          "path": "Doc/faq/gui.rst"
+        },
+        {
+          "bytes": 1006,
+          "path": "Doc/howto/cporting.rst"
+        },
+        {
+          "bytes": 8256,
+          "path": "Doc/library/_thread.rst"
+        },
+        {
+          "bytes": 83792,
+          "path": "Doc/reference/expressions.rst"
+        },
+        {
+          "bytes": 40760,
+          "path": "Doc/tutorial/controlflow.rst"
+        },
+        {
+          "bytes": 425,
+          "path": "Doc/using/index.rst"
+        },
+        {
+          "bytes": 1366,
+          "path": "Doc/c-api/bool.rst"
+        },
+        {
+          "bytes": 1332,
+          "path": "Doc/deprecations/pending-removal-in-3.13.rst"
+        },
+        {
+          "bytes": 24299,
+          "path": "Doc/extending/newtypes.rst"
+        },
+        {
+          "bytes": 278,
+          "path": "Doc/faq/index.rst"
+        },
+        {
+          "bytes": 25209,
+          "path": "Doc/howto/curses.rst"
+        },
+        {
+          "bytes": 12551,
+          "path": "Doc/library/abc.rst"
+        },
+        {
+          "bytes": 938,
+          "path": "Doc/reference/grammar.rst"
+        },
+        {
+          "bytes": 24846,
+          "path": "Doc/tutorial/datastructures.rst"
+        },
+        {
+          "bytes": 7621,
+          "path": "Doc/using/mac.rst"
+        },
+        {
+          "bytes": 23376,
+          "path": "Doc/c-api/buffer.rst"
+        },
+        {
+          "bytes": 4905,
+          "path": "Doc/deprecations/pending-removal-in-3.14.rst"
+        },
+        {
+          "bytes": 33965,
+          "path": "Doc/extending/newtypes_tutorial.rst"
+        },
+        {
+          "bytes": 2332,
+          "path": "Doc/faq/installed.rst"
+        },
+        {
+          "bytes": 55539,
+          "path": "Doc/howto/descriptor.rst"
+        },
+        {
+          "bytes": 7670,
+          "path": "Doc/library/aifc.rst"
+        },
+        {
+          "bytes": 47435,
+          "path": "Doc/reference/import.rst"
+        },
+        {
+          "bytes": 23106,
+          "path": "Doc/tutorial/errors.rst"
+        },
+        {
+          "bytes": 6269,
+          "path": "Doc/using/unix.rst"
+        },
+        {
+          "bytes": 2429,
+          "path": "Doc/c-api/bytearray.rst"
+        },
+        {
+          "bytes": 2910,
+          "path": "Doc/deprecations/pending-removal-in-3.15.rst"
+        },
+        {
+          "bytes": 6401,
+          "path": "Doc/extending/windows.rst"
+        },
+        {
+          "bytes": 31571,
+          "path": "Doc/faq/library.rst"
+        },
+        {
+          "bytes": 45145,
+          "path": "Doc/howto/enum.rst"
+        },
+        {
+          "bytes": 678,
+          "path": "Doc/library/allos.rst"
+        },
+        {
+          "bytes": 957,
+          "path": "Doc/reference/index.rst"
+        },
+        {
+          "bytes": 13025,
+          "path": "Doc/tutorial/floatingpoint.rst"
+        },
+        {
+          "bytes": 60024,
+          "path": "Doc/using/windows.rst"
+        },
+        {
+          "bytes": 9271,
+          "path": "Doc/c-api/bytes.rst"
+        },
+        {
+          "bytes": 390,
+          "path": "Doc/deprecations/pending-removal-in-3.16.rst"
+        },
+        {
+          "bytes": 79204,
+          "path": "Doc/faq/programming.rst"
+        },
+        {
+          "bytes": 49487,
+          "path": "Doc/howto/functional.rst"
+        },
+        {
+          "bytes": 440,
+          "path": "Doc/library/archiving.rst"
+        },
+        {
+          "bytes": 6326,
+          "path": "Doc/reference/introduction.rst"
+        },
+        {
+          "bytes": 2386,
+          "path": "Doc/tutorial/index.rst"
+        },
+        {
+          "bytes": 17442,
+          "path": "Doc/c-api/call.rst"
+        },
+        {
+          "bytes": 6123,
+          "path": "Doc/deprecations/pending-removal-in-future.rst"
+        },
+        {
+          "bytes": 12413,
+          "path": "Doc/faq/windows.rst"
+        },
+        {
+          "bytes": 23648,
+          "path": "Doc/howto/gdb_helpers.rst"
+        },
+        {
+          "bytes": 88608,
+          "path": "Doc/library/argparse.rst"
+        },
+        {
+          "bytes": 39823,
+          "path": "Doc/reference/lexical_analysis.rst"
+        },
+        {
+          "bytes": 20596,
+          "path": "Doc/tutorial/inputoutput.rst"
+        },
+        {
+          "bytes": 5674,
+          "path": "Doc/c-api/capsule.rst"
+        },
+        {
+          "bytes": 733,
+          "path": "Doc/howto/index.rst"
+        },
+        {
+          "bytes": 10949,
+          "path": "Doc/library/array.rst"
+        },
+        {
+          "bytes": 41455,
+          "path": "Doc/reference/simple_stmts.rst"
+        },
+        {
+          "bytes": 2417,
+          "path": "Doc/tutorial/interactive.rst"
+        },
+        {
+          "bytes": 2099,
+          "path": "Doc/c-api/cell.rst"
+        },
+        {
+          "bytes": 14968,
+          "path": "Doc/howto/instrumentation.rst"
+        },
+        {
+          "bytes": 86162,
+          "path": "Doc/library/ast.rst"
+        },
+        {
+          "bytes": 3129,
+          "path": "Doc/reference/toplevel_components.rst"
+        },
+        {
+          "bytes": 6503,
+          "path": "Doc/tutorial/interpreter.rst"
+        },
+        {
+          "bytes": 10709,
+          "path": "Doc/c-api/code.rst"
+        },
+        {
+          "bytes": 11731,
+          "path": "Doc/howto/ipaddress.rst"
+        },
+        {
+          "bytes": 5149,
+          "path": "Doc/library/asyncio-api-index.rst"
+        },
+        {
+          "bytes": 18984,
+          "path": "Doc/tutorial/introduction.rst"
+        },
+        {
+          "bytes": 5129,
+          "path": "Doc/c-api/codec.rst"
+        },
+        {
+          "bytes": 22390,
+          "path": "Doc/howto/isolating-extensions.rst"
+        },
+        {
+          "bytes": 7467,
+          "path": "Doc/library/asyncio-dev.rst"
+        },
+        {
+          "bytes": 25513,
+          "path": "Doc/tutorial/modules.rst"
+        },
+        {
+          "bytes": 4735,
+          "path": "Doc/c-api/complex.rst"
+        },
+        {
+          "bytes": 162775,
+          "path": "Doc/howto/logging-cookbook.rst"
+        },
+        {
+          "bytes": 65949,
+          "path": "Doc/library/asyncio-eventloop.rst"
+        },
+        {
+          "bytes": 11407,
+          "path": "Doc/tutorial/stdlib.rst"
+        },
+        {
+          "bytes": 2112,
+          "path": "Doc/c-api/concrete.rst"
+        },
+        {
+          "bytes": 50318,
+          "path": "Doc/howto/logging.rst"
+        },
+        {
+          "bytes": 1812,
+          "path": "Doc/library/asyncio-exceptions.rst"
+        },
+        {
+          "bytes": 15197,
+          "path": "Doc/tutorial/stdlib2.rst"
+        },
+        {
+          "bytes": 4205,
+          "path": "Doc/c-api/contextvars.rst"
+        },
+        {
+          "bytes": 22984,
+          "path": "Doc/howto/mro.rst"
+        },
+        {
+          "bytes": 2949,
+          "path": "Doc/library/asyncio-extending.rst"
+        },
+        {
+          "bytes": 7416,
+          "path": "Doc/tutorial/venv.rst"
+        },
+        {
+          "bytes": 6950,
+          "path": "Doc/c-api/conversion.rst"
+        },
+        {
+          "bytes": 9610,
+          "path": "Doc/howto/perf_profiling.rst"
+        },
+        {
+          "bytes": 8517,
+          "path": "Doc/library/asyncio-future.rst"
+        },
+        {
+          "bytes": 3197,
+          "path": "Doc/tutorial/whatnow.rst"
+        },
+        {
+          "bytes": 862,
+          "path": "Doc/c-api/coro.rst"
+        },
+        {
+          "bytes": 1314,
+          "path": "Doc/howto/pyporting.rst"
+        },
+        {
+          "bytes": 14833,
+          "path": "Doc/library/asyncio-llapi-index.rst"
+        },
+        {
+          "bytes": 10117,
+          "path": "Doc/c-api/datetime.rst"
+        },
+        {
+          "bytes": 62724,
+          "path": "Doc/howto/regex.rst"
+        },
+        {
+          "bytes": 3117,
+          "path": "Doc/library/asyncio-platforms.rst"
+        },
+        {
+          "bytes": 1111,
+          "path": "Doc/c-api/descriptor.rst"
+        },
+        {
+          "bytes": 18795,
+          "path": "Doc/howto/sockets.rst"
+        },
+        {
+          "bytes": 9589,
+          "path": "Doc/library/asyncio-policy.rst"
+        },
+        {
+          "bytes": 12387,
+          "path": "Doc/c-api/dict.rst"
+        },
+        {
+          "bytes": 12749,
+          "path": "Doc/howto/sorting.rst"
+        },
+        {
+          "bytes": 32975,
+          "path": "Doc/library/asyncio-protocol.rst"
+        },
+        {
+          "bytes": 55162,
+          "path": "Doc/c-api/exceptions.rst"
+        },
+        {
+          "bytes": 31886,
+          "path": "Doc/howto/unicode.rst"
+        },
+        {
+          "bytes": 5634,
+          "path": "Doc/library/asyncio-queue.rst"
+        },
+        {
+          "bytes": 4507,
+          "path": "Doc/c-api/file.rst"
+        },
+        {
+          "bytes": 24700,
+          "path": "Doc/howto/urllib2.rst"
+        },
+        {
+          "bytes": 5529,
+          "path": "Doc/library/asyncio-runner.rst"
+        },
+        {
+          "bytes": 4185,
+          "path": "Doc/c-api/frame.rst"
+        },
+        {
+          "bytes": 927,
+          "path": "Doc/c-api/hash.rst"
+        },
+        {
+          "bytes": 300,
+          "path": "Doc/c-api/objimpl.rst"
+        }
+      ],
+      "files_used": 136,
+      "files_used_sha256": "cfa04615fe5744ab2eedcbd7ebbf30fd621cf4e62e33e57bed1386df266a0948",
+      "license": "PSF-2.0",
+      "name": "python-docs",
+      "repo_id": "python/cpython",
+      "revision": "0b05ead877f909b7efe712db758012d9dbece7ce",
+      "selection": "Doc/**/*.rst excluding Doc/whatsnew, Doc/includes, Doc/tools, Doc/_static and top-level legal/contents pages; files taken round-robin across Doc subdirectories in sorted path order until the byte budget",
+      "sha256": "d3e81ee4239b0f8fe27f84d7c882cbdfc9c8bfae42a98f714b61893ac71441c4",
+      "source_bytes": 27493400,
+      "source_sha256": "0c4db8f00ab490bfb5a4b0d0e763319d017226b5521f97e851412342ff04d459",
+      "source_url": "https://codeload.github.com/python/cpython/tar.gz/refs/tags/v3.12.7",
+      "tag": "v3.12.7",
+      "tag_object_sha": "c30085b0b5da62db9f0eba78e794772ff61b03cc"
+    },
+    "t2": {
+      "budget_bytes": 2500000,
+      "bytes": 2147622,
+      "config": "wikitext-103-raw-v1",
+      "domain": "encyclopedic reference (Wikipedia-derived)",
+      "license": "cc-by-sa-3.0",
+      "name": "wikitext-103-raw",
+      "repo_id": "Salesforce/wikitext",
+      "revision": "b08601e04326c79dfdd32d625aee71d232d685c3",
+      "row_group_stride": 50,
+      "row_groups_read": [
+        0,
+        50,
+        100,
+        150,
+        200,
+        250,
+        300,
+        350,
+        400,
+        450,
+        500,
+        550,
+        600,
+        650,
+        700,
+        750,
+        800,
+        850,
+        900
+      ],
+      "row_index_range": [
+        4,
+        900655
+      ],
+      "rows_scanned": 18675,
+      "rows_used": 3329,
+      "selection": "row groups 0, 50, 100, ... read in order; rows in file order; keep rows >= 200 bytes, >= 55% alphabetic, no '@-@' markup, not a '= heading =' row; join with '\\n\\n' until the budget",
+      "sha256": "3e4fcc44850bc8126bb68ee19cd4345a982b30faf1b4d396a8dc74af9bb35d2c",
+      "source_file_sha256": "74da360f23826045b3e6ac6375411fdb15f003030aa74f2596ed08b857cb9212",
+      "source_files": [
+        "wikitext-103-raw-v1/train-00000-of-00002.parquet"
+      ],
+      "source_row_groups": 901,
+      "source_rows_total": 900675
+    },
+    "t3": {
+      "books": [
+        {
+          "bytes_used": 1812690,
+          "gutenberg_id": 145,
+          "last_modified": "Thu, 01 Oct 2026 08:28:43 GMT",
+          "sha256": "dc2e0107e6ae07e8e33da934b2ec4e8e600826a2e0cd48df265119cd02e5fb50",
+          "source_bytes": 1812690,
+          "title": "Middlemarch",
+          "truncated": false,
+          "url": "https://www.gutenberg.org/cache/epub/145/pg145.txt"
+        },
+        {
+          "bytes_used": 283425,
+          "gutenberg_id": 1232,
+          "last_modified": "Thu, 01 Oct 2026 12:56:56 GMT",
+          "sha256": "33496a305f7a4b933784fb5aec95f920fbc3d4687794817e4cc444aa6578d2e4",
+          "source_bytes": 283425,
+          "title": "The Prince",
+          "truncated": false,
+          "url": "https://www.gutenberg.org/cache/epub/1232/pg1232.txt"
+        },
+        {
+          "bytes_used": 403783,
+          "gutenberg_id": 1400,
+          "last_modified": "Thu, 01 Oct 2026 13:35:25 GMT",
+          "sha256": "9a637118af8e953e9764ec603d9b0a032883384d465acac2e27966a80cf1c6f8",
+          "source_bytes": 1018008,
+          "title": "Great Expectations",
+          "truncated": true,
+          "url": "https://www.gutenberg.org/cache/epub/1400/pg1400.txt"
+        }
+      ],
+      "budget_bytes": 2500000,
+      "bytes": 2499903,
+      "config": null,
+      "domain": "public-domain prose/literature",
+      "license": "public-domain (Project Gutenberg text; PG header/footer stripped)",
+      "min_book_bytes": 2000,
+      "name": "gutenberg-prose",
+      "pinning_note": "Project Gutenberg has no VCS revision; the sha256 of each downloaded pg<id>.txt file is the pin, recorded with its HTTP Last-Modified value",
+      "repo_id": null,
+      "revision": null,
+      "sha256": "f4b96228f94d5c1a56ebe951c6942dc97c60f3f4291cb4278795012a5ec41b3f",
+      "truncation_rule": "a book that does not fit is cut at the last paragraph boundary within the remaining budget; books that would contribute fewer than min_book_bytes are skipped and the sample stops"
+    }
+  },
+  "files": {
+    "fw_replay.txt": {
+      "bytes": 3498824,
+      "sha256": "828671bae00b0124831c547e35e26815ab0bbfbb7a77844842a51c75b6904075"
+    },
+    "fw_retain_eval.txt": {
+      "bytes": 1796003,
+      "sha256": "b76bf9e57535acea1e25e56eb22f70447e077910027db2423ef61cbca680c77e"
+    },
+    "synth_fact_eval.txt": {
+      "bytes": 36485,
+      "sha256": "42bf8b2abb59c8e4233d7fa425fa5c776f028796d1d88dc5dd3f80a93ffaab51"
+    },
+    "synth_train.txt": {
+      "bytes": 223820,
+      "sha256": "61549de1e6d92d43982f949c0f09123e790562d15e0df0f0e055b5d39f00cf1c"
+    },
+    "t1.txt": {
+      "bytes": 2599980,
+      "sha256": "d3e81ee4239b0f8fe27f84d7c882cbdfc9c8bfae42a98f714b61893ac71441c4"
+    },
+    "t2.txt": {
+      "bytes": 2147622,
+      "sha256": "3e4fcc44850bc8126bb68ee19cd4345a982b30faf1b4d396a8dc74af9bb35d2c"
+    },
+    "t3.txt": {
+      "bytes": 2499903,
+      "sha256": "f4b96228f94d5c1a56ebe951c6942dc97c60f3f4291cb4278795012a5ec41b3f"
+    }
+  },
+  "gate_a1": {
+    "checked_utc": "2026-12-19T22:40:24Z",
+    "failed_pairs": 0,
+    "max_exact_hits": 0,
+    "max_ngram_overlap": 0.0003097151238046932,
+    "pairs_checked": 40,
+    "result_bytes": 24482,
+    "result_path": "results/phase4a/gate_a1.json",
+    "result_sha256": "3f1cf33f1b7ec94dda2990263249e815ae595e303623be5ace00e5d628f275f2",
+    "status": "PASS",
+    "thresholds": {
+      "exact_hits_max": 0,
+      "full_bytes": true,
+      "machinery": "tmt3.data.contamination.check_overlap (32-byte exact-distinct; 40-byte exact lines)",
+      "ngram_overlap_max_exclusive": 0.005,
+      "ngram_size": 32
+    }
+  },
+  "name": "phase4a-dataset",
+  "probes": {
+    "eval": "Phase 3 probe dir (bakali1/tmt3-phase3-staging, untouched)",
+    "eval_shift": "Phase 3 shift probe dir (untouched)",
+    "fw_retain_eval": "data/phase4a/fw_retain_eval.txt"
+  },
+  "schema_version": 1,
+  "synthetic": {
+    "eval_cards": 64,
+    "eval_facts": 64,
+    "eval_queries": 256,
+    "files": {
+      "synth_fact_eval.txt": {
+        "bytes": 36485,
+        "lines": 323,
+        "sha256": "42bf8b2abb59c8e4233d7fa425fa5c776f028796d1d88dc5dd3f80a93ffaab51"
+      },
+      "synth_train.txt": {
+        "bytes": 223820,
+        "lines": 1081,
+        "sha256": "61549de1e6d92d43982f949c0f09123e790562d15e0df0f0e055b5d39f00cf1c"
+      }
+    },
+    "queries_per_fact": 4,
+    "seed": 0,
+    "train_cards": 1080,
+    "train_per_domain": 360
+  }
+}
