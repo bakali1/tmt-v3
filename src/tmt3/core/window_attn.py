@@ -489,8 +489,15 @@ class WindowAttention:
 
     # -- internals ---------------------------------------------------------
     def _linear(self, x, lin):
-        """Linear projection using the fast NN GEMM path where available."""
+        """Linear projection using the fast NN GEMM path where available.
+
+        When the linear module carries forward hooks (e.g. LoRA adapters) the
+        hook-visible ``lin(x)`` path is always used so the fused kernel cannot
+        silently bypass an adapter.
+        """
         t = torch
+        if getattr(lin, "_forward_hooks", None):
+            return lin(x)
         if (
             t is not None
             and mx150_kernels_enabled(x.device, x.dtype)
@@ -574,7 +581,9 @@ class WindowAttention:
 
         use_fast_layout = False
         if (
-            kv_cache is None
+            not getattr(self.qkv, "_forward_hooks", None)
+            and not getattr(self.o, "_forward_hooks", None)
+            and kv_cache is None
             and torch.is_grad_enabled()
             and mx150_kernels_enabled(x.device, x.dtype)
             and x.is_cuda

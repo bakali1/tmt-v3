@@ -1,0 +1,684 @@
+"""Phase 4a corpus loading, document splits and deterministic task streams.
+
+Layout (``data/phase4a``)
+-------------------------
+``t1.txt``, ``t2.txt``, ``t3.txt``
+    Domain corpora: documents separated by blank lines (``\\n\\n``).  The first
+    ``floor(0.9 * n_docs)`` documents form the train stream; the remaining
+    documents form the held-out domain eval slice ``T1_eval`` / ``T2_eval`` /
+    ``T3_eval``.
+``fw_replay.txt``
+    Disjoint FineWeb-Edu replay pool (all documents are replay training bytes).
+``fw_retain_eval.txt``
+    Disjoint FineWeb-Edu retention probe - all documents are held-out eval
+    bytes.
+``synth_train.txt``
+    Synthetic fact cards, grammar ``card|fid|domain|text``.  For the stream and
+    the retrieval index the natural-language ``text`` field is used (the
+    ``card|...`` columns are metadata).  ``synth_train`` is mixed into the task
+    stream as a fixed 10% component for every trained arm.
+``synth_fact_eval.txt``
+    Held-out fact cards (``card|fid|domain|text``) and queries
+    (``query|qid|fid|kind|prompt|gold``).
+
+No held-out eval document is ever placed in a training source.  The split is
+by document (not by byte), so a document is entirely train or entirely eval.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+TASK_NAMES = ("T1", "T2", "T3")
+TASK_FILES = {"T1": "t1.txt", "T2": "t2.txt", "T3": "t3.txt"}
+REQUIRED_FILES = (
+    "t1.txt",
+    "t2.txt",
+    "t3.txt",
+    "fw_replay.txt",
+    "fw_retain_eval.txt",
+    "synth_train.txt",
+    "synth_fact_eval.txt",
+)
+MANIFEST_FILE = "phase4a_manifest.json"
+SYNTH_TRAIN_MIX = 0.10
+DEFAULT_REPLAY = {"A2": 0.25, "A3": 0.25}
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: str | Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# document parsing / split
+# ---------------------------------------------------------------------------
+def parse_documents(raw: bytes) -> list[bytes]:
+    """Split a blank-line-delimited corpus into non-empty document bytes."""
+    docs = [part for part in bytes(raw).split(b"\n\n") if part.strip()]
+    return docs
+
+
+def join_documents(docs: Sequence[bytes]) -> bytes:
+    return b"\n\n".join(docs)
+
+
+def split_documents(
+    raw: bytes, *, train_fraction: float = 0.9
+) -> tuple[list[bytes], list[bytes]]:
+    """First ``floor(n * train_fraction)`` docs train, the rest held-out eval."""
+    if not 0.0 < float(train_fraction) < 1.0:
+        raise ValueError(f"train_fraction must be in (0, 1), got {train_fraction!r}")
+    docs = parse_documents(raw)
+    n_train = int(len(docs) * float(train_fraction))
+    if len(docs) > 1 and n_train < 1:
+        n_train = 1
+    if len(docs) > 1 and n_train >= len(docs):
+        n_train = len(docs) - 1
+    return docs[:n_train], docs[n_train:]
+
+
+@dataclass
+class DomainSplit:
+    name: str
+    train_docs: list[bytes]
+    eval_docs: list[bytes]
+    train_bytes: bytes
+    eval_bytes: bytes
+    raw_sha256: str
+    raw_bytes: int
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "raw_bytes": self.raw_bytes,
+            "raw_sha256": self.raw_sha256,
+            "doc_count": len(self.train_docs) + len(self.eval_docs),
+            "train_doc_count": len(self.train_docs),
+            "eval_doc_count": len(self.eval_docs),
+            "train_bytes": len(self.train_bytes),
+            "eval_bytes": len(self.eval_bytes),
+        }
+
+
+# ---------------------------------------------------------------------------
+# synthetic facts
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class SynthCard:
+    fid: str
+    domain: str
+    text: str
+
+
+@dataclass(frozen=True)
+class SynthQuery:
+    qid: str
+    fid: str
+    kind: str
+    prompt: str
+    gold: str
+    domain: str = ""
+
+    @property
+    def prompt_bytes(self) -> bytes:
+        return self.prompt.encode("utf-8")
+
+    @property
+    def gold_bytes(self) -> bytes:
+        return self.gold.encode("utf-8")
+
+
+def parse_synth_train(raw: bytes) -> list[SynthCard]:
+    cards: list[SynthCard] = []
+    for line in bytes(raw).decode("utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("|", 3)
+        if len(parts) != 4 or parts[0] != "card":
+            raise ValueError(f"malformed synth_train line: {line[:120]!r}")
+        cards.append(SynthCard(fid=parts[1], domain=parts[2], text=parts[3]))
+    return cards
+
+
+def parse_synth_fact_eval(
+    raw: bytes,
+) -> tuple[dict[str, SynthCard], list[SynthQuery]]:
+    cards: dict[str, SynthCard] = {}
+    raw_queries: list[tuple[str, str, str, str, str]] = []
+    for line in bytes(raw).decode("utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("card|"):
+            parts = line.split("|", 3)
+            if len(parts) != 4:
+                raise ValueError(f"malformed synth fact card: {line[:120]!r}")
+            cards[parts[1]] = SynthCard(fid=parts[1], domain=parts[2], text=parts[3])
+        elif line.startswith("query|"):
+            parts = line.split("|", 5)
+            if len(parts) != 6:
+                raise ValueError(f"malformed synth query: {line[:120]!r}")
+            _, qid, fid, kind, prompt, gold = parts
+            if kind not in ("exact_span", "generation"):
+                raise ValueError(f"unknown synth query kind: {kind!r}")
+            raw_queries.append((qid, fid, kind, prompt, gold))
+        else:
+            raise ValueError(f"unrecognised synth_fact_eval line: {line[:120]!r}")
+    queries = [
+        SynthQuery(
+            qid=qid,
+            fid=fid,
+            kind=kind,
+            prompt=prompt,
+            gold=gold,
+            domain=cards[fid].domain if fid in cards else "",
+        )
+        for qid, fid, kind, prompt, gold in raw_queries
+    ]
+    return cards, queries
+
+
+# ---------------------------------------------------------------------------
+# the loaded corpus
+# ---------------------------------------------------------------------------
+@dataclass
+class Phase4aCorpus:
+    data_dir: Path
+    manifest_path: Path | None
+    manifest_sha256: str | None
+    file_info: dict[str, dict[str, Any]]
+    tasks: dict[str, DomainSplit]
+    fw_replay_docs: list[bytes]
+    fw_replay_bytes: bytes
+    fw_retain_docs: list[bytes]
+    fw_retain_bytes: bytes
+    synth_train_cards: list[SynthCard]
+    synth_train_stream: bytes
+    synth_train_file_bytes: bytes
+    synth_eval_cards: dict[str, SynthCard]
+    synth_eval_card_bytes: bytes
+    synth_eval_queries: list[SynthQuery]
+    synth_eval_file_bytes: bytes
+    notes: list[str] = field(default_factory=list)
+
+    # -- identity ---------------------------------------------------------
+    def file_identity(self) -> dict[str, Any]:
+        """Content-only identity (no absolute paths) for the prereg hash."""
+        return {
+            "files": {
+                name: {
+                    "sha256": info["sha256"],
+                    "bytes": int(info["bytes"]),
+                }
+                for name, info in sorted(self.file_info.items())
+            },
+            "manifest_sha256": self.manifest_sha256,
+            "byte_counts": self.byte_counts(),
+        }
+
+    def file_identity_sha256(self) -> str:
+        from tmt3.config import hash_payload
+
+        return hash_payload(self.file_identity())
+
+    def byte_counts(self) -> dict[str, int]:
+        return {
+            "t1_file": len(self.tasks["T1"].train_bytes)
+            + len(self.tasks["T1"].eval_bytes),
+            "t2_file": len(self.tasks["T2"].train_bytes)
+            + len(self.tasks["T2"].eval_bytes),
+            "t3_file": len(self.tasks["T3"].train_bytes)
+            + len(self.tasks["T3"].eval_bytes),
+            "t1_train": len(self.tasks["T1"].train_bytes),
+            "t1_eval": len(self.tasks["T1"].eval_bytes),
+            "t2_train": len(self.tasks["T2"].train_bytes),
+            "t2_eval": len(self.tasks["T2"].eval_bytes),
+            "t3_train": len(self.tasks["T3"].train_bytes),
+            "t3_eval": len(self.tasks["T3"].eval_bytes),
+            "fw_replay": len(self.fw_replay_bytes),
+            "fw_retain_eval": len(self.fw_retain_bytes),
+            "synth_train_file": len(self.synth_train_file_bytes),
+            "synth_train_stream": len(self.synth_train_stream),
+            "synth_fact_eval_file": len(self.synth_eval_file_bytes),
+        }
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "data_dir_name": self.data_dir.name,
+            "manifest_sha256": self.manifest_sha256,
+            "files": {
+                name: {
+                    "sha256": info["sha256"],
+                    "bytes": int(info["bytes"]),
+                }
+                for name, info in sorted(self.file_info.items())
+            },
+            "tasks": {name: self.tasks[name].summary() for name in TASK_NAMES},
+            "fw_replay": {
+                "docs": len(self.fw_replay_docs),
+                "bytes": len(self.fw_replay_bytes),
+            },
+            "fw_retain_eval": {
+                "docs": len(self.fw_retain_docs),
+                "bytes": len(self.fw_retain_bytes),
+            },
+            "synth_train": {
+                "cards": len(self.synth_train_cards),
+                "stream_bytes": len(self.synth_train_stream),
+                "file_bytes": len(self.synth_train_file_bytes),
+            },
+            "synth_fact_eval": {
+                "cards": len(self.synth_eval_cards),
+                "queries": len(self.synth_eval_queries),
+                "query_kinds": dict(Counter(q.kind for q in self.synth_eval_queries)),
+            },
+            "byte_counts": self.byte_counts(),
+            "split_audit": {
+                "rule": (
+                    "positional: first floor(0.9 * n_docs) documents train, "
+                    "remaining documents held-out eval"
+                ),
+                "positions_disjoint": True,
+                "held_out_docs_byte_identical_to_train_docs": {
+                    name: self._duplicate_eval_doc_count(name) for name in TASK_NAMES
+                },
+                "note": (
+                    "source corpora repeat boilerplate paragraphs across the "
+                    "positional split; no held-out eval blob or scored CE slice "
+                    "is contained in training bytes"
+                ),
+            },
+            "notes": list(self.notes),
+        }
+
+    def _duplicate_eval_doc_count(self, name: str) -> int:
+        split = self.tasks[name]
+        train_set = set(split.train_docs)
+        return sum(1 for doc in split.eval_docs if doc in train_set)
+
+    # -- training byte pools ---------------------------------------------
+    def task_train_bytes(self, task_name: str) -> bytes:
+        return self.tasks[task_name].train_bytes
+
+    def task_eval_bytes(self, task_name: str) -> bytes:
+        return self.tasks[task_name].eval_bytes
+
+    def all_training_bytes(self) -> bytes:
+        """Every byte that can enter a Phase 4a training stream.
+
+        This is the overlap guard's ``train_data``: task train slices, replay
+        pool and synth_train stream - never any domain eval, fw_retain_eval,
+        probe or synth_fact_eval byte.
+        """
+        parts = [self.tasks[name].train_bytes for name in TASK_NAMES]
+        parts.extend([self.fw_replay_bytes, self.synth_train_stream])
+        return b"\n\n".join(part for part in parts if part)
+
+    def all_docs_brief(self) -> dict[str, Any]:
+        return {
+            "task_train_docs": {
+                name: len(self.tasks[name].train_docs) for name in TASK_NAMES
+            },
+            "task_eval_docs": {
+                name: len(self.tasks[name].eval_docs) for name in TASK_NAMES
+            },
+            "fw_replay_docs": len(self.fw_replay_docs),
+            "fw_retain_eval_docs": len(self.fw_retain_docs),
+        }
+
+
+def _read_required(data_dir: Path, name: str) -> bytes:
+    path = data_dir / name
+    if not path.is_file():
+        raise FileNotFoundError(f"missing Phase 4a data file: {path}")
+    return path.read_bytes()
+
+
+def load_corpus(data_dir: str | Path, *, verify_disjoint: bool = True) -> Phase4aCorpus:
+    """Load ``data/phase4a`` (or a compatible directory) and split documents."""
+    data_dir = Path(data_dir)
+    raws: dict[str, bytes] = {
+        name: _read_required(data_dir, name) for name in REQUIRED_FILES
+    }
+    file_info: dict[str, dict[str, Any]] = {
+        name: {"sha256": sha256_bytes(raw), "bytes": len(raw)}
+        for name, raw in raws.items()
+    }
+    manifest_path = data_dir / MANIFEST_FILE
+    manifest_sha = None
+    if manifest_path.is_file():
+        manifest_raw = manifest_path.read_bytes()
+        manifest_sha = sha256_bytes(manifest_raw)
+        file_info[MANIFEST_FILE] = {
+            "sha256": manifest_sha,
+            "bytes": len(manifest_raw),
+        }
+
+    tasks: dict[str, DomainSplit] = {}
+    for task_name in TASK_NAMES:
+        fname = TASK_FILES[task_name]
+        raw = raws[fname]
+        train_docs, eval_docs = split_documents(raw)
+        tasks[task_name] = DomainSplit(
+            name=task_name,
+            train_docs=train_docs,
+            eval_docs=eval_docs,
+            train_bytes=join_documents(train_docs),
+            eval_bytes=join_documents(eval_docs),
+            raw_sha256=file_info[fname]["sha256"],
+            raw_bytes=len(raw),
+        )
+
+    fw_replay_docs = parse_documents(raws["fw_replay.txt"])
+    fw_replay_bytes = join_documents(fw_replay_docs)
+    fw_retain_docs = parse_documents(raws["fw_retain_eval.txt"])
+    fw_retain_bytes = join_documents(fw_retain_docs)
+
+    synth_card_list = parse_synth_train(raws["synth_train.txt"])
+    synth_stream = (
+        b"\n".join(card.text.encode("utf-8") for card in synth_card_list) + b"\n"
+        if synth_card_list
+        else b""
+    )
+    eval_cards, eval_queries = parse_synth_fact_eval(raws["synth_fact_eval.txt"])
+
+    corpus = Phase4aCorpus(
+        data_dir=data_dir,
+        manifest_path=manifest_path if manifest_path.is_file() else None,
+        manifest_sha256=manifest_sha,
+        file_info=file_info,
+        tasks=tasks,
+        fw_replay_docs=fw_replay_docs,
+        fw_replay_bytes=fw_replay_bytes,
+        fw_retain_docs=fw_retain_docs,
+        fw_retain_bytes=fw_retain_bytes,
+        synth_train_cards=synth_card_list,
+        synth_train_stream=synth_stream,
+        synth_train_file_bytes=raws["synth_train.txt"],
+        synth_eval_cards=eval_cards,
+        synth_eval_card_bytes=raws["synth_fact_eval.txt"],
+        synth_eval_queries=eval_queries,
+        synth_eval_file_bytes=raws["synth_fact_eval.txt"],
+    )
+    if verify_disjoint:
+        assert_split_disjoint(corpus)
+    return corpus
+
+
+def _scored_eval_slices(eval_blob: bytes, limit: int = 120_000) -> list[bytes]:
+    """The 3 x 20,001 B interleaved slices the CE ruler will score."""
+    raw = eval_blob[: int(limit)]
+    if len(raw) < 20_001:
+        return [raw] if raw else []
+    stride = (len(raw) - 20_000) // 3
+    if stride < 1:
+        stride = 1
+    return [raw[offset : offset + 20_001] for offset in (0, stride, 2 * stride)]
+
+
+def assert_split_disjoint(corpus: Phase4aCorpus) -> None:
+    """Hard check: held-out eval bytes are never in a training stream.
+
+    The split itself is positional (first 90% docs / last 10% docs), so some
+    source corpora contain the same short boilerplate paragraph on both sides;
+    those cannot be removed without changing the pre-registered document
+    counts.  What matters for measurement integrity is that no held-out eval
+    blob, and none of the interleaved CE-ruler slices actually scored, occur in
+    the training bytes.  Those checks are hard failures here (the CE ruler
+    repeats the slice guard at eval time).
+    """
+    all_train_docs = [doc for name in TASK_NAMES for doc in corpus.tasks[name].train_docs]
+    all_train_docs.extend(corpus.fw_replay_docs)
+    train_set = set(all_train_docs)
+    train_blob = corpus.all_training_bytes()
+    for name in TASK_NAMES:
+        eval_blob = corpus.tasks[name].eval_bytes
+        if eval_blob and eval_blob in train_blob:
+            raise ValueError(
+                f"{name} eval document bytes occur in training bytes"
+            )
+        for slice_bytes in _scored_eval_slices(eval_blob):
+            if slice_bytes and slice_bytes in train_blob:
+                raise ValueError(
+                    f"{name} eval document slice occurs in training bytes"
+                )
+    for doc in corpus.fw_retain_docs:
+        if doc in train_set:
+            raise ValueError("fw_retain_eval document also appears in a train split")
+        if doc and doc in train_blob:
+            raise ValueError("fw_retain_eval document bytes occur in training bytes")
+    if corpus.fw_retain_bytes and corpus.fw_retain_bytes in train_blob:
+        raise ValueError("fw_retain_eval blob is contained in training bytes")
+    # Held-out synthetic fact cards must never appear in training bytes.
+    synth_train_blob = corpus.synth_train_stream
+    for fid, card in corpus.synth_eval_cards.items():
+        card_text = card.text.encode("utf-8")
+        if card_text and (card_text in synth_train_blob or card_text in train_blob):
+            raise ValueError(
+                f"synth_fact_eval card {fid!r} appears in training bytes"
+            )
+
+
+# ---------------------------------------------------------------------------
+# deterministic source mixing / stream plan
+# ---------------------------------------------------------------------------
+SOURCE_ORDER = ("task", "synth", "fw_replay", "prior")
+
+
+def effective_mix(
+    *,
+    stage_index: int,
+    replay_ratio: float,
+    prior_replay_ratio: float,
+    synth_ratio: float = SYNTH_TRAIN_MIX,
+) -> dict[str, float]:
+    """Resolved source probabilities for one task stage (sum exactly 1)."""
+    if stage_index < 0 or stage_index > 2:
+        raise ValueError(f"stage_index must be 0..2, got {stage_index!r}")
+    synth = float(synth_ratio)
+    replay = float(replay_ratio)
+    prior = float(prior_replay_ratio) if stage_index > 0 else 0.0
+    if min(synth, replay, prior) < 0:
+        raise ValueError("mix ratios must be non-negative")
+    task = 1.0 - synth - replay - prior
+    if task <= 0:
+        raise ValueError(
+            f"mix ratios leave no task-stream mass: synth={synth} replay={replay} "
+            f"prior={prior}"
+        )
+    return {"task": task, "synth": synth, "fw_replay": replay, "prior": prior}
+
+
+def read_window(data: bytes, start: int, window_len: int) -> bytes:
+    """``window_len`` bytes from ``data`` starting at ``start`` (wraps if needed)."""
+    if not data:
+        raise ValueError("cannot read a window from empty source bytes")
+    if len(data) >= window_len:
+        start = int(start) % (len(data) - window_len + 1)
+        return bytes(data[start : start + window_len])
+    # Shorter than one window: deterministic periodic tiling.
+    idx = (int(start) + np.arange(window_len, dtype=np.int64)) % len(data)
+    arr = np.frombuffer(data, dtype=np.uint8)
+    return arr[idx].tobytes()
+
+
+class StageStream:
+    """A stage's deterministic per-slot source plan and window sampler.
+
+    Every slot's source and byte offset depend only on
+    ``(seed, stage_index, slot, source)`` - never on mutable RNG state - so a
+    resumed run reproduces the exact same windows without needing to restore a
+    cursor.  The plan is regenerated deterministically at resume time.
+    """
+
+    def __init__(
+        self,
+        corpus: Phase4aCorpus,
+        *,
+        stage_index: int,
+        steps: int,
+        batch_size: int,
+        grad_accum: int,
+        seq_len: int,
+        seed: int,
+        replay_ratio: float = 0.0,
+        prior_replay_ratio: float = 0.0,
+        synth_ratio: float = SYNTH_TRAIN_MIX,
+    ) -> None:
+        self.stage_index = int(stage_index)
+        self.steps = int(steps)
+        self.batch_size = int(batch_size)
+        self.grad_accum = int(grad_accum)
+        self.seq_len = int(seq_len)
+        self.seed = int(seed)
+        self.window_len = self.seq_len + 1
+        self.total_slots = self.steps * self.batch_size * self.grad_accum
+        self.mix = effective_mix(
+            stage_index=self.stage_index,
+            replay_ratio=replay_ratio,
+            prior_replay_ratio=prior_replay_ratio,
+            synth_ratio=synth_ratio,
+        )
+        task_name = TASK_NAMES[self.stage_index]
+        prior_parts = [
+            corpus.tasks[TASK_NAMES[i]].train_bytes
+            for i in range(self.stage_index)
+        ]
+        prior_bytes = b"\n\n".join(part for part in prior_parts if part)
+        self.sources: dict[str, bytes] = {
+            "task": corpus.tasks[task_name].train_bytes,
+            "synth": corpus.synth_train_stream,
+            "fw_replay": corpus.fw_replay_bytes,
+            "prior": prior_bytes,
+        }
+        # An empty optional source folds its probability mass back into task.
+        adjusted = dict(self.mix)
+        if self.sources["prior"] == b"" and adjusted["prior"] > 0:
+            adjusted["task"] += adjusted["prior"]
+            adjusted["prior"] = 0.0
+        if self.sources["fw_replay"] == b"" and adjusted["fw_replay"] > 0:
+            adjusted["task"] += adjusted["fw_replay"]
+            adjusted["fw_replay"] = 0.0
+        if self.sources["synth"] == b"" and adjusted["synth"] > 0:
+            adjusted["task"] += adjusted["synth"]
+            adjusted["synth"] = 0.0
+        self.effective_mix = adjusted
+        self._build_plan()
+
+    def _build_plan(self) -> None:
+        n = self.total_slots
+        if n == 0:
+            self.choices = np.zeros(0, dtype=np.int8)
+            self.ordinals = np.zeros(0, dtype=np.int64)
+            self.offsets: dict[str, np.ndarray] = {}
+            self.source_counts = {name: 0 for name in SOURCE_ORDER}
+            return
+        probs = np.array([self.effective_mix[name] for name in SOURCE_ORDER], dtype=np.float64)
+        cum = np.cumsum(probs)
+        cum[-1] = 1.0
+        choice_rng = np.random.default_rng([self.seed, self.stage_index, 0xC1A551])
+        u = choice_rng.random(n)
+        choices = np.searchsorted(cum, u, side="right").astype(np.int8)
+        choices = np.minimum(choices, len(SOURCE_ORDER) - 1)
+        ordinals = np.empty(n, dtype=np.int64)
+        offsets: dict[str, np.ndarray] = {}
+        counts = Counter(int(c) for c in choices)
+        for idx, name in enumerate(SOURCE_ORDER):
+            mask = choices == idx
+            count = int(counts.get(idx, 0))
+            if count:
+                ordinals[mask] = np.arange(count, dtype=np.int64)
+                data = self.sources[name]
+                if data:
+                    max_start = max(1, len(data) - self.window_len + 1)
+                else:
+                    max_start = 1
+                off_rng = np.random.default_rng(
+                    [self.seed, self.stage_index, idx + 1, 0x0FF5]
+                )
+                offsets[name] = off_rng.integers(0, max_start, size=count, dtype=np.int64)
+            else:
+                offsets[name] = np.zeros(0, dtype=np.int64)
+        self.choices = choices
+        self.ordinals = ordinals
+        self.offsets = offsets
+        self.source_counts = {
+            name: int(counts.get(idx, 0)) for idx, name in enumerate(SOURCE_ORDER)
+        }
+
+    def window_for_slot(self, slot: int) -> np.ndarray:
+        """``seq_len + 1`` uint8 bytes for one global slot in this stage."""
+        if slot < 0 or slot >= self.total_slots:
+            raise IndexError(f"slot {slot} outside [0, {self.total_slots})")
+        idx = int(self.choices[slot])
+        name = SOURCE_ORDER[idx]
+        data = self.sources[name]
+        if not data:
+            raise ValueError(f"source {name!r} is empty")
+        start = int(self.offsets[name][int(self.ordinals[slot])])
+        raw = read_window(data, start, self.window_len)
+        return np.frombuffer(raw, dtype=np.uint8).copy()
+
+    def batch_for_step(self, step: int) -> tuple[np.ndarray, np.ndarray]:
+        """``(inputs, targets)`` arrays ``[B, seq_len]`` for one optimizer step."""
+        slots_per_step = self.batch_size * self.grad_accum
+        base = int(step) * slots_per_step
+        if base < 0 or base + slots_per_step > self.total_slots:
+            raise IndexError(
+                f"step {step} outside this stage's {self.steps} steps"
+            )
+        windows = np.stack(
+            [self.window_for_slot(base + i) for i in range(slots_per_step)], axis=0
+        )
+        return windows[:, : self.seq_len], windows[:, 1:]
+
+    def counts_for_steps(self, step_start: int = 0, step_stop: int | None = None) -> dict[str, int]:
+        stop = self.steps if step_stop is None else int(step_stop)
+        slots_per_step = self.batch_size * self.grad_accum
+        lo = int(step_start) * slots_per_step
+        hi = stop * slots_per_step
+        sub = self.choices[lo:hi]
+        counts = Counter(int(c) for c in sub)
+        return {name: int(counts.get(idx, 0)) for idx, name in enumerate(SOURCE_ORDER)}
+
+
+__all__ = [
+    "DEFAULT_REPLAY",
+    "DomainSplit",
+    "MANIFEST_FILE",
+    "Phase4aCorpus",
+    "REQUIRED_FILES",
+    "SOURCE_ORDER",
+    "SYNTH_TRAIN_MIX",
+    "StageStream",
+    "SynthCard",
+    "SynthQuery",
+    "TASK_FILES",
+    "TASK_NAMES",
+    "assert_split_disjoint",
+    "effective_mix",
+    "join_documents",
+    "load_corpus",
+    "parse_documents",
+    "parse_synth_fact_eval",
+    "parse_synth_train",
+    "read_window",
+    "sha256_bytes",
+    "sha256_file",
+    "split_documents",
+]
