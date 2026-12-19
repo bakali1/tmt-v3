@@ -134,13 +134,15 @@ def test_dry_run_json_resolves_the_locked_recipe(corpus, capsys):
     recipe = payload["resolved"]
     assert recipe["total_steps"] == 61_035
     assert recipe["trained_tokens"] == 61_035 * 8192
-    # the 100M-token milestone is inserted into the 5,000-step grid
-    assert recipe["promotion_steps"][:3] == [5_000, 10_000, 12_208]
+    # the early safety checkpoint leads the 2,500-step grid
+    assert recipe["promotion_steps"][:3] == [1_000, 2_500, 5_000]
+    assert recipe["promote_every"] == 2_500
+    assert recipe["early_step"] == 1_000
     trainer = recipe["pretrain"]
     assert trainer["arm"] == "window"
     assert trainer["batch_size"] == 8
     assert trainer["extras"]["val_fraction"] == 0.01
-    assert trainer["extras"]["promote_every"] == 5_000
+    assert trainer["extras"]["promote_every"] == 2_500
     assert trainer["extras"]["n_heads"] == 8
     assert trainer["extras"]["eval_batch"] == 16
     assert trainer["extras"]["eval_max_windows"] == 4096
@@ -164,6 +166,35 @@ def test_eval_probes_enter_the_prereg_hash():
     off = phase3.prereg_payload(phase3.Phase3Config(), corpus)
     on = phase3.prereg_payload(phase3.Phase3Config(eval_probes=True), corpus)
     assert hash_payload(off) != hash_payload(on)
+
+
+def test_early_step_and_promotion_interval_enter_the_prereg_hash():
+    corpus = {"manifest_sha256": None, "n_files": None, "total_bytes": None}
+    payload = phase3.prereg_payload(phase3.Phase3Config(), corpus)
+    assert payload["budget"]["promote_every"] == 2_500
+    assert payload["budget"]["early_step"] == 1_000
+    default = phase3.config_hash(phase3.Phase3Config(), corpus)
+    assert phase3.config_hash(phase3.Phase3Config(early_step=500), corpus) != default
+    assert phase3.config_hash(phase3.Phase3Config(promote_every=5_000), corpus) != default
+
+
+def test_reclaim_policy_is_hash_pinned():
+    corpus = {"manifest_sha256": None, "n_files": None, "total_bytes": None}
+    payload = phase3.prereg_payload(phase3.Phase3Config(), corpus)
+    reclaim = payload["reclaim"]
+    assert reclaim["max_auto_relaunches"] == 2
+    assert reclaim["allowed_only_if"] == {
+        "balance_cu_gt": 42.5,
+        "cumulative_phase3_spend_cu_lt": 14.0,
+        "phase3_spend_already_incurred_cu": 0.79,
+        "verified_hub_checkpoint_min_step": 1_000,
+    }
+    assert reclaim["hub_repo"] == "bakali1/tmt3-check-points"
+    assert reclaim["never_restart_from_step"] == 0
+    assert "never from step 0" in reclaim["policy"]
+    # part of the pre-registered payload: dropping it changes the config hash
+    without = {key: value for key, value in payload.items() if key != "reclaim"}
+    assert hash_payload(without) != hash_payload(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -360,17 +391,57 @@ def test_cli_sync_with_a_local_remote_refuses_before_training(corpus, tmp_path, 
 # ---------------------------------------------------------------------------
 # schedule
 # ---------------------------------------------------------------------------
+#: The exact default promotion boundaries for the 500M-token run (61,035 steps).
+DEFAULT_PROMOTIONS = [
+    1_000, 2_500, 5_000, 7_500, 10_000, 12_208, 12_500, 15_000, 17_500,
+    20_000, 22_500, 25_000, 27_500, 30_000, 32_500, 35_000, 37_500, 40_000,
+    42_500, 45_000, 47_500, 50_000, 52_500, 55_000, 57_500, 60_000, 61_035,
+]
+
+
+def test_default_promotion_schedule_is_exact():
+    assert phase3.DEFAULT_PROMOTE_EVERY == 2_500
+    assert phase3.DEFAULT_EARLY_STEP == 1_000
+    boundaries = phase3.promotion_steps(61_035, 2_500, 12_208)
+    assert boundaries == DEFAULT_PROMOTIONS
+    assert len(boundaries) == 27
+    assert boundaries.count(12_208) == 1  # milestone: no duplicate
+    assert boundaries.count(61_035) == 1  # final: no duplicate
+    assert boundaries[0] == 1_000  # early safety checkpoint
+
+
 def test_milestone_and_promotion_schedule():
     assert phase3.milestone_step(100_000_000) == 12_208
     assert phase3.milestone_step(0) is None
-    boundaries = phase3.promotion_steps(61_035, 5_000, 12_208)
-    assert boundaries[0] == 5_000
-    assert boundaries[-1] == 61_035
-    assert boundaries.count(12_208) == 1
-    # 12 promotions on the grid + the 100M milestone + final
-    assert len(boundaries) == 14
     assert phase3.promotion_steps(10, 5, 5) == [5, 10]
     assert phase3.promotion_steps(10, 5, None, start_step=7) == [10]
+    # early step is configurable and 0/None disables it
+    assert phase3.promotion_steps(10_000, 2_500, None, early_step=None) == [
+        2_500, 5_000, 7_500, 10_000
+    ]
+    assert phase3.promotion_steps(10_000, 2_500, None, early_step=0) == [
+        2_500, 5_000, 7_500, 10_000
+    ]
+    assert phase3.promotion_steps(10_000, 2_500, None, early_step=500)[0] == 500
+
+
+def test_promotion_schedule_resumes_from_any_start_step():
+    for start in (0, 1_000, 2_500, 12_208, 25_001, 60_000):
+        resumed = phase3.promotion_steps(61_035, 2_500, 12_208, start)
+        # never re-adds a boundary at or before the resumed step
+        assert all(step > start for step in resumed)
+        assert resumed == [step for step in DEFAULT_PROMOTIONS if step > start]
+        assert resumed[-1] == 61_035
+    # a start past the milestone does not re-run it
+    assert 12_208 not in phase3.promotion_steps(61_035, 2_500, 12_208, 12_208)
+
+
+def test_probes_remain_milestone_and_final_only_on_the_default_schedule():
+    cfg = phase3.Phase3Config(eval_probes=True)
+    probed = [step for step in DEFAULT_PROMOTIONS if phase3.probe_promotion(cfg, step)]
+    assert probed == [12_208, 61_035]
+    # the early step-1,000 checkpoint is probe-SKIPPED like every intermediate
+    assert phase3.probe_promotion(cfg, 1_000) is False
 
 
 def test_eval_probe_sets_default_and_override():
@@ -473,6 +544,7 @@ def test_fake_run_records_promotions_and_chains_resume(
     ):
         assert key in first
     assert first["optimizer_state_entries"] == 2  # w.m + w.v
+    assert first["checkpoint_bytes"] == first["manifest"]["size_bytes"] > 0
     assert first["external_eval"]["status"] == "DISABLED"
     assert artifact["final"]["complete"] is True
     assert artifact["status"] == "COMPLETED"
@@ -631,6 +703,87 @@ def test_prune_deletes_only_hub_verified_superseded_checkpoints(tmp_path, hub_di
     dry = phase3.prune_checkpoints(run, keep={paths[6]}, dry_run=True)
     assert [Path(item["path"]) for item in dry["removed"]] == [paths[2]]
     assert paths[2].exists()  # dry run never deletes
+
+
+def test_prune_with_sync_requires_a_synced_digest_and_local_hub_bytes(tmp_path, hub_dir):
+    run = tmp_path / "run"
+    paths, manifests = {}, {}
+    for step in (2, 4, 6, 8):
+        path = run / "checkpoints" / f"window-step{step:06d}.npz"
+        manifests[step] = _make_checkpoint(path, step)
+        paths[step] = path
+    # 6 and 8 are SYNCED; 2 is still PENDING and 4 is HELD (their digests are
+    # absent from the synced set). 8's local hub blob is gone, so even a SYNCED
+    # digest must be kept until the local bytes verify.
+    hub.blob_path(manifests[8].sha256).unlink()
+
+    report = phase3.prune_checkpoints(
+        run,
+        keep=set(),
+        require_synced=True,
+        synced_sha256={manifests[6].sha256, manifests[8].sha256},
+    )
+
+    assert [Path(item["path"]) for item in report["removed"]] == [paths[6]]
+    assert not paths[6].exists()
+    assert paths[2].exists() and paths[4].exists() and paths[8].exists()
+    reasons = {item["path"]: item["reason"] for item in report["skipped"]}
+    assert "not SYNCED" in reasons[str(paths[2])]
+    assert "not SYNCED" in reasons[str(paths[4])]
+    assert "hub bytes" in reasons[str(paths[8])]
+    assert report["require_synced"] is True
+
+
+def test_prune_now_passes_the_synced_queue_digests(
+    corpus, hub_dir, tmp_path, monkeypatch
+):
+    from tmt3.consolidate import sync
+    from tmt3.train import sync_hook as hook_module
+
+    sentinel = "ab" * 32
+    calls = []
+    real_prune = phase3.prune_checkpoints
+
+    def spy(run_dir, *, keep, dry_run=False, require_synced=False, synced_sha256=None):
+        calls.append(
+            {
+                "require_synced": require_synced,
+                "synced": None if synced_sha256 is None else set(synced_sha256),
+            }
+        )
+        return real_prune(
+            run_dir,
+            keep=keep,
+            dry_run=dry_run,
+            require_synced=require_synced,
+            synced_sha256=synced_sha256,
+        )
+
+    monkeypatch.setattr(phase3, "prune_checkpoints", spy)
+    monkeypatch.setattr(phase3.pretrain, "train_arm", _fake_train_arm([]))
+    hook = hook_module.SyncHook(
+        sync.SyncQueue(tmp_path / "queue.jsonl", policy=sync.SyncPolicy.pretraining()),
+        None,
+    )
+
+    class _Synced:
+        sha256 = sentinel
+
+    monkeypatch.setattr(hook.queue, "synced", lambda: [_Synced()])
+    monkeypatch.setattr(phase3, "open_phase3_sync_hook", lambda cfg: hook)
+    cfg = phase3.Phase3Config(
+        tokens=2 * 8192,
+        promote_every=1,
+        data=(str(corpus),),
+        run_dir=tmp_path / "run",
+        out=tmp_path / "artifact.json",
+        sync=True,
+    )
+    phase3.run_phase3(cfg)
+
+    assert calls
+    assert all(call["require_synced"] is True for call in calls)
+    assert all(call["synced"] == {sentinel} for call in calls)
 
 
 # ---------------------------------------------------------------------------
