@@ -203,4 +203,10 @@ def build_optimizer(params_by_role: dict[str, list], lr: float = 3e-4,
         )
     if not groups:
         raise ValueError("no parameters to optimize: params_by_role is empty")
+    all_cuda = all(param.is_cuda for group in groups for param in group["params"])
+    if all_cuda:
+        try:
+            return torch.optim.AdamW(groups, lr=float(lr), fused=True)
+        except (TypeError, RuntimeError):
+            pass
     return torch.optim.AdamW(groups, lr=float(lr))

@@ -134,6 +134,99 @@ def _autocast_off(device):
         return nullcontext()
 
 
+def _autocast_active(device):
+    """True when torch autocast is active for ``device`` (CPU or CUDA)."""
+    t = _require_torch()
+    try:
+        return bool(t.is_autocast_enabled(device.type))
+    except Exception:  # noqa: BLE001
+        try:
+            return bool(t.is_autocast_enabled())
+        except Exception:  # noqa: BLE001
+            return False
+
+
+def _linear_scan_forward(x, a, s0):
+    """Solve ``s_t = a * s_{t-1} + x_t`` (``s_{-1} = s0``) for all t.
+
+    ``x`` is ``[B, T, D]``, ``a`` is ``[D]``, ``s0`` is ``[B, D]``. Uses a
+    Hillis-Steele doubling scan (O(T log T) elementwise work, O(log T) kernel
+    launches) instead of a Python per-timestep loop. Runs without autograd; the
+    custom Function below supplies the exact reverse scan for gradients.
+    """
+    t = x.shape[1]
+    y = x.clone()
+    if s0 is not None:
+        y[:, 0] = y[:, 0] + a * s0
+    shift = 1
+    scale = a
+    while shift < t:
+        y[:, shift:] = y[:, shift:] + scale * y[:, :-shift]
+        shift *= 2
+        if shift < t:
+            scale = scale * scale
+    return y
+
+
+if torch is not None:
+
+    class _TMT0Scan(torch.autograd.Function):
+        """Exact linear recurrence with an explicit reverse-scan backward."""
+
+        @staticmethod
+        def forward(ctx, x, a, s0):
+            with _autocast_off(x.device):
+                y = _linear_scan_forward(x, a, s0)
+            ctx.save_for_backward(y, a, s0)
+            return y
+
+        @staticmethod
+        def backward(ctx, grad_y):
+            y, a, s0 = ctx.saved_tensors
+            with _autocast_off(grad_y.device):
+                rev = torch.flip(grad_y, dims=[1])
+                q = torch.flip(_linear_scan_forward(rev, a, None), dims=[1])
+                dx = q
+                da = (q[:, 0] * s0).sum(dim=0)
+                if y.shape[1] > 1:
+                    da = da + (q[:, 1:] * y[:, :-1]).sum(dim=(0, 1))
+                ds0 = a * q[:, 0]
+            return dx, da, ds0
+
+    class _TMT0ScanTriton(torch.autograd.Function):
+        """Exact linear recurrence via the optional fused Triton kernels."""
+
+        @staticmethod
+        def forward(ctx, x, a, s0):
+            from tmt3.core import _triton_tmt0
+
+            y = _triton_tmt0.scan_forward(x, a, s0)
+            ctx.save_for_backward(y, a, s0)
+            return y
+
+        @staticmethod
+        def backward(ctx, grad_y):
+            from tmt3.core import _triton_tmt0
+
+            y, a, s0 = ctx.saved_tensors
+            dx, da, ds0 = _triton_tmt0.scan_backward(grad_y, y, a, s0)
+            return dx, da, ds0
+
+    def _use_triton_scan(x) -> bool:
+        if not (x.is_cuda and x.dtype == torch.float32):
+            return False
+        try:
+            from tmt3.core import _triton_tmt0
+            return _triton_tmt0.triton_available()
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _linear_scan(x, a, s0):
+        if _use_triton_scan(x):
+            return _TMT0ScanTriton.apply(x.contiguous(), a.contiguous(), s0.contiguous())
+        return _TMT0Scan.apply(x, a, s0)
+
+
 # ---------------------------------------------------------------------------
 # F2: log-spaced multi-timescale init
 # ---------------------------------------------------------------------------
@@ -375,12 +468,38 @@ class TMT0Block:
             raise ValueError(f"state shape {tuple(s.shape)} != {(x3.shape[0], self.d_model)}")
         return s.to(compute)
 
-    def _readout(self, s, W, ln_g, ln_b):
+    def _readout(self, s, W, ln_g, ln_b, apply_silu=True):
         torch = _require_torch()
-        h = torch.nn.functional.layer_norm(s, (self.d_model,), ln_g, ln_b, LAYER_NORM_EPS)
+        h = None
+        if s.is_cuda and s.dtype == torch.float32:
+            try:
+                from tmt3.core import _triton_tmt0
+                if _triton_tmt0.triton_available():
+                    h = _triton_tmt0.FusedLayerNorm.apply(
+                        s, ln_g, ln_b, LAYER_NORM_EPS
+                    )
+            except Exception:  # noqa: BLE001
+                h = None
+        if h is None:
+            h = torch.nn.functional.layer_norm(
+                s, (self.d_model,), ln_g, ln_b, LAYER_NORM_EPS
+            )
         with _autocast_off(s.device):
-            z = h @ W.t()
-        return z * torch.sigmoid(z)
+            z = None
+            if h.is_cuda and h.dtype == torch.float32:
+                try:
+                    from tmt3.core import _triton_tmt0
+                    if _triton_tmt0.triton_available():
+                        z = _triton_tmt0.FusedLinearNN.apply(h, W)
+                except Exception:  # noqa: BLE001
+                    z = None
+            if z is None:
+                z = torch.mm(h.reshape(-1, self.d_model), W.t()).reshape_as(h)
+        if not apply_silu:
+            return z
+        # Fused SiLU kernel (one forward + one backward kernel) instead of
+        # separate sigmoid + mul kernels; mathematically z * sigmoid(z).
+        return torch.nn.functional.silu(z)
 
     # -- forward (full BPTT reference) ---------------------------------------
     def forward(self, x, state: Any = None):
@@ -390,20 +509,49 @@ class TMT0Block:
         ``[B,T,D]`` or ``[B,D]``; ``state`` is a :class:`TMT0State`, a raw
         ``[B,D]`` tensor, or None (zeros). The state integrates ``x`` itself -
         the previous layer's output - which is the §1.1 fix.
+
+        The recurrence and readout are vectorized across time: the state scan
+        runs as O(log T) doublings (exact linear recurrence, custom reverse
+        scan backward) and the readout is one layer-norm + GEMM over all
+        ``[B, T, D]`` states, instead of T per-timestep launches per layer.
         """
         torch = _require_torch()
         x3, squeeze = self._as_btd(x)
         compute = self._compute_dtype(x3)
         W, ln_g, ln_b = (p.to(compute) for p in (self.W, self.ln_g, self.ln_b))
         a = torch.sigmoid(self.decay.to(compute))
-        s = self._state_tensor(state, x3, compute)
-        outs = []
-        for t in range(x3.shape[1]):
-            xt = x3[:, t]
-            s = s * a + xt.to(compute)
-            outs.append(self._readout(s, W, ln_g, ln_b).to(xt.dtype))
-        out = torch.stack(outs, dim=1)
-        return (out.squeeze(1) if squeeze else out), TMT0State(s)
+        s0 = self._state_tensor(state, x3, compute)
+        states = _linear_scan(x3.to(compute), a, s0)
+        if x3.device.type == "cpu":
+            # CPU keeps the per-step readout contract (one saved FP32 weight
+            # operand per step, bitwise identical under autocast) while still
+            # using the vectorized scan for the states themselves.
+            outs = []
+            for t in range(x3.shape[1]):
+                outs.append(
+                    self._readout(states[:, t, :], W, ln_g, ln_b).to(x3.dtype)
+                )
+            out = torch.stack(outs, dim=1)
+        else:
+            out = self._readout(states, W, ln_g, ln_b).to(x3.dtype)
+        return (out.squeeze(1) if squeeze else out), TMT0State(states[:, -1])
+
+    def forward_pre_silu(self, x):
+        """Raw readout pre-activation ``z`` for fused add+SiLU+RMSNorm.
+
+        Returns the same ``(out, state)`` tuple shape as :meth:`forward`, but
+        ``out`` is the pre-SiLU readout tensor; the caller applies SiLU fused
+        into the following residual-add + RMSNorm.
+        """
+        torch = _require_torch()
+        x3, squeeze = self._as_btd(x)
+        compute = self._compute_dtype(x3)
+        W, ln_g, ln_b = (p.to(compute) for p in (self.W, self.ln_g, self.ln_b))
+        a = torch.sigmoid(self.decay.to(compute))
+        s0 = self._state_tensor(None, x3, compute)
+        states = _linear_scan(x3.to(compute), a, s0)
+        z = self._readout(states, W, ln_g, ln_b, apply_silu=False).to(x3.dtype)
+        return (z.squeeze(1) if squeeze else z), TMT0State(states[:, -1])
 
     # -- trace forward (the F7 parity contract) ------------------------------
     def trace(self, x) -> TraceResult:
@@ -419,7 +567,10 @@ class TMT0Block:
         compute = self._compute_dtype(x3)
         W, ln_g, ln_b = (p.to(compute) for p in (self.W, self.ln_g, self.ln_b))
         a = torch.sigmoid(self.decay.to(compute))
-        s = x3.new_zeros((x3.shape[0], self.d_model), dtype=compute)
+        s0 = x3.new_zeros((x3.shape[0], self.d_model), dtype=compute)
+        with torch.no_grad():
+            scan_states = _linear_scan(x3.to(compute), a.detach(), s0)
+        s = s0
         dt = torch.zeros_like(s)
         outs, states, dts = [], [], []
         for t in range(x3.shape[1]):
@@ -433,7 +584,7 @@ class TMT0Block:
         out3 = torch.stack(outs, dim=1)
         return TraceResult(
             out=(out3.squeeze(1) if squeeze else out3),
-            new_state=TMT0State(s),
+            new_state=TMT0State(scan_states[:, -1]),
             decaytrace=dts,
             a=a.detach(),
             _out3=out3,
