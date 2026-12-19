@@ -173,6 +173,61 @@ def test_unmeasured_retain_is_never_a_pass(queue_path, hub_dir, tmp_path):
     assert not sync.SyncPolicy().promoted(retain=0.99, no_regression=None)
 
 
+def test_pretraining_policy_admits_promoted_intermediates(queue_path, hub_dir, tmp_path):
+    """The pretrain flow never measures RETAIN: its promotions are admitted.
+
+    A measured RETAIN is still gated at the threshold and a measured
+    NO-REGRESSION FAIL still vetoes - only the unmeasured RETAIN is waived.
+    """
+    policy = sync.SyncPolicy.pretraining(keep_last_n=0)
+    assert policy.retain_required is False
+    assert policy.promoted(retain=None, no_regression=True)
+    assert policy.promoted(retain=None, no_regression=None)  # first promotion
+    assert not policy.promoted(retain=None, no_regression=False)
+    assert not policy.promoted(retain=0.50, no_regression=True)  # measured RETAIN gates
+    assert not policy.promoted(retain=0.99, no_regression=None)
+
+    queue = sync.SyncQueue(queue_path, policy=policy)
+    first = hub.push(_make_checkpoint(tmp_path / "first.npz", seed=1))
+    low = hub.push(_make_checkpoint(tmp_path / "low.npz", seed=2))
+    regressed = hub.push(_make_checkpoint(tmp_path / "regressed.npz", seed=3))
+    _promote(queue, first, retain=None, no_regression=None)
+    _promote(queue, low, retain=0.50)
+    _promote(queue, regressed, retain=None, no_regression=False)
+
+    assert [entry.sha256 for entry in queue.pending()] == [first.sha256]
+    assert {entry.sha256 for entry in queue.archived()} == {low.sha256, regressed.sha256}
+
+
+def test_reopening_with_the_pretraining_policy_upgrades_held_entries(
+    queue_path, hub_dir, tmp_path
+):
+    """A queue persisted under the strict policy syncs once reopened permissive."""
+    strict = sync.SyncQueue(queue_path)
+    manifest = hub.push(_make_checkpoint(tmp_path / "ck.npz"))
+    strict.enqueue(manifest, promoted=True, retain=None, no_regression=True)
+    assert strict.entry(manifest.sha256).state == sync.HELD
+
+    reopened = sync.SyncQueue(queue_path, policy=sync.SyncPolicy.pretraining())
+    assert reopened.entry(manifest.sha256).state == sync.PENDING
+
+
+def test_pretraining_policy_uploads_intermediates_and_final(
+    queue_path, hub_dir, tmp_path, remote
+):
+    queue = sync.SyncQueue(queue_path, policy=sync.SyncPolicy.pretraining())
+    intermediate = hub.push(_make_checkpoint(tmp_path / "mid.npz", seed=1))
+    final = hub.push(_make_checkpoint(tmp_path / "final.npz", seed=2))
+    _promote(queue, intermediate, retain=None, no_regression=None)
+    queue.enqueue(final, final=True, retain=None, no_regression=None)
+
+    report = queue.drain(remote)
+
+    assert set(report.synced) == {intermediate.sha256, final.sha256}
+    assert set(remote.uploads) == {intermediate.sha256, final.sha256}
+    assert queue.entry(intermediate.sha256).state == sync.SYNCED
+
+
 def test_keep_last_n_window_and_final_upgrade(queue_path, hub_dir, tmp_path):
     queue = sync.SyncQueue(queue_path, policy=sync.SyncPolicy(keep_last_n=2))
     manifests = [

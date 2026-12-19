@@ -8,6 +8,7 @@ CPU build via TMT_TORCH_SITE).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sys
@@ -443,6 +444,118 @@ def test_same_seed_gives_identical_loss(tmp_path, hub_dir, fakes):
         tiny_cfg(tmp_path, seed=1, out_dir=str(tmp_path / "c")), DATA
     )
     assert other["loss_tail"] != first["loss_tail"]
+
+
+class RecordingRemote:
+    """Minimal in-memory RemoteBackend: records every uploaded sha256."""
+
+    repo_id = "fake/tmt3-check-points"
+
+    def __init__(self):
+        self.files: dict[str, bytes] = {}
+        self.uploads: list[str] = []
+        self.latest = None
+
+    def upload(self, manifest, source):
+        payload = Path(source).read_bytes()
+        self.files[f"blobs/{manifest.sha256}"] = payload
+        self.files[f"manifests/{manifest.sha256}.json"] = json.dumps(
+            manifest.to_dict()
+        ).encode()
+        self.uploads.append(manifest.sha256)
+
+    def verify(self, manifest):
+        payload = self.files.get(f"blobs/{manifest.sha256}")
+        return payload is not None and hashlib.sha256(payload).hexdigest() == manifest.sha256
+
+    def set_latest(self, manifest):
+        self.latest = manifest
+
+
+@requires_torch
+def test_promoted_intermediate_checkpoints_reach_the_remote(
+    tmp_path, hub_dir, fakes, monkeypatch
+):
+    """A promoted intermediate (retain=None) is uploaded, not only the final."""
+    remote = RecordingRemote()
+    monkeypatch.setattr(hub, "open_remote", lambda *args, **kwargs: remote)
+
+    metrics = pretrain.train_arm(tiny_cfg(tmp_path, sync=True), DATA)
+
+    assert metrics["checkpoints"] == ["hybrid-step000002", "hybrid-final-step000003"]
+    expected = {hub.load_manifest(tag).sha256 for tag in metrics["checkpoints"]}
+    assert expected <= set(remote.uploads)
+    assert remote.latest is not None
+    assert remote.latest.sha256 == hub.load_manifest(metrics["checkpoints"][-1]).sha256
+
+
+@requires_torch
+def test_resume_split_run_reproduces_the_unbroken_run(tmp_path, hub_dir, fakes):
+    """Save at the step-2 promotion, resume to step 4: bit-identical continuation."""
+    full = pretrain.train_arm(
+        tiny_cfg(tmp_path, steps=4, out_dir=str(tmp_path / "full")), DATA
+    )
+    mid_path = hub.pull(hub.load_manifest(full["checkpoints"][0]))
+
+    resumed = pretrain.train_arm(
+        tiny_cfg(
+            tmp_path,
+            steps=4,
+            out_dir=str(tmp_path / "resumed"),
+            resume_from=str(mid_path),
+        ),
+        DATA,
+    )
+
+    assert resumed["resume_step"] == 2
+    assert resumed["resumed_from"] == str(mid_path)
+    assert resumed["resume_notes"] == []
+    # exact, not approximately: weights, optimizer moments/step, bpb and data position
+    assert resumed["bpb"] == full["bpb"]
+    assert resumed["val_loss"] == full["val_loss"]
+    full_final = hub.load_checkpoint(hub.pull(hub.load_manifest(full["checkpoints"][-1])))
+    resumed_final = hub.load_checkpoint(
+        hub.pull(hub.load_manifest(resumed["checkpoints"][-1]))
+    )
+    assert resumed_final.step == full_final.step == 4
+    assert resumed_final.stream_pos == full_final.stream_pos
+    assert set(resumed_final.params) == set(full_final.params)
+    for name in full_final.params:
+        assert np.array_equal(resumed_final.params[name], full_final.params[name]), name
+    assert set(resumed_final.optimizer) == set(full_final.optimizer)
+    for name in full_final.optimizer:
+        assert np.array_equal(
+            resumed_final.optimizer[name], full_final.optimizer[name]
+        ), name
+
+
+@requires_torch
+def test_resume_true_picks_the_newest_checkpoint(tmp_path, hub_dir, fakes):
+    pretrain.train_arm(tiny_cfg(tmp_path, out_dir=str(tmp_path / "run")), DATA)
+
+    resumed = pretrain.train_arm(
+        tiny_cfg(tmp_path, steps=4, out_dir=str(tmp_path / "run"), resume=True), DATA
+    )
+
+    assert resumed["resume_step"] == 3  # the final checkpoint of the 3-step run
+    assert resumed["checkpoints"] == ["hybrid-final-step000004"]
+
+
+@requires_torch
+def test_resume_without_a_checkpoint_is_a_clear_error(tmp_path, hub_dir, fakes):
+    with pytest.raises(FileNotFoundError, match="holds no checkpoint"):
+        pretrain.train_arm(tiny_cfg(tmp_path, resume=True), DATA)
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        pretrain.train_arm(
+            tiny_cfg(tmp_path, resume_from=str(tmp_path / "missing.npz")), DATA
+        )
+
+
+@requires_torch
+def test_resume_past_the_target_step_is_rejected(tmp_path, hub_dir, fakes):
+    pretrain.train_arm(tiny_cfg(tmp_path), DATA)  # final checkpoint at step 3
+    with pytest.raises(ValueError, match="already at step 3"):
+        pretrain.train_arm(tiny_cfg(tmp_path, resume=True), DATA)
 
 
 @requires_torch

@@ -14,6 +14,13 @@ Policy (:class:`SyncPolicy`)
     ``keep_last_n`` checkpoints stay *held* as future final candidates;
     anything older that did not pass is archived.
 
+    The one opt-in exception is ``retain_required=False`` (see
+    :meth:`SyncPolicy.pretraining`): flows that never measure RETAIN - the
+    pretraining trainer records ``retain=None`` - admit a promoted checkpoint
+    on its NO-REGRESSION verdict instead.  A *measured* RETAIN is still gated at
+    the threshold, and the default policy is unchanged, so consolidation flows
+    keep the strict ruler.
+
 Queue (:class:`SyncQueue`)
     Append-only JSONL at ``runs/<run>/sync_queue.jsonl``: every state change
     is one line, replayed last-wins per sha256, so a crash or a torn last line
@@ -111,20 +118,48 @@ class SyncPolicy:
     :meth:`select` answers the per-checkpoint upload question; the rolling
     window needs history, so it is applied by :class:`SyncQueue` when entries
     are rebalanced.
+
+    ``retain_required`` is the opt-in for flows that do not measure RETAIN
+    (pretraining): when False, a promoted checkpoint with an unmeasured RETAIN
+    is admitted unless NO-REGRESSION measured a FAIL.  It defaults to True, so
+    the strict ruler is unchanged everywhere else.
     """
 
     retain_threshold: float = 0.90
     keep_last_n: int = 1
     upload_final: bool = True
+    retain_required: bool = True
 
     @property
     def retain_min(self) -> float:
         """Backwards-compatible alias for :attr:`retain_threshold`."""
         return self.retain_threshold
 
+    @classmethod
+    def pretraining(cls, **overrides: Any) -> SyncPolicy:
+        """Policy for pretraining: RETAIN is not measured there, promotions sync.
+
+        The pretrain trainer records ``retain=None`` (the CL RETAIN ruler has
+        nothing to score during pretraining) and promotes checkpoints on its
+        own schedule.  With ``retain_required=False`` those promoted
+        intermediates reach the mirror; a measured regression still vetoes and
+        a measured RETAIN is still compared with the threshold.  Other flows
+        keep the strict default policy.
+        """
+        return replace(cls(retain_required=False), **overrides)
+
     def promoted(self, *, retain: float | None, no_regression: bool | None) -> bool:
-        """A promotion ruler verdict: RETAIN >= threshold AND NO-REGRESSION PASS."""
-        if retain is None or no_regression is not True:
+        """A promotion ruler verdict: RETAIN >= threshold AND NO-REGRESSION PASS.
+
+        With ``retain_required=False`` an unmeasured RETAIN is admitted on a
+        non-failed NO-REGRESSION verdict (``True`` or unmeasured ``None``): the
+        trainer's promotion decision is the gate in that flow.  A *measured*
+        RETAIN is always compared with ``retain_threshold``, and a measured
+        NO-REGRESSION FAIL always rejects.
+        """
+        if retain is None:
+            return not self.retain_required and no_regression is not False
+        if no_regression is not True:
             return False
         return float(retain) >= float(self.retain_threshold)
 
@@ -316,6 +351,10 @@ class SyncQueue:
             if entry.state == UPLOADING:
                 entry = replace(entry, state=PENDING)
             self._entries[entry.sha256] = entry
+        # Reconcile the replayed decisions with the policy this queue is now
+        # opened under (a no-op when nothing changes): a checkpoint held by a
+        # stricter policy is upgraded once its flow starts admitting it.
+        self._rebalance()
 
     def _append(self, entry: SyncEntry) -> SyncEntry:
         self.path.parent.mkdir(parents=True, exist_ok=True)

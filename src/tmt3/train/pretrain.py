@@ -86,9 +86,22 @@ into the local hub and returns its manifest. With ``cfg.sync`` (or an explicit
 at every promotion, and the hook is drained at session end - a FAILED drain
 raises :class:`~tmt3.consolidate.sync.SyncFailedError` and stops the run loudly.
 Intermediate promotions carry ``retain=None`` (the CL RETAIN ruler is not
-measured during pretraining - UNMEASURED is never a pass, so the queue holds
-them); the final checkpoint is enqueued with ``final=True`` and is always
-uploadable.
+measured during pretraining). The training hook's default policy is
+:meth:`~tmt3.consolidate.sync.SyncPolicy.pretraining` (``retain_required=False``),
+so a promoted intermediate is admitted on its NO-REGRESSION verdict - a
+measured regression still vetoes - and actually reaches the configured mirror;
+the final checkpoint is enqueued with ``final=True`` and is always uploadable.
+The strict default policy (RETAIN >= 0.90 required) is unchanged for
+consolidation flows.
+
+Resume
+------
+Every promotion checkpoint is fully resumable: ``cfg.resume_from`` (explicit
+``.npz`` path) or ``cfg.resume=True`` (newest checkpoint under
+``out_dir/checkpoints``) restores weights, AdamW moments + step, GradScaler
+state, numpy and torch (CPU/CUDA) RNG, the shuffled-epoch buffer and the
+step/token counters. A run split at step N and resumed to the same total
+reproduces the unbroken run exactly on the same device.
 
 torch is an optional dependency: without it (and without ``$TMT_TORCH_SITE``)
 :func:`train_arm` raises a clear RuntimeError while the config dataclass stays
@@ -100,6 +113,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import sys
 import time
 from collections.abc import Iterable, Mapping
@@ -466,6 +480,11 @@ class PretrainConfig:
     precision: str = "fp32"  # "fp16-amp" on T4
     sync: bool = False  # S3: mirror promoted checkpoints to HuggingFace
     out_dir: str = "runs/pretrain"
+    #: Resume the newest checkpoint under ``out_dir/checkpoints`` (see
+    #: :func:`train_arm`); ignored when ``resume_from`` is set.
+    resume: bool = False
+    #: Explicit checkpoint path (``.npz``) to resume from - overrides ``resume``.
+    resume_from: str | None = None
     extras: dict[str, Any] = field(default_factory=dict)
 
 
@@ -832,6 +851,130 @@ def _apply_optimizer_step(scaler, optimizer, clip: float, parameters) -> bool:
     return float(scaler.get_scale()) >= scale_before
 
 
+def _resume_checkpoint_path(cfg: PretrainConfig, out_dir: Path) -> Path:
+    """The checkpoint to resume from: ``resume_from``, else the newest in ``out_dir``.
+
+    ``resume=True`` scans ``out_dir/checkpoints/*.npz`` and picks the highest
+    step parsed from the tag (``...-step000123.npz``), falling back to the
+    modification time for an unparsable name. An explicit ``resume_from`` is
+    used as given and must exist.
+    """
+    if cfg.resume_from is not None:
+        path = Path(cfg.resume_from)
+        if not path.is_file():
+            raise FileNotFoundError(f"resume_from checkpoint does not exist: {path}")
+        return path
+    candidates = list((out_dir / "checkpoints").glob("*.npz"))
+    if not candidates:
+        raise FileNotFoundError(
+            f"resume requested but {out_dir / 'checkpoints'} holds no checkpoint"
+        )
+
+    def rank(path: Path) -> tuple[int, float]:
+        match = re.search(r"step(\d+)", path.stem)
+        return (int(match.group(1)) if match else -1, path.stat().st_mtime)
+
+    return max(candidates, key=rank)
+
+
+def _restore_resume_checkpoint(
+    payload: hub.Checkpoint,
+    *,
+    model,
+    optimizer,
+    scaler,
+    rng: np.random.Generator,
+    order: list[int],
+) -> dict[str, Any]:
+    """Restore a checkpoint written by :func:`train_arm`'s promotion path.
+
+    Restores, in order: weights, AdamW state (moments + step), GradScaler
+    state, numpy RNG, torch CPU (and CUDA) RNG, the shuffled-epoch buffer
+    (``order``) and the session counters. Returns the restored bookkeeping
+    (``step``, ``stream_pos``, ``best_bpb``, ``optimizer_steps``,
+    ``skipped_steps``, ``notes``) for :func:`train_arm`.
+
+    Every checkpoint holds a full state, so a resume is exact: continuing a
+    run split at step N reproduces the unbroken run bit-for-bit on the same
+    device. A checkpoint without the trainer extras (an older/hub-only
+    checkpoint) still restores the four core fields; ``notes`` records what
+    could not be restored instead of pretending.
+    """
+    named = dict(model.named_parameters())
+    missing = sorted(set(named) - set(payload.params))
+    unknown = sorted(set(payload.params) - set(named))
+    if missing or unknown:
+        raise ValueError(
+            "resume checkpoint does not match this model: "
+            f"missing parameters {missing[:5]}{'...' if len(missing) > 5 else ''}, "
+            f"unknown parameters {unknown[:5]}{'...' if len(unknown) > 5 else ''}"
+        )
+    with torch.no_grad():
+        for name, param in named.items():
+            value = torch.from_numpy(np.array(payload.params[name]))
+            if tuple(value.shape) != tuple(param.shape):
+                raise ValueError(
+                    f"resume parameter {name!r}: checkpoint shape "
+                    f"{tuple(value.shape)} != model shape {tuple(param.shape)}"
+                )
+            param.copy_(value.to(device=param.device, dtype=param.dtype))
+
+    restored_optimizer = 0
+    for key, value in payload.optimizer.items():
+        name, dot, state_key = key.rpartition(".")
+        param = named.get(name)
+        if not dot or param is None:
+            raise ValueError(f"resume optimizer state {key!r} has no matching parameter")
+        array = np.asarray(value)
+        if state_key == "step":
+            # AdamW's CPU step counter is a float32 scalar tensor.
+            state_value = torch.tensor(float(array.reshape(-1)[0]), dtype=torch.float32)
+        else:
+            state_value = torch.from_numpy(array.copy()).to(
+                device=param.device, dtype=param.dtype
+            )
+        optimizer.state.setdefault(param, {})[state_key] = state_value
+        restored_optimizer += 1
+    if not restored_optimizer:
+        raise ValueError("resume checkpoint holds no optimizer state")
+
+    extra = payload.extra_state
+    notes: list[str] = []
+    if scaler is not None and extra.get("grad_scaler"):
+        scaler.load_state_dict(extra["grad_scaler"])
+    elif scaler is not None:
+        notes.append("GradScaler state not in checkpoint")
+
+    rng.bit_generator.state = payload.rng_state
+    if "torch_rng_cpu" in extra:
+        torch.set_rng_state(
+            torch.from_numpy(np.asarray(extra["torch_rng_cpu"], dtype=np.uint8))
+        )
+    else:
+        notes.append("torch RNG state not in checkpoint")
+    if torch.cuda.is_available():
+        for index in range(torch.cuda.device_count()):
+            key = f"torch_rng_cuda_{index}"
+            if key in extra:
+                torch.cuda.set_rng_state(
+                    torch.from_numpy(np.asarray(extra[key], dtype=np.uint8)), index
+                )
+    if "data_order" in extra:
+        order[:] = [int(index) for index in extra["data_order"]]
+    else:
+        notes.append("data-order buffer not in checkpoint (a fresh epoch starts)")
+
+    best_bpb = extra.get("best_bpb")
+    return {
+        "step": int(payload.step),
+        "stream_pos": int(payload.stream_pos),
+        "best_bpb": None if best_bpb is None else float(best_bpb),
+        "optimizer_steps": int(extra.get("optimizer_steps", 0)),
+        "skipped_steps": int(extra.get("skipped_steps", 0)),
+        "notes": notes,
+    }
+
+
 def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
     """Train one arm and return metrics (bpb±SE, tok/s, parity, checkpoint tags).
 
@@ -841,6 +984,14 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
     ``drain_at_exit``); when omitted and ``cfg.sync`` is set, the hook is
     opened for ``cfg.out_dir``. A FAILED drain at session end raises and the
     run stops.
+
+    Resume: ``cfg.resume_from`` loads that checkpoint; ``cfg.resume=True``
+    loads the newest checkpoint under ``out_dir/checkpoints``. Weights,
+    AdamW state, GradScaler state, numpy + torch RNG, the shuffled-epoch
+    buffer and the step/token counters are all restored, so a run split at
+    step N and resumed reproduces the unbroken run exactly (same device,
+    fp32 CPU or the same GPU). ``cfg.steps`` is the total target: resume from
+    step N with ``steps > N`` to continue.
 
     The metrics artefact is written per arm to ``out_dir/metrics_<arm>.json``
     (the same dict is also returned), so several arms can share one output
@@ -1001,6 +1152,24 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
             best_bpb = bpb
         tag = f"{cfg.arm}-final-step{step:06d}" if final else f"{cfg.arm}-step{step:06d}"
         path = out_dir / "checkpoints" / f"{tag}.npz"
+        # Everything a resume needs beyond the four core fields: torch RNG
+        # (CPU + each CUDA device), GradScaler, the shuffled-epoch buffer and
+        # the session counters. The numpy RNG, weights, optimizer and stream
+        # position are the checkpoint's core fields.
+        extra_state: dict[str, Any] = {
+            "torch_rng_cpu": torch.get_rng_state().numpy(),
+            "data_order": list(order),
+            "best_bpb": best_bpb,
+            "optimizer_steps": optimizer_steps,
+            "skipped_steps": skipped_steps,
+        }
+        if scaler is not None:
+            extra_state["grad_scaler"] = scaler.state_dict()
+        if torch.cuda.is_available():
+            for index in range(torch.cuda.device_count()):
+                extra_state[f"torch_rng_cuda_{index}"] = (
+                    torch.cuda.get_rng_state(index).cpu().numpy()
+                )
         hub.save_checkpoint(
             path,
             params={name: p.detach().cpu().numpy() for name, p in model.named_parameters()},
@@ -1008,6 +1177,7 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
             rng=rng,
             stream_pos=tokens_seen,
             step=step,
+            extra_state=extra_state,
         )
         manifest = hub.push(path, tag=tag)
         if hook is not None:
@@ -1024,12 +1194,40 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
 
     # -- training loop ------------------------------------------------------
     scaler = torch.amp.GradScaler("cuda") if use_amp else None
-    optimizer.zero_grad(set_to_none=True)
+    start_step = 0
+    start_tokens = 0
+    resumed_from: str | None = None
+    resume_notes: list[str] = []
     losses: list[float] = []
     optimizer_steps = 0
     skipped_steps = 0
+    if cfg.resume or cfg.resume_from is not None:
+        resume_path = _resume_checkpoint_path(cfg, out_dir)
+        restored = _restore_resume_checkpoint(
+            hub.load_checkpoint(resume_path),
+            model=model,
+            optimizer=optimizer,
+            scaler=scaler,
+            rng=rng,
+            order=order,
+        )
+        start_step = restored["step"]
+        start_tokens = restored["stream_pos"]
+        tokens_seen = start_tokens
+        best_bpb = restored["best_bpb"]
+        optimizer_steps = restored["optimizer_steps"]
+        skipped_steps = restored["skipped_steps"]
+        resume_notes = restored["notes"]
+        resumed_from = str(resume_path)
+        if start_step >= steps:
+            raise ValueError(
+                f"resume checkpoint {resume_path} is already at step {start_step}; "
+                f"set steps > {start_step} to continue training"
+            )
+        model.train()
+    optimizer.zero_grad(set_to_none=True)
     started = time.perf_counter()
-    for step in range(1, steps + 1):
+    for step in range(start_step + 1, steps + 1):
         x, y = next_batch()
         loss = forward_loss(x, y)
         if scaler is not None:
@@ -1060,7 +1258,9 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
         "val_loss": val_loss,
         "bpb": bpb,
         "bpb_se": bpb_se,
-        "tok_per_s": tokens_seen / elapsed if elapsed > 0 else float("inf"),
+        "tok_per_s": (
+            (tokens_seen - start_tokens) / elapsed if elapsed > 0 else float("inf")
+        ),
         "precision": cfg.precision,
         "device": str(device),
         "bytes_per_token": bytes_per_token,
@@ -1070,6 +1270,9 @@ def train_arm(cfg: PretrainConfig, data: Any, sync_hook: Any = None) -> dict:
         "delta_kernel": _delta_kernel_report(model),
         "checkpoints": checkpoints,
         "final_manifest": None if last_manifest is None else last_manifest.to_dict(),
+        "resumed_from": resumed_from,
+        "resume_step": start_step,
+        "resume_notes": resume_notes,
         "parameter_roles": {
             role: len(params) for role, params in params_by_role.items() if params
         },

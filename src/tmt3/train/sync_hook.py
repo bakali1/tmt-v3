@@ -99,7 +99,16 @@ def open_sync_hook(
     hub_dir: str | Path | None = None,
     stop_on_failure: bool = True,
 ) -> SyncHook:
-    """Build and start the hook for a run directory (queue at ``run_dir``)."""
+    """Build and start the hook for a run directory (queue at ``run_dir``).
+
+    The default policy is :meth:`~tmt3.consolidate.sync.SyncPolicy.pretraining`:
+    the pretraining trainer records ``retain=None`` (no CL RETAIN measurement),
+    so promoted intermediates are admitted on their NO-REGRESSION verdict
+    instead of being held forever.  Pass ``policy=`` to keep the strict ruler
+    (e.g. a consolidation flow driving this hook).
+    """
+    if policy is None:
+        policy = sync.SyncPolicy.pretraining()
     queue = sync.SyncQueue(Path(run_dir) / QUEUE_FILENAME, policy=policy)
     if remote is None:
         remote = hub.open_remote()

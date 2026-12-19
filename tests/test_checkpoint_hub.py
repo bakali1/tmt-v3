@@ -325,6 +325,52 @@ def test_checkpoint_roundtrip_preserves_rng_and_optimizer(hub_dir, tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_extra_resume_state_roundtrips(hub_dir, tmp_path):
+    """Optional extras (torch RNG bytes, data order, scaler dict) survive push/pull."""
+    torch_rng = np.arange(16, dtype=np.uint8)
+    path = hub.save_checkpoint(
+        tmp_path / "extra.npz",
+        params={"w": np.zeros((2, 2))},
+        optimizer={"w.m": np.zeros((2, 2))},
+        rng=np.random.default_rng(3),
+        stream_pos=5,
+        step=2,
+        extra_state={
+            "torch_rng_cpu": torch_rng,
+            "data_order": [3, 1, 0],
+            "grad_scaler": {"scale": 8.0, "_growth_tracker": 1},
+            "best_bpb": 1.5,
+        },
+    )
+    loaded = hub.load_checkpoint(hub.pull(hub.push(path)))
+
+    assert np.array_equal(loaded.extra_state["torch_rng_cpu"], torch_rng)
+    assert loaded.extra_state["data_order"] == [3, 1, 0]
+    assert loaded.extra_state["grad_scaler"] == {"scale": 8.0, "_growth_tracker": 1}
+    assert loaded.extra_state["best_bpb"] == 1.5
+    # The core fields are untouched by the extension.
+    assert (loaded.step, loaded.stream_pos) == (2, 5)
+
+
+def test_checkpoint_without_extra_state_still_loads(hub_dir, tmp_path):
+    """Backwards compatibility: old checkpoints load with an empty extra_state."""
+    loaded = hub.load_checkpoint(_make_checkpoint(tmp_path / "ck.npz"))
+    assert loaded.extra_state == {}
+
+
+def test_extra_resume_state_must_be_serializable(hub_dir, tmp_path):
+    with pytest.raises(hub.CheckpointError, match="extra state"):
+        hub.save_checkpoint(
+            tmp_path / "bad.npz",
+            params={"w": np.zeros(1)},
+            optimizer={"w.m": np.zeros(1)},
+            rng=np.random.default_rng(0),
+            stream_pos=0,
+            step=0,
+            extra_state={"bad": object()},
+        )
+
+
 def test_manifest_with_mismatched_store_hwm_rejected(hub_dir, tmp_path):
     ckpt = _make_checkpoint(tmp_path / "ck.npz", store_hwm=5)
     manifest = hub.push(ckpt)

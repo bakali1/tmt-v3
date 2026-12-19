@@ -13,7 +13,11 @@ Kept from the fork:
   stream position, plus (for promotion manifests) the store high-water mark
   ``store_hwm`` (max slot_id), ``tombstone_log_hash`` and
   ``archive_manifest_hash`` so a rollback restores weights *and* store
-  visibility together (unified plan §6.2 step 6).
+  visibility together (unified plan §6.2 step 6). Trainer-specific extras
+  (torch RNG, GradScaler, data order, ...) ride along through the optional
+  ``extra_state`` argument of :func:`save_checkpoint` - array values as
+  ``state/<name>`` npz entries, JSON values in the metadata - so the format
+  stays backward compatible.
 
 Trimmed (documented, not hidden):
 
@@ -49,7 +53,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -65,6 +69,8 @@ CHECKPOINT_VERSION = 1
 META_KEY = "__meta__"
 PARAM_PREFIX = "param/"
 OPT_PREFIX = "opt/"
+#: npz prefix for array-valued extra resume state (see :func:`save_checkpoint`).
+EXTRA_PREFIX = "state/"
 
 #: Manifest fields pinned by promotion manifests and cross-checked against the
 #: checkpoint's own metadata on pull/verify.
@@ -137,7 +143,14 @@ class Manifest:
 
 @dataclass
 class Checkpoint:
-    """Loaded checkpoint: weights, optimizer state, RNG state, stream position."""
+    """Loaded checkpoint: weights, optimizer state, RNG state, stream position.
+
+    ``extra_state`` carries resume state beyond the four core fields (e.g. a
+    trainer's torch RNG, GradScaler and data-order state): array values saved
+    through :func:`save_checkpoint`'s ``extra_state`` come back as numpy
+    arrays, JSON values as plain Python objects.  Older checkpoints load with
+    an empty ``extra_state`` (the field is optional and the format unchanged).
+    """
 
     params: dict[str, np.ndarray]
     optimizer: dict[str, np.ndarray]
@@ -147,6 +160,7 @@ class Checkpoint:
     store_hwm: int | None = None
     tombstone_log_hash: str | None = None
     archive_manifest_hash: str | None = None
+    extra_state: dict[str, Any] = field(default_factory=dict)
 
     def rng(self) -> np.random.Generator:
         """Rebuild the exact RNG the checkpoint was saved with."""
@@ -259,17 +273,51 @@ def save_checkpoint(
     store_hwm: int | None = None,
     tombstone_log_hash: str | None = None,
     archive_manifest_hash: str | None = None,
+    extra_state: Mapping[str, Any] | None = None,
 ) -> Path:
     """Write one resumable checkpoint (npz) atomically and return its path.
 
     Every checkpoint carries weights, optimizer state, RNG state and stream
     position - the four things a resume needs to reproduce the next step.
+
+    ``extra_state`` extends that with trainer-specific resume state (torch RNG,
+    GradScaler, data-order buffer, ...).  Each value is either:
+
+    * a numpy array (or numeric array-like) - stored as an npz entry under
+      ``state/<name>`` and returned as a numpy array by
+      :func:`load_checkpoint`; or
+    * a JSON-serializable value (dict/list/str/int/float/bool/None) - stored in
+      the checkpoint metadata and returned unchanged.
+
+    The keys are optional: a checkpoint without ``extra_state`` is byte-format
+    compatible with older readers, and older checkpoints load with an empty
+    ``Checkpoint.extra_state``.
     """
     path = Path(path)
     if not params:
         raise CheckpointError("a checkpoint must carry at least one parameter array")
     if not optimizer:
         raise CheckpointError("a checkpoint must carry optimizer state (resumability contract)")
+    extra_json: dict[str, Any] = {}
+    extra_arrays: dict[str, np.ndarray] = {}
+    for name, value in (extra_state or {}).items():
+        key = _entry_name(name)
+        if isinstance(value, np.ndarray):
+            extra_arrays[key] = _as_array(value, f"extra state {name!r}")
+            continue
+        try:
+            # NaN/Inf are allowed here (Python's json round-trips them): this
+            # metadata is internal resume state, not the strict metrics artefact.
+            json.dumps(value)
+        except (TypeError, ValueError) as exc:
+            raise CheckpointError(
+                f"extra state {name!r} must be a numpy array or JSON-serializable "
+                f"({type(value).__name__}: {exc})"
+            ) from None
+        extra_json[key] = value
+    overlap = set(extra_json) & set(extra_arrays)
+    if overlap:  # pragma: no cover - one value per name by construction
+        raise CheckpointError(f"extra state names collide: {sorted(overlap)}")
     meta = {
         "format": CHECKPOINT_FORMAT,
         "version": CHECKPOINT_VERSION,
@@ -279,12 +327,15 @@ def save_checkpoint(
         "store_hwm": _optional_int(store_hwm),
         "tombstone_log_hash": tombstone_log_hash,
         "archive_manifest_hash": archive_manifest_hash,
+        "extra_state": extra_json,
     }
     arrays: dict[str, np.ndarray] = {META_KEY: np.array(json.dumps(meta, sort_keys=True))}
     for name, value in params.items():
         arrays[PARAM_PREFIX + _entry_name(name)] = _as_array(value, f"parameter {name!r}")
     for name, value in optimizer.items():
         arrays[OPT_PREFIX + _entry_name(name)] = _as_array(value, f"optimizer entry {name!r}")
+    for name, value in extra_arrays.items():
+        arrays[EXTRA_PREFIX + name] = value
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
     try:
@@ -316,10 +367,19 @@ def load_checkpoint(path: str | Path) -> Checkpoint:
                 for key in data.files
                 if key.startswith(OPT_PREFIX)
             }
+            extra_state: dict[str, Any] = {
+                key[len(EXTRA_PREFIX):]: np.array(data[key])
+                for key in data.files
+                if key.startswith(EXTRA_PREFIX)
+            }
     except Exception as exc:  # corrupt array payload, not just headers
         raise CheckpointError(
             f"{path}: unreadable checkpoint ({type(exc).__name__}: {exc})"
         ) from exc
+    recorded = meta.get("extra_state") or {}
+    if not isinstance(recorded, Mapping):
+        raise CheckpointError(f"{path}: checkpoint metadata 'extra_state' is not a mapping")
+    extra_state.update(recorded)
     return Checkpoint(
         params=params,
         optimizer=optimizer,
@@ -329,6 +389,7 @@ def load_checkpoint(path: str | Path) -> Checkpoint:
         store_hwm=_optional_int(meta.get("store_hwm")),
         tombstone_log_hash=meta.get("tombstone_log_hash"),
         archive_manifest_hash=meta.get("archive_manifest_hash"),
+        extra_state=extra_state,
     )
 
 
