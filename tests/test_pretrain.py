@@ -1106,3 +1106,94 @@ def test_unknown_delta_kernel_is_rejected(tmp_path):
     cfg = tiny_cfg(tmp_path, extras={"n_heads": 2, "delta_kernel": "triton"})
     with pytest.raises(ValueError, match="delta_kernel"):
         pretrain.train_arm(cfg, DATA)
+
+
+# ---------------------------------------------------------------------------
+# torch.compile support (default mode; CPU tests use backend="eager")
+# ---------------------------------------------------------------------------
+
+
+def _compile_extras(**overrides):
+    extras = {
+        "n_heads": 2,
+        "promote_every": 2,
+        "torch_compile": True,
+        "torch_compile_backend": "eager",  # CPU: real torch.compile, fast backend
+    }
+    extras.update(overrides)
+    return extras
+
+
+@requires_torch
+def test_torch_compile_is_off_by_default(tmp_path, hub_dir, fakes):
+    metrics = pretrain.train_arm(tiny_cfg(tmp_path), DATA)
+    assert metrics["torch_compile"] is False
+    assert metrics["torch_compile_backend"] is None
+
+
+@requires_torch
+def test_torch_compile_eager_checkpoint_strips_prefix_and_resumes(tmp_path, hub_dir):
+    """Compiled run: finite training, unprefixed checkpoint names, exact resume."""
+    extras = _compile_extras()
+    metrics = pretrain.train_arm(
+        tiny_cfg(tmp_path, arm="window", steps=3, extras=extras), DATA
+    )
+    assert metrics["torch_compile"] is True
+    assert metrics["torch_compile_backend"] == "eager"
+    assert all(math.isfinite(loss) for loss in metrics["loss_tail"])
+
+    final = hub.load_checkpoint(hub.pull(hub.load_manifest(metrics["checkpoints"][-1])))
+    assert final.params and final.optimizer
+    assert not [name for name in final.params if name.startswith("_orig_mod.")]
+    # the saved names are exactly the eager module's names (the checkpoint
+    # format is shared between compiled and eager runs)
+    eager = pretrain.ArmModel(tiny_cfg(tmp_path, arm="window", steps=3, extras=extras))
+    assert set(final.params) == set(dict(eager.named_parameters()))
+
+    # A compiled run resumed from a compiled checkpoint reproduces the
+    # unbroken run: weights and AdamW moments are bit-identical.
+    mid = hub.pull(hub.load_manifest(metrics["checkpoints"][0]))  # step 2
+    full = pretrain.train_arm(
+        tiny_cfg(tmp_path, arm="window", steps=4, extras=extras,
+                 out_dir=str(tmp_path / "full")),
+        DATA,
+    )
+    resumed = pretrain.train_arm(
+        tiny_cfg(tmp_path, arm="window", steps=4, extras=extras,
+                 out_dir=str(tmp_path / "resumed"), resume_from=str(mid)),
+        DATA,
+    )
+    assert resumed["resume_step"] == 2
+    assert resumed["resume_notes"] == []
+    assert resumed["bpb"] == full["bpb"]
+    full_final = hub.load_checkpoint(hub.pull(hub.load_manifest(full["checkpoints"][-1])))
+    resumed_final = hub.load_checkpoint(
+        hub.pull(hub.load_manifest(resumed["checkpoints"][-1]))
+    )
+    assert set(resumed_final.params) == set(full_final.params)
+    for name in full_final.params:
+        assert np.array_equal(resumed_final.params[name], full_final.params[name]), name
+    assert set(resumed_final.optimizer) == set(full_final.optimizer)
+    for name in full_final.optimizer:
+        assert np.array_equal(
+            resumed_final.optimizer[name], full_final.optimizer[name]
+        ), name
+
+
+@requires_torch
+def test_eager_checkpoint_resumes_a_compiled_run(tmp_path, hub_dir):
+    """Compiled and eager runs share one checkpoint format (both directions)."""
+    eager = pretrain.train_arm(
+        tiny_cfg(tmp_path, arm="window", steps=3, out_dir=str(tmp_path / "eager")),
+        DATA,
+    )
+    mid = hub.pull(hub.load_manifest(eager["checkpoints"][0]))  # step 2, unprefixed
+    compiled = pretrain.train_arm(
+        tiny_cfg(tmp_path, arm="window", steps=3, extras=_compile_extras(),
+                 out_dir=str(tmp_path / "compiled"), resume_from=str(mid)),
+        DATA,
+    )
+    assert compiled["resume_step"] == 2
+    assert compiled["resume_notes"] == []
+    assert compiled["torch_compile"] is True
+    assert math.isfinite(compiled["loss"])

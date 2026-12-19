@@ -167,6 +167,51 @@ def test_eval_probes_enter_the_prereg_hash():
 
 
 # ---------------------------------------------------------------------------
+# torch.compile (--compile): prereg hash, trainer passthrough, artefact mode
+# ---------------------------------------------------------------------------
+def test_compile_enters_the_prereg_payload_and_changes_the_hash():
+    corpus = {"manifest_sha256": None, "n_files": None, "total_bytes": None}
+    off_cfg = phase3.Phase3Config()
+    on_cfg = phase3.Phase3Config(torch_compile=True)
+    off = phase3.prereg_payload(off_cfg, corpus)
+    on = phase3.prereg_payload(on_cfg, corpus)
+    assert off["compile"] == {"torch_compile": False, "mode": "default"}
+    assert on["compile"] == {"torch_compile": True, "mode": "default"}
+    assert hash_payload(off) != hash_payload(on)
+    assert phase3.config_hash(off_cfg, corpus) != phase3.config_hash(on_cfg, corpus)
+
+
+def test_compile_reaches_the_trainer_and_the_artifact_mode():
+    off = phase3.Phase3Config()
+    on = phase3.Phase3Config(torch_compile=True)
+    assert phase3.pretrain_config(off, steps=10).extras["torch_compile"] is False
+    assert phase3.pretrain_config(on, steps=10).extras["torch_compile"] is True
+    assert phase3.scaffold_artifact(off)["mode"]["torch_compile"] is False
+    assert phase3.scaffold_artifact(on)["mode"] == {
+        "torch_compile": True,
+        "label": "compiled",
+        "compile_mode": "default",
+        "note": (
+            "torch.compile in the default mode (no max-autotune); off by "
+            "default and part of the prereg payload/config hash"
+        ),
+    }
+
+
+def test_compile_is_allowed_with_fp16_amp_and_off_by_default(capsys):
+    phase3.Phase3Config(torch_compile=True, precision="fp16-amp").validate()
+    phase3.Phase3Config().validate()  # default OFF
+    with pytest.raises(phase3.Phase3Error, match="bool"):
+        phase3.Phase3Config(torch_compile="yes").validate()
+    assert phase3.main(["--dry-run", "--compile", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["prereg"]["compile"]["torch_compile"] is True
+    assert payload["resolved"]["pretrain"]["extras"]["torch_compile"] is True
+    assert phase3.main(["--dry-run"]) == 0
+    assert "compile False" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
 # locked substrate and batching
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(

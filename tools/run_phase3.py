@@ -86,6 +86,13 @@ Pre-registration
     before the run; the run artefact repeats it next to the same payload so the
     pre-registration can be checked afterwards.
 
+torch.compile (``--compile``)
+    Off by default. When on, the trainer wraps the arm in ``torch.compile``
+    (default mode, no max-autotune) and still runs the locked fp16-amp profile
+    (autocast + GradScaler). It is a speed knob only: the locked substrate,
+    effective batch and CU guards are unchanged, and the flag is part of the
+    pre-registered payload (so enabling it changes the config hash).
+
 Usage
     python tools/run_phase3.py --print-config-hash --data data/corpus-phase3
     python tools/run_phase3.py --dry-run --data data/corpus-phase3
@@ -261,6 +268,9 @@ class Phase3Config:
     #: Internal-val eval batch and the deterministic stride cap (VRAM/time).
     eval_batch: int = DEFAULT_EVAL_BATCH
     eval_max_windows: int = DEFAULT_EVAL_MAX_WINDOWS
+    #: Wrap the arm in torch.compile (default mode). Off by default; allowed
+    #: with the locked fp16-amp profile, and part of the prereg hash.
+    torch_compile: bool = False
 
     # -- guards ------------------------------------------------------------
     max_wall_hours: float = DEFAULT_MAX_WALL_HOURS
@@ -333,6 +343,18 @@ class Phase3Config:
             raise Phase3Error(
                 f"precision {self.precision!r} != locked {LOCKED_PRECISION!r} "
                 "(the T4 profile; the CPU profile is fp32)"
+            )
+        if not isinstance(self.torch_compile, bool):
+            raise Phase3Error(
+                f"torch_compile must be a bool, got {self.torch_compile!r}"
+            )
+        # --compile is explicitly allowed with the locked fp16-amp profile
+        # (autocast + GradScaler around the compiled callable); it is a speed
+        # knob and never relaxes a substrate or budget guard.
+        if self.torch_compile and self.precision != LOCKED_PRECISION:
+            raise Phase3Error(
+                f"--compile needs the {LOCKED_PRECISION!r} T4 profile, "
+                f"got {self.precision!r}"
             )
         for name, value in (
             ("lr", self.lr),
@@ -470,6 +492,10 @@ def prereg_payload(
             "weight_decay": cfg.wd,
             "grad_clip": cfg.grad_clip,
             "seed": cfg.seed,
+        },
+        "compile": {
+            "torch_compile": bool(cfg.torch_compile),
+            "mode": "default",
         },
         "budget": {
             "tokens": cfg.tokens,
@@ -791,6 +817,7 @@ def pretrain_config(
         "eval_batch": cfg.eval_batch,
         "eval_max_windows": cfg.eval_max_windows,
         "grad_clip": cfg.grad_clip,
+        "torch_compile": bool(cfg.torch_compile),
     }
     if cfg.grad_accum != 1:
         extras["grad_accum"] = cfg.grad_accum
@@ -1367,6 +1394,13 @@ DESIGN_NOTES = {
         "are not enabled: at seq_len 1024 b16 is already 16,384 tokens/step and "
         "accumulation only multiplies"
     ),
+    "compile": (
+        "--compile wraps the arm in torch.compile (default mode, no "
+        "max-autotune) with the locked fp16-amp autocast/GradScaler profile; it "
+        "is off by default, part of the prereg hash, and never relaxes a "
+        "substrate, batching or CU guard. Checkpoints stay unwrapped "
+        "(no _orig_mod. names), so compiled and eager runs resume each other"
+    ),
     "sync": (
         "--sync requires TMT_HUB_REMOTE=hf; the local hub is a no-op mirror and "
         "there is deliberately no --allow-local-sync bypass. Promotions are "
@@ -1431,6 +1465,15 @@ def base_artifact(
         "data": data_provenance,
         "provenance": provenance_block(),
         "recipe": resolved_config(cfg),
+        "mode": {
+            "torch_compile": bool(cfg.torch_compile),
+            "label": "compiled" if cfg.torch_compile else "eager",
+            "compile_mode": "default" if cfg.torch_compile else None,
+            "note": (
+                "torch.compile in the default mode (no max-autotune); off by "
+                "default and part of the prereg payload/config hash"
+            ),
+        },
         "guards": guards,
         "sync": sync,
         "design": dict(DESIGN_NOTES),
@@ -1944,6 +1987,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="print the prereg config hash and a resolved summary; never trains",
     )
     mode.add_argument("--json", action="store_true", help="print the full JSON payload")
+    mode.add_argument(
+        "--compile",
+        action="store_true",
+        help="wrap the arm in torch.compile (default mode; off by default, "
+        "allowed with the locked fp16-amp profile)",
+    )
 
     substrate = parser.add_argument_group("locked substrate (only the locked value is accepted)")
     substrate.add_argument("--arm", choices=BAKEOFF_ARMS, default=None,
@@ -2071,6 +2120,7 @@ def config_from_args(args, parser: argparse.ArgumentParser) -> Phase3Config:
     overrides["write"] = not args.no_write
     overrides["eval_probes"] = bool(args.eval_probes)
     overrides["eval_overlap_guard"] = not args.no_eval_overlap_guard
+    overrides["torch_compile"] = bool(args.compile)
     probe_sets = _probe_sets_arg(args.eval_probe, parser)
     if probe_sets is not None:
         overrides["probe_sets"] = probe_sets
@@ -2124,6 +2174,7 @@ def format_dry_run(result: dict, *, hash_only: bool, as_json: bool) -> str:
         f"micro_batch {trainer['batch_size']} grad_accum "
         f"{trainer['extras'].get('grad_accum', 1)} "
         f"effective_batch {recipe['tokens_per_optimizer_step']}",
+        f"compile {trainer['extras'].get('torch_compile')}",
         f"promotion_steps {recipe['promotion_steps']}",
         f"milestone_step {recipe['milestone_step']}",
         f"corpus_manifest_sha256 {result['corpus']['manifest_sha256']}",

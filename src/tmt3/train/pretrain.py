@@ -103,6 +103,17 @@ state, numpy and torch (CPU/CUDA) RNG, the shuffled-epoch buffer and the
 step/token counters. A run split at step N and resumed to the same total
 reproduces the unbroken run exactly on the same device.
 
+torch.compile
+-------------
+``cfg.extras["torch_compile"]`` (default False) wraps the assembled arm in
+``torch.compile`` in the default mode (no ``max-autotune``) after the parity
+checks and after the optimizer is built - the optimizer keeps referencing the
+underlying parameters, which the compiled module shares. Checkpoints are
+written and restored through the unwrapped module (``model._orig_mod``), so
+saved parameter names never carry the wrapper's ``_orig_mod.`` prefix and a
+compiled run resumes exactly like an eager one. The metrics record
+``torch_compile`` and ``torch_compile_backend`` (when the backend is known).
+
 torch is an optional dependency: without it (and without ``$TMT_TORCH_SITE``)
 :func:`train_arm` raises a clear RuntimeError while the config dataclass stays
 importable.
@@ -848,6 +859,52 @@ def _validate_config(cfg: PretrainConfig) -> None:
         raise ValueError(f"lr must be positive, got {cfg.lr}")
 
 
+def _unwrapped(model):
+    """The module behind a ``torch.compile`` wrapper (identity when eager).
+
+    ``torch.compile`` returns an ``OptimizedModule`` whose ``named_parameters``
+    are prefixed ``_orig_mod.``. Checkpoints must be written/restored under the
+    unwrapped names so a compiled run and an eager run share one format and a
+    compiled run can resume from an eager checkpoint (and vice versa).
+    """
+    return getattr(model, "_orig_mod", model)
+
+
+def _default_compile_backend() -> str | None:
+    """The backend torch.compile would use, when torch exposes it."""
+    compiler = getattr(torch, "compiler", None)
+    get_default = getattr(compiler, "get_default_backend", None)
+    if not callable(get_default):
+        return None
+    try:
+        return str(get_default())
+    except Exception:  # noqa: BLE001 - informational only, never fatal
+        return None
+
+
+def _compile_model(model, cfg: PretrainConfig) -> tuple[Any, str | None]:
+    """Wrap ``model`` in torch.compile (default mode) when requested.
+
+    Returns ``(model, backend)``: the compiled callable (or the model itself)
+    and the backend in use when known. Only the default mode is used - no
+    ``max-autotune``: the probe measures compile time, not a tuned kernel
+    search. ``extras['torch_compile_backend']`` exists for CPU tests
+    (``backend="eager"``); production runs leave it unset.
+    """
+    if not bool(cfg.extras.get("torch_compile", False)):
+        return model, None
+    compile_fn = getattr(torch, "compile", None)
+    if compile_fn is None:
+        raise RuntimeError(
+            "torch_compile requested but this torch has no torch.compile"
+        )
+    requested = cfg.extras.get("torch_compile_backend")
+    if requested:
+        backend = str(requested)
+        return compile_fn(model, backend=backend), backend
+    return compile_fn(model), _default_compile_backend()
+
+
 # ---------------------------------------------------------------------------
 # the trainer
 # ---------------------------------------------------------------------------
@@ -924,7 +981,7 @@ def _restore_resume_checkpoint(
     checkpoint) still restores the four core fields; ``notes`` records what
     could not be restored instead of pretending.
     """
-    named = dict(model.named_parameters())
+    named = dict(_unwrapped(model).named_parameters())
     missing = sorted(set(named) - set(payload.params))
     unknown = sorted(set(payload.params) - set(named))
     if missing or unknown:
@@ -1087,6 +1144,21 @@ def train_arm(
     parity_tol = {
         name: entry["tol"] for name, entry in parity.items() if "tol" in entry
     }
+
+    # -- torch.compile (after parity + optimizer; default mode only) ---------
+    # The optimizer was built from the eager module and keeps referencing the
+    # same Parameter objects the compiled wrapper shares, so param_names and
+    # optimizer state stay valid. Checkpoints use the unwrapped module.
+    model, torch_compile_backend = _compile_model(model, cfg)
+    if hasattr(model, "_orig_mod"):
+        underlying = {id(param) for param in _unwrapped(model).parameters()}
+        for group in optimizer.param_groups:
+            for param in group["params"]:
+                if id(param) not in underlying:
+                    raise RuntimeError(
+                        "torch.compile changed parameter identity: the optimizer "
+                        "references a parameter the unwrapped module does not own"
+                    )
 
     hook = sync_hook
     if hook is None and cfg.sync:
@@ -1272,7 +1344,10 @@ def train_arm(
                 )
         hub.save_checkpoint(
             path,
-            params={name: p.detach().cpu().numpy() for name, p in model.named_parameters()},
+            params={
+                name: p.detach().cpu().numpy()
+                for name, p in _unwrapped(model).named_parameters()
+            },
             optimizer=state,
             rng=rng,
             stream_pos=tokens_seen,
@@ -1385,7 +1460,9 @@ def train_arm(
         "parity": parity,
         "parity_tol": parity_tol,
         "parity_pass": parity_pass,
-        "delta_kernel": _delta_kernel_report(model),
+        "delta_kernel": _delta_kernel_report(_unwrapped(model)),
+        "torch_compile": bool(cfg.extras.get("torch_compile", False)),
+        "torch_compile_backend": torch_compile_backend,
         "checkpoints": checkpoints,
         "final_manifest": None if last_manifest is None else last_manifest.to_dict(),
         "resumed_from": resumed_from,
@@ -1394,7 +1471,7 @@ def train_arm(
         "parameter_roles": {
             role: len(params) for role, params in params_by_role.items() if params
         },
-        "parameter_role_defaults": list(model.role_defaults),
+        "parameter_role_defaults": list(_unwrapped(model).role_defaults),
     }
     (out_dir / f"metrics_{cfg.arm}.json").write_text(
         json.dumps(_strict_json(metrics), indent=2, sort_keys=True) + "\n",
