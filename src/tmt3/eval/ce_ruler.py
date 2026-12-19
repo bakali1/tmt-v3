@@ -45,6 +45,15 @@ Held-out bytes that occur in the bytes the model trained on measure
 memorisation, not generalisation (fork tools/eval.py's hard guard).  Training
 bytes come from ``CESlice.train`` or the ``train_data`` argument (bytes, or a
 mapping domain -> bytes); an overlap raises :class:`OverlapError`.
+
+N-gram baseline
+---------------
+The order-8 baseline's training table is built from ``CESlice.train``, else
+``ngram_train`` when supplied, else ``train_data``.  ``train_data`` stays the
+FULL training corpus - the overlap guard is a containment check over all of
+it - while ``ngram_train`` is an optional bounded, deterministic sample for
+the expensive pure-Python n-gram ingest: on a large corpus the full bytes are
+not a viable baseline table.
 """
 
 from __future__ import annotations
@@ -451,6 +460,7 @@ def _aggregate(per_domain_ces: dict[str, list[float]]
 # ---------------------------------------------------------------------------
 def evaluate_ce(model_or_ckpt: Any, slices: Any, *,
                 previous: Any = None, train_data: Any = None,
+                ngram_train: Any = None,
                 n_slices: int = DEFAULT_SLICES,
                 slice_bytes: int = DEFAULT_SLICE_BYTES) -> CEResult:
     """Score one model on a multi-domain held-out slice set.
@@ -458,13 +468,18 @@ def evaluate_ce(model_or_ckpt: Any, slices: Any, *,
     ``model_or_ckpt``: a model object or a checkpoint path (see module
     docstring).  ``previous``: a previous :class:`CEResult`, a mapping
     domain -> CE, or another model/checkpoint to score on the same slices.
-    ``train_data``: training bytes (or domain -> bytes) for the overlap guard
-    and the frozen n-gram tables.
+    ``train_data``: training bytes (or domain -> bytes) for the overlap guard:
+    it is checked in full, so pass the whole training corpus here.
+    ``ngram_train``: optional bounded, deterministic sample of the training
+    bytes used ONLY as the order-8 baseline's training table (falls back to
+    ``train_data`` when None); it never weakens the overlap guard, which
+    always checks the full ``train_data``.
     """
     model = _resolve_model(model_or_ckpt)
     sl = _expand_slices(slices, n_slices=n_slices, slice_bytes=slice_bytes)
     _validate_slices(sl)
     _overlap_guard(sl, train_data)
+    baseline_train = ngram_train if ngram_train is not None else train_data
 
     per_domain_ces: dict[str, list[float]] = {}
     per_domain_ng: dict[str, list[float]] = {}
@@ -474,7 +489,7 @@ def evaluate_ce(model_or_ckpt: Any, slices: Any, *,
         per_domain_ces.setdefault(s.domain, []).append(
             _slice_ce(model, s.domain, data))
         per_domain_ng.setdefault(s.domain, []).append(
-            order8_nll(data, train=_effective_train(s, train_data)))
+            order8_nll(data, train=_effective_train(s, baseline_train)))
         n_bytes += len(data) - 1
 
     nats, se, per_domain, per_domain_se = _aggregate(per_domain_ces)

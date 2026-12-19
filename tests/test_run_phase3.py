@@ -923,6 +923,90 @@ def test_promotions_enqueue_under_the_phase3_namespace(
     assert artifact["promotions"][0]["sync"]["hub_tag"] == tags[0]
 
 
+# ---------------------------------------------------------------------------
+# bounded n-gram baseline sample (evaluation only)
+# ---------------------------------------------------------------------------
+def test_corpus_sample_is_bounded_deterministic_and_spans_shards(tmp_path):
+    files = []
+    for name, size in (("a.bin", 10_000), ("b.bin", 50), ("c.bin", 20_000)):
+        path = tmp_path / name
+        path.write_bytes(bytes(range(256)) * (size // 256) + bytes(size % 256))
+        files.append(path)
+
+    assert phase3.NGRAM_TRAIN_BYTES == 1_048_576
+    sample = phase3.corpus_sample(files, limit_bytes=6_000)
+    assert sample == phase3.corpus_sample(files, limit_bytes=6_000)  # deterministic
+    assert len(sample) == 6_000  # bounded
+    # every shard contributes: 2,000-byte prefixes, the short shard's 50 bytes,
+    # and the shortfall filled from the first shard's later bytes (a shard's
+    # sampled bytes stay contiguous)
+    a, b, c = (path.read_bytes() for path in files)
+    assert sample == a[:3_950] + b + c[:2_000]
+    # a limit past the corpus returns the whole corpus, nothing more
+    assert phase3.corpus_sample(files, limit_bytes=10**9) == b"".join(
+        path.read_bytes() for path in files
+    )
+    assert phase3.corpus_sample([]) == b""
+    assert phase3.corpus_sample(files, limit_bytes=0) == b""
+
+
+def test_evaluate_probe_set_records_full_guard_and_bounded_ngram(tmp_path, monkeypatch):
+    probe = tmp_path / "eval"
+    probe.mkdir()
+    (probe / "p.txt").write_bytes(b"probe bytes")
+    corpus = [tmp_path / "c0.bin", tmp_path / "c1.bin"]
+    corpus[0].write_bytes(b"a" * 700_000)
+    corpus[1].write_bytes(b"b" * 700_000)
+    seen: dict = {}
+
+    class FakeDevice:
+        type = "cpu"
+
+    class FakeParam:
+        device = FakeDevice()
+
+    class FakeModel:
+        def parameters(self):
+            yield FakeParam()
+
+    class FakeAdapter:
+        def __init__(self, model, **kwargs):
+            pass
+
+    def fake_evaluate(adapter, slices, *, train_data=None, ngram_train=None):
+        seen.update(train_data=train_data, ngram_train=ngram_train)
+        return phase3.ce_ruler.CEResult(
+            nats_per_byte=1.0,
+            se=0.1,
+            per_domain={"p.txt": 1.0},
+            ngram_baseline={"p.txt": 1.0},
+            n_slices=3,
+            n_bytes=60_000,
+        )
+
+    monkeypatch.setattr(phase3, "ArmLogprobs", FakeAdapter)
+    monkeypatch.setattr(phase3.ce_ruler, "evaluate_ce", fake_evaluate)
+
+    result = phase3.evaluate_probe_set(
+        phase3.Phase3Config(), FakeModel(), str(probe), data_files=corpus
+    )
+    assert result["status"] == "MEASURED"
+    assert result["overlap_guard"] is True
+    assert result["overlap_guard_bytes"] == 1_400_000
+    assert result["ngram_train_bytes"] == phase3.NGRAM_TRAIN_BYTES
+    assert len(seen["train_data"]) == 1_400_000  # the guard sees the full corpus
+    assert len(seen["ngram_train"]) == phase3.NGRAM_TRAIN_BYTES  # the baseline does not
+
+    # no corpus files: both are None and the guard is honestly off
+    seen.clear()
+    result = phase3.evaluate_probe_set(
+        phase3.Phase3Config(), FakeModel(), str(probe)
+    )
+    assert result["overlap_guard"] is False
+    assert result["overlap_guard_bytes"] is None
+    assert result["ngram_train_bytes"] is None
+    assert seen == {"train_data": None, "ngram_train": None}
+
 
 # ---------------------------------------------------------------------------
 # external-eval adapter (tiny real model, CPU)

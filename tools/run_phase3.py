@@ -80,7 +80,9 @@ External eval (decision: OFF by default)
     off by default keeps the pre-registration honest about it. Probe bytes are
     only ever read in eval mode, never trained on, and the overlap guard runs
     against the training corpus when ``--eval-overlap-guard`` is on (the
-    default).
+    default). The order-8 n-gram baseline quoted beside each CE is trained on
+    a bounded deterministic 1 MiB sample of the corpus (``NGRAM_TRAIN_BYTES``),
+    never the whole corpus; the overlap guard still checks the full bytes.
 
 Pre-registration
     ``--print-config-hash`` / ``--dry-run`` resolve the config and print
@@ -191,6 +193,11 @@ SYNC_REMOTE_REQUIRED = "hf"
 NO_REGRESSION_TOL = 0.02
 #: Probe set names used by --eval-probes when no explicit --eval-probe is passed.
 DEFAULT_PROBE_SETS = (("eval", "eval"), ("eval_shift", "eval_shift"))
+#: Cap on the order-8 n-gram baseline's training table beside each probe CE.
+#: This only bounds the expensive pure-Python n-gram ingest: the overlap guard
+#: still checks the probes against the FULL corpus bytes (corpus_bytes), and
+#: the sample is a deterministic multi-shard prefix, never a 600 MB read.
+NGRAM_TRAIN_BYTES = 1_048_576
 
 #: Reclaim policy (hash-pinned in the prereg payload): after an external VM
 #: reclaim the run may auto-relaunch at most twice, only while the remaining
@@ -1154,6 +1161,39 @@ def corpus_bytes(files) -> bytes:
     return b"".join(Path(path).read_bytes() for path in files)
 
 
+def corpus_sample(files, limit_bytes: int = NGRAM_TRAIN_BYTES) -> bytes:
+    """Bounded, deterministic corpus sample for the n-gram baseline ONLY.
+
+    This is the order-8 baseline's training table, never the overlap guard's:
+    the guard still checks the probe slices against the FULL corpus bytes
+    (:func:`corpus_bytes`).  Every shard contributes ``limit_bytes //
+    len(files)`` bytes read from its start - only those sample portions are
+    ever read, never the whole corpus - and any shortfall (a shard shorter
+    than its share, or the integer remainder) is filled deterministically by
+    reading further from the shards in order.  The result is
+    ``min(limit_bytes, total corpus bytes)`` long.
+    """
+    paths = [Path(path) for path in files]
+    limit = max(0, int(limit_bytes))
+    if not paths or limit == 0:
+        return b""
+    per_file = limit // len(paths)
+    chunks: list[bytes] = []
+    for path in paths:
+        with open(path, "rb") as handle:
+            chunks.append(handle.read(per_file))
+    total = sum(len(chunk) for chunk in chunks)
+    for index, path in enumerate(paths):
+        if total >= limit:
+            break
+        with open(path, "rb") as handle:
+            handle.seek(len(chunks[index]))
+            extra = handle.read(limit - total)
+        chunks[index] += extra
+        total += len(extra)
+    return b"".join(chunks)
+
+
 def load_probe_slices(path: str | Path) -> dict[str, bytes]:
     """Probe directory -> {relative file name: bytes}; manifest.json is metadata."""
     path = Path(path)
@@ -1293,9 +1333,13 @@ def evaluate_probe_set(
         }
     try:
         slices = load_probe_slices(path)
-        train_data = (
-            corpus_bytes(data_files) if cfg.eval_overlap_guard and data_files else None
-        )
+        data_files = tuple(data_files)
+        guarded = bool(cfg.eval_overlap_guard and data_files)
+        # The overlap guard checks the FULL corpus bytes (C-level containment);
+        # the order-8 baseline gets only a bounded deterministic sample - the
+        # pure-Python n-gram ingest of the whole corpus is not viable.
+        train_data = corpus_bytes(data_files) if guarded else None
+        ngram_train = corpus_sample(data_files) if guarded else None
         device = next(model.parameters()).device
         adapter = ArmLogprobs(
             model,
@@ -1303,7 +1347,9 @@ def evaluate_probe_set(
             device=device,
             amp=bool(cfg.precision == "fp16-amp" and device.type == "cuda"),
         )
-        result = ce_ruler.evaluate_ce(adapter, slices, train_data=train_data)
+        result = ce_ruler.evaluate_ce(
+            adapter, slices, train_data=train_data, ngram_train=ngram_train
+        )
     except Exception as exc:  # noqa: BLE001 - recorded with its exact reason
         return {
             "status": "FAILED",
@@ -1323,6 +1369,8 @@ def evaluate_probe_set(
         "n_slices": result.n_slices,
         "n_bytes": result.n_bytes,
         "overlap_guard": bool(train_data is not None),
+        "overlap_guard_bytes": None if train_data is None else len(train_data),
+        "ngram_train_bytes": None if ngram_train is None else len(ngram_train),
     }
 
 
@@ -1463,8 +1511,11 @@ DESIGN_NOTES = {
         "OFF by default; --eval-probes opts in and then runs ONLY at the 100M "
         "milestone and the final promotion (never at the early or intermediate "
         "2,500-step promotions). Probes are scored read-only with the CE ruler, "
-        "never trained on. Internal val is IN-DOMAIN; probes are OUT-OF-DOMAIN "
-        "transfer measurements"
+        "never trained on. The overlap guard checks the full corpus bytes; the "
+        "order-8 n-gram baseline beside each CE is trained on a bounded "
+        "deterministic 1 MiB multi-shard sample (NGRAM_TRAIN_BYTES), because a "
+        "full-corpus pure-Python n-gram ingest is not viable. Internal val is "
+        "IN-DOMAIN; probes are OUT-OF-DOMAIN transfer measurements"
     ),
     "internal_eval": (
         "batched validation (default 16, cfg.extras['eval_batch']), per-window CE "

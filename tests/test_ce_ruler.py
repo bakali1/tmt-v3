@@ -363,6 +363,46 @@ def test_ngram_baseline_is_the_fork_protocol_with_training_bytes():
         (frozen + sum(order8_nll(o, train=train) for o in others)) / 3)
 
 
+def test_ngram_train_is_the_baseline_table_only(monkeypatch):
+    """ngram_train replaces train_data for order8_nll; the guard keeps train_data."""
+    rng = np.random.default_rng(13)
+    model = FixedModel(four_symbol_probs([0.25, 0.25, 0.25, 0.25]))
+    full = draw(rng, [0.25] * 4, 80_000)
+    sample = draw(rng, [0.25] * 4, 1_000)
+    slices = [CESlice("d", draw(rng, [0.25] * 4, SLICE + 1)) for _ in range(3)]
+    seen: list[bytes | None] = []
+
+    def fake_order8(data, train=None, adapt=None):
+        seen.append(train)
+        return 1.0
+
+    monkeypatch.setattr("tmt3.eval.ce_ruler.order8_nll", fake_order8)
+    r = evaluate_ce(model, slices, train_data=full, ngram_train=sample)
+    assert seen == [sample] * len(slices)
+    assert r.ngram_baseline == {"d": 1.0}
+    # without ngram_train the baseline still trains on train_data (unchanged)
+    seen.clear()
+    evaluate_ce(model, slices, train_data=full)
+    assert seen == [full] * len(slices)
+
+
+def test_overlap_guard_uses_the_full_train_data_not_the_ngram_sample():
+    """A bounded ngram_train never hides an overlap with the full corpus."""
+    model = FixedModel(four_symbol_probs([0.25, 0.25, 0.25, 0.25]))
+    rng = np.random.default_rng(14)
+    a, b, c = (draw(rng, [0.25] * 4, SLICE + 1) for _ in range(3))
+    slices = [CESlice("d", a), CESlice("d", b), CESlice("d", c)]
+    ngram_sample = b"s" * 4_096
+    assert a not in ngram_sample
+    with pytest.raises(OverlapError):
+        evaluate_ce(model, slices, train_data=b"prefix" + a + b"suffix",
+                    ngram_train=ngram_sample)
+    # ... and the same run is clean once the full training bytes are disjoint
+    r = evaluate_ce(model, slices, train_data=b"other bytes entirely",
+                    ngram_train=ngram_sample)
+    assert np.isfinite(r.nats_per_byte)
+
+
 def test_result_always_carries_an_se():
     rng = np.random.default_rng(11)
     model = FixedModel(four_symbol_probs([0.25, 0.25, 0.25, 0.25]))
