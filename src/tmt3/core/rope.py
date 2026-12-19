@@ -131,6 +131,37 @@ def apply_rope(x, cos, sin):
     return rotated.to(orig_dtype)
 
 
+def apply_rope_complex(x, rot):
+    """Rotate interleaved pairs as one complex multiply (serving fast path).
+
+    ``x`` is ``[..., T, D]`` and ``rot`` is the complex rotation
+    ``cos + i sin`` of shape ``[T, D // 2]`` (complex64), i.e. exactly the
+    tables :func:`rope_tables` builds. The arithmetic is the same rotation as
+    :func:`apply_rope` - ``(x1 + i x2) * (c + i s)`` - expressed as one complex
+    multiply kernel instead of the mul/mul/sub/mul/mul/add/stack chain, which
+    matters for the one-token serving loop where every kernel launch is
+    exposed. Float32 arithmetic, cast back to the input dtype.
+    """
+    t = _require_torch()
+    if x.dim() < 2:
+        raise ValueError(f"x must be [..., T, D], got shape {tuple(x.shape)}")
+    d = int(x.shape[-1])
+    if d % 2:
+        raise ValueError(f"x last dim must be even for interleaved RoPE, got {d}")
+    half = d // 2
+    if tuple(rot.shape) != (int(x.shape[-2]), half):
+        raise ValueError(
+            f"rot must be [{x.shape[-2]}, {half}] for x {tuple(x.shape)}, "
+            f"got {tuple(rot.shape)}"
+        )
+    orig_dtype = x.dtype
+    xf = x.float()
+    lead = (1,) * (x.dim() - 2)
+    rotation = rot.reshape(lead + tuple(rot.shape))
+    pairs = t.view_as_complex(xf.reshape(*xf.shape[:-1], half, 2))
+    return t.view_as_real(pairs * rotation).flatten(-2).to(orig_dtype)
+
+
 @dataclass(frozen=True)
 class RoPE:
     """One frozen RoPE convention: ``head_dim`` pairs and a base frequency.

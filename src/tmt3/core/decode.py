@@ -27,6 +27,13 @@ Per-layer state is activation, never weights or parameters:
 position. Every call returns NEW state objects: an input state is never
 mutated, exactly like the blocks it wraps.
 
+The serving loop (:func:`greedy_decode`) additionally uses
+:func:`serving_prefill` / :func:`serving_step`: window layers are converted to
+a preallocated ring workspace that the loop appends to in place. That
+workspace is private to the loop - the value API above keeps its
+never-mutated contract - and it removes the per-step ``torch.cat`` cache copy
+from the hot path.
+
 torch is not a repo dependency: the module imports without it, and the
 functions raise a clear error when called without torch (or without
 ``$TMT_TORCH_SITE`` pointing at an offline CPU site-packages).
@@ -41,7 +48,7 @@ from typing import Any
 
 from tmt3.core.delta_block import DeltaState
 from tmt3.core.tmt0_block import TMT0State
-from tmt3.core.window_attn import WindowKVCache
+from tmt3.core.window_attn import WindowKVCache, ring_cache_from
 
 
 # ---------------------------------------------------------------------------
@@ -76,6 +83,19 @@ def _require_torch():
             "the offline CPU build."
         )
     return torch
+
+
+def _inference_mode(fn):
+    """Run a decode entry point under ``torch.inference_mode()`` when torch exists.
+
+    Decode is inference plumbing - no autograd graph is ever needed - and
+    inference mode drops the graph/version-counter bookkeeping that even
+    ``no_grad`` still pays for. Without torch the function is returned
+    unchanged so it keeps raising its own clear "needs torch" error.
+    """
+    if torch is None:
+        return fn
+    return torch.inference_mode()(fn)
 
 
 #: Layer kinds the decode walk knows (the ArmModel block kinds).
@@ -169,6 +189,7 @@ def _run_layer(model, index: int, x, layer_state=None, *, prefill: bool) -> tupl
     return x, new_state
 
 
+@_inference_mode
 def prefill(model, ids):
     """Process a prompt and return ``(logits [B, T, V], DecodeState)``.
 
@@ -188,14 +209,8 @@ def prefill(model, ids):
     return logits, DecodeState(layers=layers, pos=int(ids.shape[1]))
 
 
-def step(model, token_ids, state: DecodeState):
-    """Process ONE token and return ``(logits [B, 1, V], DecodeState)``.
-
-    ``state`` comes from :func:`prefill` (or a previous step). Delta layers use
-    the recurrent form, window layers append to their bounded KV cache, TMT0
-    layers carry their trace - each with the absolute position in the state.
-    """
-    t = _require_torch()
+def _check_step(model, token_ids, state) -> None:
+    """Argument validation shared by :func:`step` and :func:`serving_step`."""
     _check_model(model)
     _check_ids(token_ids)
     if token_ids.shape[1] != 1:
@@ -209,6 +224,18 @@ def step(model, token_ids, state: DecodeState):
             f"state has {len(state.layers)} layers but the model has "
             f"{len(model.blocks)}"
         )
+
+
+@_inference_mode
+def step(model, token_ids, state: DecodeState):
+    """Process ONE token and return ``(logits [B, 1, V], DecodeState)``.
+
+    ``state`` comes from :func:`prefill` (or a previous step). Delta layers use
+    the recurrent form, window layers append to their bounded KV cache, TMT0
+    layers carry their trace - each with the absolute position in the state.
+    """
+    t = _require_torch()
+    _check_step(model, token_ids, state)
     x = model.frontend.embed(token_ids)
     layers: list[Any] = []
     for index in range(len(model.blocks)):
@@ -220,12 +247,80 @@ def step(model, token_ids, state: DecodeState):
     return logits, DecodeState(layers=layers, pos=int(state.pos) + 1)
 
 
+# ---------------------------------------------------------------------------
+# serving path: preallocated ring KV workspace (window layers only)
+# ---------------------------------------------------------------------------
+@_inference_mode
+def serving_prefill(model, ids):
+    """Prefill for the serving loop: window layers become ring workspaces.
+
+    Same logits and position as :func:`prefill`; the difference is that every
+    window layer's cache is converted (once, via
+    :func:`~tmt3.core.window_attn.ring_cache_from`) into a preallocated
+    ``ring=True`` buffer of exactly ``window`` slots. :func:`serving_step`
+    appends to those buffers in place, so the steady-state loop does no
+    ``torch.cat`` and never reallocates a cache tensor. The value cache built
+    by :func:`prefill` is not modified and not referenced by the result.
+    """
+    logits, state = prefill(model, ids)
+    layers: list[Any] = []
+    for holder, layer in zip(model.blocks, state.layers):
+        if getattr(holder, "kind", None) == "window":
+            layer = ring_cache_from(layer, holder.block.window)
+        layers.append(layer)
+    return logits, DecodeState(layers=layers, pos=state.pos)
+
+
+@_inference_mode
+def serving_step(model, token_ids, state: DecodeState):
+    """One-token step over a serving state from :func:`serving_prefill`.
+
+    Window layers append to their ring workspace IN PLACE (the returned state
+    shares those workspace objects and their positions advance); delta/TMT0
+    layers keep the immutable value semantics of :func:`step`. The logits
+    match :func:`step` within the §4.4 fp32 band.
+
+    This is a serving-loop API, not a value API: unlike :func:`step` it does
+    not preserve the input state's window caches. Use :func:`step` when the
+    input state must remain untouched.
+    """
+    _require_torch()
+    _check_step(model, token_ids, state)
+    x = model.frontend.embed(token_ids)
+    layers: list[Any] = []
+    for index in range(len(model.blocks)):
+        holder = model.blocks[index]
+        layer_state = state.layers[index]
+        if (
+            getattr(holder, "kind", None) == "window"
+            and isinstance(layer_state, WindowKVCache)
+            and layer_state.ring
+        ):
+            # Ring workspace: mutate in place, skip the generic residual walk.
+            hidden = model.norms[index](x)
+            out = holder.block.forward_ring_(hidden, layer_state)
+            x = x + out
+            x = x + model.mlps[index](model.mlp_norms[index](x))
+            layers.append(layer_state)
+        else:
+            x, layer_state = _run_layer(
+                model, index, x, layer_state, prefill=False
+            )
+            layers.append(layer_state)
+    logits = model.frontend.logits(model.final_norm(x))
+    return logits, DecodeState(layers=layers, pos=int(state.pos) + 1)
+
+
 def greedy_decode(model, ids, max_new_tokens: int):
     """Greedy continuation of ``ids`` with stateful prefill + one-token steps.
 
     Returns the grown ``[B, T + max_new_tokens]`` ids. The next token is the
     argmax of the last-position logits, exactly like the naive loop - only the
     per-layer cache makes it O(1) per step instead of re-running the prompt.
+
+    The loop runs on the serving path (:func:`serving_prefill` +
+    :func:`serving_step`): window layers use their preallocated ring buffer,
+    everything else is unchanged. The ring workspace is private to this call.
     """
     t = _require_torch()
     max_new_tokens = int(max_new_tokens)
@@ -233,11 +328,11 @@ def greedy_decode(model, ids, max_new_tokens: int):
         raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
     if max_new_tokens == 0:
         return ids
-    logits, state = prefill(model, ids)
+    logits, state = serving_prefill(model, ids)
     next_id = t.argmax(logits[:, -1, :], dim=-1, keepdim=True)
     out = [ids, next_id]
     for _ in range(max_new_tokens - 1):
-        logits, state = step(model, next_id, state)
+        logits, state = serving_step(model, next_id, state)
         next_id = t.argmax(logits[:, -1, :], dim=-1, keepdim=True)
         out.append(next_id)
     return t.cat(out, dim=1)
