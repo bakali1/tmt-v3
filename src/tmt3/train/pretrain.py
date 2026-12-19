@@ -94,6 +94,22 @@ the final checkpoint is enqueued with ``final=True`` and is always uploadable.
 The strict default policy (RETAIN >= 0.90 required) is unchanged for
 consolidation flows.
 
+Gradient accumulation
+---------------------
+``cfg.extras["grad_accum"]`` (default 1, validated >= 1) keeps the effective
+batch at ``batch_size x grad_accum`` micro-batches per optimizer step. Each
+outer loop iteration is ONE optimizer step: it consumes ``grad_accum``
+micro-batches, scales each micro-batch loss by ``1 / grad_accum`` before
+backward (and before GradScaler scaling under AMP), and calls the clipped
+optimizer step once on the accumulated gradients. ``optimizer_steps``,
+``skipped_steps``, ``step`` and promotion boundaries stay in optimizer-step
+units; ``tokens_seen`` counts every token from all micro-batches. The
+per-step ``losses`` entry is the mean of the unscaled micro-batch losses.
+Checkpoints are written only after a whole optimizer step, so a resume never
+carries a partial accumulation buffer (the buffer is cleared by
+``zero_grad`` after every optimizer step); resume cuts must use the same
+``grad_accum`` and ``steps``/checkpoint step stay in optimizer-step units.
+
 Resume
 ------
 Every promotion checkpoint is fully resumable: ``cfg.resume_from`` (explicit
@@ -1078,13 +1094,24 @@ def train_arm(
     uint8 bytes; a non-byte front-end also needs ``data`` to derive bytes per
     token for bpb.
 
+    Gradient accumulation: ``cfg.extras["grad_accum"]`` (default 1, >= 1)
+    consumes that many micro-batches of ``cfg.batch_size`` per optimizer step,
+    scaling each micro-batch loss by ``1 / grad_accum`` before backward so the
+    averaged gradient matches one combined batch. Every outer iteration is
+    one optimizer step (LR, ``optimizer_steps``, ``skipped_steps`` and
+    promotion boundaries are in optimizer-step units; ``tokens_seen`` counts
+    all micro-batch tokens). ``losses``/``loss_tail`` hold the per-optimizer-
+    step mean of the unscaled micro-batch losses.
+
     Resume: ``cfg.resume_from`` loads that checkpoint; ``cfg.resume=True``
     loads the newest checkpoint under ``out_dir/checkpoints``. Weights,
     AdamW state, GradScaler state, numpy + torch RNG, the shuffled-epoch
     buffer and the step/token counters are all restored, so a run split at
     step N and resumed reproduces the unbroken run exactly (same device,
     fp32 CPU or the same GPU). ``cfg.steps`` is the total target: resume from
-    step N with ``steps > N`` to continue.
+    step N with ``steps > N`` to continue. Checkpoints are written only after
+    a complete optimizer step, so no partial accumulation buffer persists
+    across resume; use the same ``grad_accum`` for the resumed segment.
 
     The metrics artefact is written per arm to ``out_dir/metrics_<arm>.json``
     (the same dict is also returned), so several arms can share one output
@@ -1106,10 +1133,13 @@ def train_arm(
     val_fraction = float(cfg.extras.get("val_fraction", 0.1))
     eval_batch = int(cfg.extras.get("eval_batch", 16))
     eval_max_windows = int(cfg.extras.get("eval_max_windows", 4096))
+    grad_accum = int(cfg.extras.get("grad_accum", 1))
     if eval_batch < 1:
         raise ValueError(f"eval_batch must be >= 1, got {eval_batch}")
     if eval_max_windows < 1:
         raise ValueError(f"eval_max_windows must be >= 1, got {eval_max_windows}")
+    if grad_accum < 1:
+        raise ValueError(f"grad_accum must be >= 1, got {grad_accum}")
 
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
@@ -1403,19 +1433,25 @@ def train_arm(
     optimizer.zero_grad(set_to_none=True)
     started = time.perf_counter()
     for step in range(start_step + 1, steps + 1):
-        x, y = next_batch()
-        loss = forward_loss(x, y)
-        if scaler is not None:
-            scaler.scale(loss).backward()
-        else:
-            loss.backward()
+        step_loss = 0.0
+        step_tokens = 0
+        for _ in range(grad_accum):
+            x, y = next_batch()
+            loss = forward_loss(x, y)
+            backward_loss = loss if grad_accum == 1 else loss / grad_accum
+            if scaler is not None:
+                scaler.scale(backward_loss).backward()
+            else:
+                backward_loss.backward()
+            step_loss += float(loss.detach())
+            step_tokens += int(x.numel())
         if _apply_optimizer_step(scaler, optimizer, clip, model.parameters()):
             optimizer_steps += 1
         else:
             skipped_steps += 1
         optimizer.zero_grad(set_to_none=True)
-        losses.append(float(loss.detach()))
-        tokens_seen += int(x.numel())
+        losses.append(step_loss / grad_accum)
+        tokens_seen += step_tokens
         if promote_every and step % promote_every == 0 and step < steps:
             promote(step, final=False)
     elapsed = time.perf_counter() - started
@@ -1431,6 +1467,7 @@ def train_arm(
         "loss_tail": losses[-10:],
         "optimizer_steps": optimizer_steps,
         "skipped_steps": skipped_steps,
+        "grad_accum": grad_accum,
         "val_loss": val_loss,
         "bpb": bpb,
         "bpb_se": bpb_se,
