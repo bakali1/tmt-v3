@@ -5,6 +5,7 @@ checkpoints/
 results/*.json
 !results/.gitkeep
 results/phase4a/
+results/phase4b/
 *.npz
 *.pt
 *.ckpt
