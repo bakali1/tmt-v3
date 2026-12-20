@@ -117,13 +117,23 @@ class SurpriseSpawner:
 
     def _perturb(self, state: dict[str, Any], count: int) -> dict[str, Any]:
         torch = _torch()
-        generator = torch.Generator().manual_seed(self.seed + 7919 * count)
+        seed = self.seed + 7919 * count
+        # One generator per device, seeded once and consumed in state order: the
+        # noise stream is identical to a single CPU generator (so CPU values are
+        # unchanged) but a CUDA tensor gets its noise generated on CUDA instead
+        # of adding CPU noise to a CUDA tensor.
+        generators: dict[Any, Any] = {}
         out = {}
         for name, tensor in state.items():
             value = tensor.detach().float()
+            device = value.device
+            generator = generators.get(device)
+            if generator is None:
+                generator = torch.Generator(device=device).manual_seed(seed)
+                generators[device] = generator
             std = float(value.std()) if value.numel() > 1 else 0.0
             scale = max(std, 1e-3) * float(self.config.symmetry_noise)
-            noise = torch.randn(value.shape, generator=generator) * scale
+            noise = torch.randn(value.shape, generator=generator, device=device) * scale
             out[name] = (value + noise).to(dtype=tensor.dtype)
         return out
 

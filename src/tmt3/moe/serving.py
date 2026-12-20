@@ -68,6 +68,11 @@ class MergedServingModel:
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(0)
             scratch = pretrain.ArmModel(self.config)
+        # The seeded init above stays on CPU (device-independent values), then
+        # the scratch copy follows the source model so folding CUDA adapter
+        # deltas never mixes devices.
+        reference = next(model.parameters())
+        scratch = scratch.to(device=reference.device, dtype=reference.dtype)
         base_state = {
             key: value.detach().clone()
             for key, value in model.state_dict().items()

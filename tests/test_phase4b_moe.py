@@ -357,6 +357,100 @@ def test_surprise_spawn_trigger_symmetry_breaking_and_lineage():
     assert spawner.refusals > before
 
 
+@requires_torch
+def test_spawn_symmetry_noise_follows_tensor_device_and_is_deterministic(monkeypatch):
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B3", seed=0)
+    spawner = moe_spawn.SurpriseSpawner(
+        moe_spawn.SpawnConfig(symmetry_noise=0.05), stack, seed=3
+    )
+    parent_state = stack.export_expert_state(0)
+
+    # CPU values are bit-identical to the original single CPU generator stream:
+    # same seed, same state order, same distribution and scale.
+    expected_generator = torch.Generator().manual_seed(3 + 7919 * 0)
+    expected = {}
+    for name, tensor in parent_state.items():
+        value = tensor.detach().float()
+        std = float(value.std()) if value.numel() > 1 else 0.0
+        scale = max(std, 1e-3) * 0.05
+        expected[name] = (
+            value + torch.randn(value.shape, generator=expected_generator) * scale
+        ).to(dtype=tensor.dtype)
+    first = spawner._perturb(parent_state, 0)
+    second = spawner._perturb(parent_state, 0)
+    for name in parent_state:
+        assert torch.equal(first[name], expected[name]), name
+        assert torch.equal(first[name], second[name]), name
+
+    real_randn = torch.randn
+    real_generator = torch.Generator
+    requested: list[tuple[str, torch.device]] = []
+
+    def recording_randn(*args, **kwargs):
+        requested.append(("randn", torch.device(kwargs.get("device", "cpu"))))
+        return real_randn(*args, **kwargs)
+
+    def recording_generator(*args, **kwargs):
+        requested.append(("generator", torch.device(kwargs.get("device", "cpu"))))
+        return real_generator(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "randn", recording_randn)
+    monkeypatch.setattr(torch, "Generator", recording_generator)
+    spawner._perturb(parent_state, 0)
+    assert requested
+    assert all(device == torch.device("cpu") for _, device in requested)
+
+    # Simulated CUDA tensor: the fake reports cuda while the recorded torch
+    # calls must request cuda (the real generator stays CPU so no CUDA is
+    # needed to run the test).
+    class _FakeTensor:
+        def __init__(self, shape, device):
+            self.shape = tuple(shape)
+            self.device = torch.device(device)
+            self.dtype = torch.float32
+
+        def detach(self):
+            return self
+
+        def float(self):
+            return self
+
+        def numel(self):
+            return 1
+
+        def std(self):  # pragma: no cover - numel() == 1 skips it
+            return 1.0
+
+        def __add__(self, other):
+            return self
+
+        def to(self, dtype=None, device=None):
+            return self
+
+    cuda_requested: list[tuple[str, torch.device]] = []
+
+    def cuda_randn(*args, **kwargs):
+        cuda_requested.append(("randn", torch.device(kwargs["device"])))
+        return real_randn(*args, generator=kwargs["generator"])
+
+    def cuda_generator(*args, **kwargs):
+        cuda_requested.append(("generator", torch.device(kwargs["device"])))
+        return real_generator()
+
+    monkeypatch.setattr(torch, "randn", cuda_randn)
+    monkeypatch.setattr(torch, "Generator", cuda_generator)
+    fake_state = {
+        "qkv_q_A": _FakeTensor((2, 3), "cuda"),
+        "qkv_q_B": _FakeTensor((4, 2), "cuda"),
+    }
+    spawner._perturb(fake_state, 1)
+    assert cuda_requested
+    assert all(device == torch.device("cuda") for _, device in cuda_requested)
+    # One generator per device, shared by both tensors living on it.
+    assert sum(1 for kind, _ in cuda_requested if kind == "generator") == 1
+
+
 # ---------------------------------------------------------------------------
 # 6. sleep verifier gate
 # ---------------------------------------------------------------------------
@@ -587,6 +681,51 @@ def test_merge_adapter_for_serving_parity_and_base_untouched():
     assert b3.active_expert_count() == 1
     with pytest.raises(ValueError):
         moe_serving.merge_adapter_for_serving(b3_model, 1)
+
+
+@requires_torch
+def test_merge_adapter_for_serving_follows_input_device_and_keeps_base_frozen(
+    monkeypatch,
+):
+    model = pretrain.ArmModel(_tiny_cfg(seed=1))
+    stack = moe_arms.build_arm_stack(model, "B2", seed=0)
+    stack.hotswap_expert_(2, _random_expert_state(stack, 2, seed=9))
+    stack.set_label_policy(2)
+    ids = torch.randint(0, 256, (1, 23))
+    with torch.no_grad():
+        hooked = model(ids)
+    base_snapshot = {
+        name: param.detach().clone()
+        for name, param in model.named_parameters()
+        if not name.startswith("moe.")
+    }
+    reference = next(model.parameters())
+
+    # Record the scratch model's device/dtype move: on CPU the served model is
+    # on CPU either way, so this asserts the code requests the source device.
+    moves: list[tuple[torch.device, object]] = []
+    real_to = torch.nn.Module.to
+
+    def recording_to(module, *args, **kwargs):
+        if kwargs.get("device") is not None or kwargs.get("dtype") is not None:
+            moves.append(
+                (torch.device(kwargs.get("device", "cpu")), kwargs.get("dtype"))
+            )
+        return real_to(module, *args, **kwargs)
+
+    monkeypatch.setattr(torch.nn.Module, "to", recording_to)
+    served = moe_serving.merge_adapter_for_serving(model, 2)
+    with torch.no_grad():
+        merged = served(ids)
+    assert torch.allclose(hooked, merged, atol=1e-4, rtol=1e-4)
+    assert (reference.device, reference.dtype) in moves
+    for param in served.model.parameters():
+        assert param.device == reference.device
+        assert param.dtype == reference.dtype
+    for name, param in model.named_parameters():
+        if name.startswith("moe."):
+            continue
+        assert torch.equal(param.detach(), base_snapshot[name]), name
 
 
 # ---------------------------------------------------------------------------
