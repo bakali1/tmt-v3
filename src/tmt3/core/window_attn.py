@@ -57,6 +57,21 @@ def _load_torch():
 #: The torch module (or None). Tests may monkeypatch this to simulate absence.
 torch = _load_torch()
 
+# Resolve the optional Triton helper once at module load and bind the class
+# object directly (not inside traced forward methods) so torch.compile guards
+# see plain globals instead of tracing Python imports.
+_TRITON_WINDOW_AVAILABLE = False
+_QKVBiasRoPELayout = None
+if torch is not None:
+    try:
+        from tmt3.core import _triton_window_attn as _triton_window_attn_impl
+
+        _TRITON_WINDOW_AVAILABLE = bool(_triton_window_attn_impl.triton_available())
+        _QKVBiasRoPELayout = _triton_window_attn_impl.QKVBiasRoPELayout
+    except Exception:  # noqa: BLE001
+        _TRITON_WINDOW_AVAILABLE = False
+        _QKVBiasRoPELayout = None
+
 
 def _require_torch():
     if torch is None:
@@ -65,6 +80,20 @@ def _require_torch():
             "at the offline CPU build."
         )
     return torch
+
+
+def _autocast_active(t) -> bool:
+    """True when a torch autocast context is active (CUDA or CPU)."""
+    fn = getattr(t, "is_autocast_enabled", None)
+    if fn is None:
+        return False
+    for args in ((), ("cuda",), ("cpu",)):
+        try:
+            if fn(*args):
+                return True
+        except Exception:  # noqa: BLE001 - older/newer signature mismatch
+            continue
+    return False
 
 
 @dataclass
@@ -270,6 +299,142 @@ if torch is not None:
                 return dq, dk, dv, None, None
 
 
+    # The aten windowed-attention ops have no usable fake/meta implementation in
+    # this torch (the Meta kernel predates ``window_size``), so ``torch.compile``
+    # cannot trace a backward that calls them directly. These thin custom ops
+    # carry their own fake implementations and autograd registration; the math is
+    # exactly the aten kernel.
+    def _ensure_window_ops():
+        if hasattr(torch.ops.tmt3, "window_attn_fwd"):
+            return
+
+        @torch.library.custom_op("tmt3::window_attn_fwd", mutates_args=())
+        def window_attn_fwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                            window: int, scale: float) -> tuple[torch.Tensor, torch.Tensor]:
+            out, lse, _seed, _offset, _mq, _mk = torch.ops.aten._efficient_attention_forward(
+                q,
+                k,
+                v,
+                bias=None,
+                cu_seqlens_q=None,
+                cu_seqlens_k=None,
+                max_seqlen_q=None,
+                max_seqlen_k=None,
+                dropout_p=0.0,
+                custom_mask_type=1,
+                compute_log_sumexp=True,
+                scale=float(scale),
+                window_size=int(window),
+            )
+            return out, lse
+
+        @window_attn_fwd.register_fake
+        def _window_attn_fwd_fake(q, k, v, window, scale):
+            # q/k/v are canonical BMHK [B, T, H, D]; the kernel writes
+            # contiguous BMHK output and [B, H, T] float32 logsumexp even when
+            # the inputs are strided views.
+            b, t, h, d = q.shape
+            return q.new_empty((b, t, h, d)), q.new_empty((b, h, t), dtype=torch.float32)
+
+        @torch.library.custom_op("tmt3::window_attn_bwd", mutates_args=())
+        def window_attn_bwd(grad_out: torch.Tensor, q: torch.Tensor, k: torch.Tensor,
+                            v: torch.Tensor, out: torch.Tensor, lse: torch.Tensor,
+                            window: int, scale: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            t = q.shape[1]
+            # dropout_p == 0: the RNG state is unused (verified bitwise identical
+            # gradients with zero seed/offset), so deterministic dummies suffice.
+            seed = torch.zeros((), dtype=torch.int64, device=q.device)
+            offset = torch.zeros((), dtype=torch.int64, device=q.device)
+            gq, gk, gv, _gb = torch.ops.aten._efficient_attention_backward(
+                grad_out,
+                q,
+                k,
+                v,
+                None,
+                out,
+                None,
+                None,
+                t,
+                t,
+                lse,
+                0.0,
+                seed,
+                offset,
+                1,
+                False,
+                scale=float(scale),
+                window_size=int(window),
+            )
+            return gq, gk, gv
+
+        @window_attn_bwd.register_fake
+        def _window_attn_bwd_fake(grad_out, q, k, v, out, lse, window, scale):
+            return q.new_empty(q.shape), k.new_empty(k.shape), v.new_empty(v.shape)
+
+        def _window_attn_setup_context(ctx, inputs, output):
+            q, k, v, window, scale = inputs
+            out, lse = output
+            ctx.save_for_backward(q, k, v, out, lse)
+            ctx.window = int(window)
+            ctx.scale = float(scale)
+
+        def _window_attn_backward(ctx, grad_out, grad_lse):
+            q, k, v, out, lse = ctx.saved_tensors
+            gq, gk, gv = torch.ops.tmt3.window_attn_bwd(
+                grad_out.contiguous(), q, k, v, out, lse, ctx.window, ctx.scale
+            )
+            return gq, gk, gv, None, None
+
+        window_attn_fwd.register_autograd(_window_attn_backward, setup_context=_window_attn_setup_context)
+
+    # Register the custom ops eagerly at import time. Doing this lazily from
+    # inside the traced forward registers them while Dynamo is tracing, which
+    # poisons guards / triggers recompilation on a fresh process and prevents
+    # Inductor from fusing the surrounding residual/norm graph.
+    _ensure_window_ops()
+
+    def _native_window_attention(q, k, v, window, scale):
+        """Exact sliding-window SDPA through the native windowed kernel.
+
+        The memory-efficient CUTLASS kernel accepts ``window_size`` directly on
+        CUDA fp16/bf16 (verified on sm_75/T4 forward AND backward, including the
+        window boundary): query ``p`` attends exactly to keys
+        ``p - window + 1 .. p``, the same mask the dense path builds. Using it
+        avoids the dense ``T x T`` mask and the full ``T x T`` key/query product.
+        """
+        out, _lse = torch.ops.tmt3.window_attn_fwd(
+            q, k, v, int(window), float(scale)
+        )
+        return out
+
+
+def _can_use_native_window(x, seq_len: int, window: int) -> bool:
+    """Whether the native windowed memory-efficient kernel can run this call.
+
+    Restricted to half precision on CUDA: that is the configuration whose
+    forward AND backward were verified exact on sm_75 (T4). The locked Pascal
+    fp32 path (``_can_use_efficient_window``) is unchanged.
+    """
+    if torch is None or x is None:
+        return False
+    try:
+        if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16):
+            return False
+        if seq_len <= 0 or window <= 0:
+            return False
+        if x.shape[-1] > 128 or x.shape[-1] % 8:
+            return False
+        if not (
+            hasattr(torch.ops.aten, "_efficient_attention_forward")
+            and hasattr(torch.ops.aten, "_efficient_attention_backward")
+        ):
+            return False
+        major, minor = torch.cuda.get_device_capability(x.device)
+        return (major, minor) >= (7, 5)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _can_use_efficient_window(x, seq_len: int, window: int) -> bool:
     """Whether the exact block-chunked memory-efficient path can run this call."""
     if torch is None or x is None:
@@ -335,6 +500,7 @@ class WindowAttention:
             and lin.weight.is_cuda
             and (lin.bias is None or lin.bias.is_cuda)
             and lin.weight.dtype == t.float32
+            and not _autocast_active(t)
         ):
             try:
                 from tmt3.core import _triton_tmt0
@@ -394,9 +560,33 @@ class WindowAttention:
         h, dh = self.n_heads, self.d_head
 
         use_fast_layout = False
+        use_amp_fused = False
         if (
             kv_cache is None
             and torch.is_grad_enabled()
+            and _autocast_active(torch)
+            and x.is_cuda
+            and x.dtype == torch.float32
+            and self.qkv.weight.is_cuda
+            and self.qkv.bias is not None
+            and self.qkv.bias.is_cuda
+            and self.qkv.weight.dtype == torch.float32
+            and dh <= 128
+            and dh % 8 == 0
+        ):
+            try:
+                major, minor = torch.cuda.get_device_capability(x.device)
+                use_amp_fused = (
+                    (major, minor) >= (7, 5)
+                    and _TRITON_WINDOW_AVAILABLE
+                    and _QKVBiasRoPELayout is not None
+                )
+            except Exception:  # noqa: BLE001
+                use_amp_fused = False
+        if (
+            kv_cache is None
+            and torch.is_grad_enabled()
+            and not _autocast_active(torch)
             and x.is_cuda
             and x.dtype == torch.float32
             and self.qkv.weight.is_cuda
@@ -405,20 +595,23 @@ class WindowAttention:
             and self.qkv.weight.dtype == torch.float32
         ):
             try:
-                from tmt3.core import _triton_window_attn
-
-                use_fast_layout = _triton_window_attn.triton_available()
+                use_fast_layout = (
+                    _TRITON_WINDOW_AVAILABLE and _QKVBiasRoPELayout is not None
+                )
             except Exception:  # noqa: BLE001
                 use_fast_layout = False
 
         if use_fast_layout:
-            from tmt3.core import _triton_window_attn
-
             qkv = _FusedLinearBias.apply(x, self.qkv.weight, None)
             cos, sin = self._rope_tables(seq, device=x.device)
-            q, k, v = _triton_window_attn.QKVBiasRoPELayout.apply(
-                qkv, self.qkv.bias, cos, sin
-            )
+            q, k, v = _QKVBiasRoPELayout.apply(qkv, self.qkv.bias, cos, sin)
+        elif use_amp_fused:
+            # FP16 AMP (T4/sm_75): one fused Triton pass applies the QKV bias,
+            # exact fp32 interleaved RoPE and writes contiguous [B, T, H, D]
+            # (the memory-efficient attention kernel's canonical BMHK layout).
+            qkv = t.nn.functional.linear(x, self.qkv.weight, None)
+            cos, sin = self._rope_tables(seq, device=x.device)
+            q, k, v = _QKVBiasRoPELayout.apply(qkv, self.qkv.bias, cos, sin)
         else:
             q, k, v = self._linear(x, self.qkv).chunk(3, dim=-1)
             q = q.view(b, seq, h, dh).transpose(1, 2)  # [B, H, T, D]
@@ -441,6 +634,30 @@ class WindowAttention:
                     )
                 if past_v.shape != past_k.shape:
                     raise ValueError("kv_cache k and v shapes differ")
+
+        if use_amp_fused:
+            # q/k/v are already RoPE-rotated and contiguous BMHK [B, T, H, D].
+            scale = 1.0 / math.sqrt(dh)
+            if _can_use_native_window(q, seq, self.window):
+                out = _native_window_attention(q, k, v, self.window, scale)
+                out = out.reshape(b, seq, d)
+            else:
+                mask = self._window_mask(seq, seq, 0, x.device, q.dtype)
+                out = t.nn.functional.scaled_dot_product_attention(
+                    q.transpose(1, 2),
+                    k.transpose(1, 2),
+                    v.transpose(1, 2),
+                    attn_mask=mask,
+                    scale=scale,
+                ).transpose(1, 2).reshape(b, seq, d)
+            out = self._linear(out, self.o)
+            keep = min(seq, self.window)
+            new_cache = WindowKVCache(
+                k=k[:, seq - keep:].transpose(1, 2),
+                v=v[:, seq - keep:].transpose(1, 2),
+                pos=seq,
+            )
+            return out, new_cache
 
         if use_fast_layout:
             # q/k/v are already RoPE-rotated and contiguous in [B, T, H, D].
@@ -479,7 +696,21 @@ class WindowAttention:
         kv_len = k_all.shape[2]
         prefix = kv_len - seq
 
-        if prefix == 0 and _can_use_efficient_window(q.transpose(1, 2).contiguous(), seq, self.window):
+        if prefix == 0 and _can_use_native_window(q, seq, self.window):
+            # Exact windowed kernel in half precision (T4/sm_75 verified).
+            # The kernel expects canonical BMHK [B,T,H,D]; passing contiguous
+            # BMHK lets torch.compile fuse the transpose/copies with the
+            # surrounding graph (a strided view was exact and copy-free but
+            # measured ~15 ms/step slower end-to-end due to lost fusion).
+            out = _native_window_attention(
+                q.transpose(1, 2).contiguous(),
+                k_all.transpose(1, 2).contiguous(),
+                v_all.transpose(1, 2).contiguous(),
+                self.window,
+                1.0 / math.sqrt(dh),
+            )
+            out = out.reshape(b, seq, d)
+        elif prefix == 0 and _can_use_efficient_window(q.transpose(1, 2).contiguous(), seq, self.window):
             # Fallback (e.g. cache-shaped layout): use the native kernel.
             out = _EfficientWindowAttention.apply(
                 q.transpose(1, 2).contiguous(),
