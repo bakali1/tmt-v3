@@ -114,6 +114,20 @@ def _require_torch():
     return torch
 
 
+def _autocast_active() -> bool:
+    """True when an autocast region is active (CUDA or CPU)."""
+    t = torch
+    if t is None:
+        return False
+    for args in ((), ("cuda",), ("cpu",)):
+        try:
+            if t.is_autocast_enabled(*args):
+                return True
+        except Exception:  # noqa: BLE001 - signature varies across torch
+            continue
+    return False
+
+
 def _autocast_off(device):
     """Keep the delta core in FP32 even under an outer AMP autocast region."""
     t = _require_torch()
@@ -376,6 +390,16 @@ class DeltaBlock:
     #: RoPE base frequency when positional rotation is enabled.
     rope_base = DEFAULT_ROPE_BASE
 
+    #: Run the four delta projections through autocast FP16 GEMMs on T4-class
+    #: hardware. The delta core and its carried state stay FP32; only the
+    #: projection outputs are rounded to the autocast dtype. Off outside AMP
+    #: (and on sm_61 the gating keeps the locked FP32 FusedLinearNN path).
+    fp16_proj = os.environ.get("TMT_DELTA_FP16_PROJ", "1") != "0"
+
+    #: Which delta projections may use the FP16-AMP T4 path: ``all``, ``vo``,
+    #: ``o`` or ``qk``. Exists to price the accuracy/speed trade-off.
+    fp16_proj_scope = os.environ.get("TMT_DELTA_FP16_PROJ_SCOPE", "all")
+
     def __init__(
         self,
         d_model: int = 640,
@@ -488,9 +512,37 @@ class DeltaBlock:
         return s.float().to(device)
 
     # -- internals ---------------------------------------------------------
+    def _use_fp16_proj(self, lin):
+        """Whether ``lin`` is in the configured FP16-AMP projection scope."""
+        if not self.fp16_proj:
+            return False
+        scope = self.fp16_proj_scope
+        if scope == "vo":
+            return lin is self.v_proj or lin is self.o_proj
+        if scope == "o":
+            return lin is self.o_proj
+        if scope == "qk":
+            return lin is self.q_proj or lin is self.k_proj
+        return True
+
     def _linear(self, x, lin):
         """Bias-free projection through the shared NN-GEMM fast path on CUDA."""
         t = torch
+        if (
+            self._use_fp16_proj(lin)
+            and x.is_cuda
+            and x.dtype == t.float32
+            and lin.weight.is_cuda
+            and lin.bias is None
+            and _autocast_active()
+        ):
+            try:
+                if tuple(t.cuda.get_device_capability(x.device)) >= (7, 5):
+                    # FP16-AMP T4 path: the core and state remain FP32; the
+                    # projection output is rounded to the autocast dtype.
+                    return lin(x)
+            except Exception:  # noqa: BLE001 - fall back to the FP32 path
+                pass
         if (
             t is not None
             and x.is_cuda
@@ -503,7 +555,14 @@ class DeltaBlock:
                 from tmt3.core import _triton_tmt0
 
                 if _triton_tmt0.triton_available():
-                    return _triton_tmt0.FusedLinearNN.apply(x, lin.weight)
+                    # The delta core is FP32 by contract. Under an outer AMP
+                    # autocast region the raw torch.mm inside FusedLinearNN
+                    # would autocast its output to FP16 while the saved FP32
+                    # weight makes the backward fail on a Half x float matmul;
+                    # keep this GEMM and its backward in FP32. No-op when AMP
+                    # is inactive (the locked sm_61 FP32 path).
+                    with _autocast_off(x.device):
+                        return _triton_tmt0.FusedLinearNN.apply(x, lin.weight)
             except Exception:  # noqa: BLE001 - fall back to PyTorch Linear
                 pass
         return lin(x)
