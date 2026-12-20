@@ -1,0 +1,814 @@
+"""Gate tests for the Phase 4b Adapter-MoE harness.
+
+CPU-only and fast: every test uses the tiny ArmModel, synthetic fixtures or a
+fake remote; the CLI smoke runs the tiny model over a small fixture corpus.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+TOOLS = REPO_ROOT / "tools"
+for _entry in (REPO_ROOT / "src", TOOLS):
+    if str(_entry) not in sys.path:
+        sys.path.insert(0, str(_entry))
+
+import run_phase4b_moe as phase4b  # noqa: E402
+from tmt3 import checkpoint_hub as hub  # noqa: E402
+from tmt3.cl import lora as cl_lora  # noqa: E402
+from tmt3.cl import train as cl_train  # noqa: E402
+from tmt3.cl import upload as cl_upload  # noqa: E402
+from tmt3.config import hash_payload  # noqa: E402
+from tmt3.moe import arms as moe_arms  # noqa: E402
+from tmt3.moe import experts as moe_experts  # noqa: E402
+from tmt3.moe import package as moe_package  # noqa: E402
+from tmt3.moe import router as moe_router  # noqa: E402
+from tmt3.moe import serving as moe_serving  # noqa: E402
+from tmt3.moe import sleep as moe_sleep  # noqa: E402
+from tmt3.moe import spawn as moe_spawn  # noqa: E402
+from tmt3.moe import upload as moe_upload  # noqa: E402
+from tmt3.train import pretrain  # noqa: E402
+
+torch = pretrain.torch
+requires_torch = pytest.mark.skipif(
+    torch is None,
+    reason="torch not installed; set TMT_TORCH_SITE to the offline CPU build",
+)
+
+
+# ---------------------------------------------------------------------------
+# fixtures / helpers
+# ---------------------------------------------------------------------------
+def _tiny_cfg(seed: int = 0):
+    return cl_train.build_pretrain_config(
+        substrate=cl_train.TINY_SUBSTRATE, seq_len=32, batch_size=4, seed=seed,
+        out_dir="runs/test",
+    )
+
+
+def _random_expert_state(stack, expert: int, *, seed: int, scale: float = 0.05):
+    generator = torch.Generator().manual_seed(int(seed))
+    return {
+        name: torch.randn(tensor.shape, generator=generator) * scale
+        for name, tensor in stack.export_expert_state(expert).items()
+    }
+
+
+def _all_bit_equal(left, right) -> bool:
+    keys = sorted(left)
+    return keys == sorted(right) and all(
+        bool(torch.equal(left[key], right[key])) for key in keys
+    )
+
+
+class _FakeRemote:
+    repo_id = cl_upload.BASE_REPO
+
+    def __init__(self):
+        self.uploads = []
+        self.set_latest_calls = 0
+
+    def upload(self, manifest, blob):
+        self.uploads.append((manifest, Path(blob)))
+        return f"rev-{len(self.uploads)}"
+
+    def set_latest(self, manifest):  # pragma: no cover - must never run
+        self.set_latest_calls += 1
+        raise AssertionError("Phase 4b upload must never call set_latest")
+
+
+# ---------------------------------------------------------------------------
+# 1. exact parameter counts
+# ---------------------------------------------------------------------------
+def test_param_counts_b1_r64_equals_four_r16_experts():
+    full = moe_arms.expert_param_count(
+        d_model=640, d_ff=1280, n_layers=12, rank=16
+    )
+    assert full == moe_arms.A3_ADAPTER_PARAMS == 2_088_960
+    r64 = moe_arms.expert_param_count(d_model=640, d_ff=1280, n_layers=12, rank=64)
+    assert r64 == moe_arms.B1_R64_PARAMS == 8_355_840 == 4 * full
+    assert moe_arms.router_param_count(640, 4) == 2_564
+    # Matched budget: b8 T4 and b4 x accum 2 rima are both 14,745,600 tokens.
+    assert moe_arms.MATCHED_TOKENS == 14_745_600
+    assert 8 * 1024 * 1_800 == 14_745_600
+    assert 4 * 2 * 1024 * 1_800 == 14_745_600
+
+    table = moe_arms.assert_param_contract()
+    assert table["B1"]["expert_allocated"] == 4 * table["B0"]["expert_per_unit"]
+    assert table["B0"]["expert_allocated"] == table["B2"]["expert_allocated"]
+    assert table["B1"]["trainable_initial"] == 8_355_840
+
+
+@requires_torch
+def test_param_counts_measured_on_tiny_model():
+    model = pretrain.ArmModel(_tiny_cfg())
+    b0 = moe_arms.build_arm_stack(model, "B0", seed=0)
+    assert b0.expert_parameter_count() == 4 * 17_408
+    assert b0.router.num_parameters() == 32 * 4 + 4
+
+    b1_model = pretrain.ArmModel(_tiny_cfg())
+    b1 = moe_arms.build_arm_stack(b1_model, "B1", seed=0)
+    assert b1.expert_parameter_count() == 4 * 17_408
+
+    b3_model = pretrain.ArmModel(_tiny_cfg())
+    b3 = moe_arms.build_arm_stack(b3_model, "B3", seed=0)
+    assert b3.n_experts == 4
+    assert b3.active_expert_count() == 1
+    assert b3.expert_parameter_count() == 4 * 17_408
+    assert b3.active_expert_parameter_count() == 17_408
+
+
+# ---------------------------------------------------------------------------
+# 2. router gradient flow + Switch auxiliary loss
+# ---------------------------------------------------------------------------
+@requires_torch
+def test_router_gradient_flow_and_switch_aux_loss():
+    torch.manual_seed(0)
+    config = moe_router.RouterConfig(
+        n_experts=4, top_k=1, warmup_steps=0, aux_alpha=0.01, capacity_factor=None
+    )
+    router = moe_router.MoERouter(8, config)
+    pooled = torch.randn(6, 8, requires_grad=True)
+    out = router.route(pooled, step=0)
+    assert out.aux_loss is not None and out.aux_loss.requires_grad
+    loss = (out.probs * torch.arange(4.0)).sum() + out.aux_loss
+    loss.backward()
+    assert router.proj.weight.grad is not None
+    assert float(router.proj.weight.grad.norm()) > 0.0
+    assert pooled.grad is not None and float(pooled.grad.norm()) > 0.0
+
+    probs = out.probs.detach()
+    assigned = out.top_idx[:, 0]
+    fraction = torch.nn.functional.one_hot(assigned, 4).float().mean(0)
+    expected = 0.01 * 4 * (fraction * probs.mean(0)).sum()
+    assert torch.allclose(out.aux_loss.detach(), expected, atol=1e-7)
+
+    # The aux loss alone still trains the router (the hard assignment is detached).
+    router.zero_grad(set_to_none=True)
+    aux = router.route(pooled.detach(), step=0).aux_loss
+    aux.backward()
+    assert router.proj.weight.grad is not None
+    assert float(router.proj.weight.grad.norm()) > 0.0
+
+    # Deterministic tie-breaking: exact ties keep the lower expert index.
+    tied = torch.full((1, 4), 0.25)
+    idx, weights = moe_router.topk_deterministic(tied, 1)
+    assert idx.tolist() == [[0]]
+    assert weights.tolist() == [[1.0]]
+    idx2, _ = moe_router.topk_deterministic(torch.tensor([[0.1, 0.5, 0.2, 0.2]]), 2)
+    assert idx2.tolist() == [[1, 2]]  # canonical ascending order
+
+    # Warmup round-robin spreads documents instead of tie-breaking onto one.
+    warm = moe_router.MoERouter(
+        8, moe_router.RouterConfig(n_experts=4, top_k=1, warmup_steps=10)
+    )
+    out_warm = warm.route(torch.zeros(4, 8), step=0)
+    assert out_warm.top_idx[:, 0].tolist() == [0, 1, 2, 3]
+
+    # Capacity: 8 documents, K=4, factor 1.25 -> ceil(2.5) = 3 per expert.
+    gates = torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 8)
+    masked, dropped, capacity = moe_router.capacity_mask(
+        gates, torch.zeros(8, 1, dtype=torch.long), torch.ones(8, 1), 1.25
+    )
+    assert capacity == 3
+    assert float(masked.sum()) == 3.0
+    assert dropped == pytest.approx(1.0 - 3.0 / 8.0)
+
+
+@requires_torch
+def test_top2_ablation_keeps_static_gather_shapes():
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B2", seed=0, top_k=2)
+    stack.set_step(0)
+    ids = torch.randint(0, 256, (4, 32))
+    out = model(ids)
+    assert stack._top_idx.shape == (4, 2)
+    assert stack._top_weights.shape == (4, 2)
+    assert (stack._top_idx[:, 0] <= stack._top_idx[:, 1]).all()
+    assert torch.isfinite(out).all()
+    out.sum().backward()
+    assert stack.blocks[0].qkv_q_B.grad is not None
+
+
+# ---------------------------------------------------------------------------
+# 3. resident stack vs sequential single-LoRA parity
+# ---------------------------------------------------------------------------
+@requires_torch
+def test_resident_stack_matches_single_lora_forward_and_backward():
+    cfg = _tiny_cfg(seed=0)
+    base = pretrain.ArmModel(cfg)
+    adapters = cl_lora.attach_lora(base, rank=16, alpha=32.0, seed=7)
+    generator = torch.Generator().manual_seed(3)
+    lora_state = {
+        name: torch.randn(tensor.shape, generator=generator) * 0.05
+        for name, tensor in adapters.export_adapter_state().items()
+    }
+    adapters.hotswap_(lora_state)
+    base.train()
+
+    model = pretrain.ArmModel(cfg)
+    model.load_state_dict(base.state_dict(), strict=False)
+    stack = moe_experts.attach_adapter_moe(
+        model,
+        moe_experts.ExpertConfig(
+            n_experts=2, max_experts=2, rank=16, alpha=32.0, top_k=1,
+            routing="learned", warmup_steps=0, aux_alpha=0.0,
+            capacity_factor=None, seed=11,
+        ),
+    )
+    stack.hotswap_expert_(0, lora_state)
+    stack.set_label_policy(0)
+    model.train()
+
+    ids = torch.randint(0, 256, (2, 17), generator=generator)
+    out_ref = base(ids)
+    out_moe = model(ids)
+    assert torch.allclose(out_ref, out_moe, atol=1e-5, rtol=1e-5)
+
+    readout = torch.randn(out_ref.shape, generator=generator)
+    (out_ref * readout).sum().backward()
+    (out_moe * readout).sum().backward()
+    ref_named = {
+        name[len("blocks.0."):]: param
+        for name, param in adapters.named_parameters()
+        if name.startswith("blocks.0.")
+    }
+    for name, param in stack.blocks[0].named_parameters():
+        ref = ref_named[name]
+        assert ref.grad is not None
+        assert param.grad is not None
+        assert torch.allclose(param.grad[0], ref.grad, atol=1e-6, rtol=1e-5), name
+        # The unrouted expert receives no gradient.
+        assert float(param.grad[1].abs().max()) == 0.0
+
+
+@requires_torch
+def test_resident_stack_compiles_fullgraph_and_matches_eager():
+    if not hasattr(torch, "compile"):
+        pytest.skip("this torch has no torch.compile")
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B2", seed=0)
+    stack.set_step(20)  # warmup partly annealed: the aux loss is live
+    ids = torch.randint(0, 256, (4, 32))
+    targets = torch.randint(0, 256, (4, 32))
+    with torch.no_grad():
+        eager = model(ids)
+    compiled = torch.compile(model, backend="eager", fullgraph=True)
+    out = compiled(ids)
+    assert torch.allclose(out, eager, atol=1e-5, rtol=1e-5)
+    loss = torch.nn.functional.cross_entropy(
+        out.reshape(-1, out.shape[-1]), targets.reshape(-1)
+    ) + stack.pop_aux_loss()
+    loss.backward()
+    assert all(p.grad is not None for p in stack.router.parameters())
+    assert float(stack.blocks[0].qkv_q_B.grad.norm()) > 0.0
+    # A different warmup step reuses the same static graph.
+    stack.set_step(21)
+    compiled(ids)
+
+
+# ---------------------------------------------------------------------------
+# 4. B0 task isolation
+# ---------------------------------------------------------------------------
+@requires_torch
+def test_b0_task_isolation_training_t2_leaves_t1_expert_bit_unchanged():
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B0", seed=0)
+    optimizer, report = moe_arms.build_moe_optimizer(stack, "B0")
+    assert report["reset_optimizer"] is True and report["moments_zero"] is True
+    snapshots = {
+        expert: stack.export_expert_state(expert) for expert in range(4)
+    }
+
+    generator = torch.Generator().manual_seed(0)
+    inputs = torch.randint(0, 256, (4, 32), generator=generator)
+    targets = torch.randint(0, 256, (4, 32), generator=generator)
+    stack.set_step(0)
+    stack.set_labels(torch.full((4,), 2, dtype=torch.long))
+    loss, _ = phase4b._forward_loss_moe(
+        model, inputs.numpy(), targets.numpy(), torch.device("cpu"), False
+    )
+    (loss + stack.pop_aux_loss()).backward()
+    assert float(stack.blocks[0].qkv_q_A.grad[1].abs().max()) == 0.0
+    stack.protect_unselected(optimizer, selected={2})
+    optimizer.step()
+    stack.restore_unselected(optimizer)
+
+    for expert in (0, 1, 3):
+        assert _all_bit_equal(stack.export_expert_state(expert), snapshots[expert])
+    assert not _all_bit_equal(stack.export_expert_state(2), snapshots[2])
+    # The router is not trained by oracle routing.
+    assert all(p.grad is None or float(p.grad.abs().max()) == 0.0
+               for p in stack.router.parameters())
+
+
+# ---------------------------------------------------------------------------
+# 5. surprise spawn: trigger, symmetry breaking, lineage
+# ---------------------------------------------------------------------------
+@requires_torch
+def test_surprise_spawn_trigger_symmetry_breaking_and_lineage():
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B3", seed=0)
+    spawner = moe_spawn.SurpriseSpawner(
+        moe_spawn.SpawnConfig(
+            delta_bpb=0.1, min_consecutive=2, max_experts=4,
+            symmetry_noise=0.05, ema_beta=0.5, cooldown_docs=0,
+        ),
+        stack,
+        seed=0,
+    )
+    parent_state = stack.export_expert_state(0)
+    spawner.observe([1.0], stage="T1", step=0)  # prime the EMA
+    events = spawner.observe([1.0, 5.0, 6.0], stage="T1", step=0)
+    assert len(events) == 1
+    event = events[0]
+    assert event.expert_id == 1 and event.parent_expert == 0
+    assert event.trigger.startswith("surprise>")
+    meta = stack.expert_metadata(1)
+    assert meta["parent_expert"] == 0
+    assert "surprise" in meta["spawn_trigger"]
+    assert meta["trust_tier"] == "T1"
+    assert "T1" in meta["task_history"]
+    assert meta["status"] == "spawned"
+    new_state = stack.export_expert_state(1)
+    assert any(
+        not torch.equal(new_state[name], parent_state[name]) for name in parent_state
+    ), "spawn must break the parent symmetry"
+    assert _all_bit_equal(stack.export_expert_state(0), parent_state)
+    assert stack.active_expert_count() == 2
+
+    # A calm stream spawns nothing.
+    assert spawner.observe([1.0, 1.0, 1.0], stage="T2", step=1) == []
+
+    # Filling the remaining slots then refuses further spawns.
+    for _ in range(2):
+        spawner.observe([1.0], stage="T2", step=2)
+        spawner.observe([100.0, 100.0], stage="T2", step=2)
+    assert stack.active_expert_count() == 4
+    spawner.observe([1.0], stage="T3", step=3)
+    before = spawner.refusals
+    spawner.observe([1000.0, 1000.0], stage="T3", step=3)
+    assert spawner.refusals > before
+
+
+# ---------------------------------------------------------------------------
+# 6. sleep verifier gate
+# ---------------------------------------------------------------------------
+@requires_torch
+def test_sleep_verifier_gate_accept_reject_quarantine():
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B3", seed=0)
+    store = moe_sleep.EpisodicSlotStore()
+    for expert, tier in ((1, "T2"), (2, "T2"), (3, "T1")):
+        stack.activate_expert(expert)
+        stack.set_expert_metadata(
+            expert, parent_expert=0, created_stage="T1", status="spawned",
+            trust_tier="T1",
+        )
+        stack.record_parent_state(expert)
+        stack.hotswap_expert_(
+            expert, _random_expert_state(stack, expert, seed=expert)
+        )
+        store.add(
+            stage="T1", step=0, expert_id=expert, source="task", loss_bpb=1.0,
+            surprise_bpb=0.5, trust_tier=tier, payload_sha256="a" * 64,
+        )
+    consolidator = moe_sleep.SleepConsolidator(
+        stack,
+        store,
+        moe_sleep.SleepConfig(
+            min_trust_tier="T2", promote_delta_bpb=0.01, regression_tol_bpb=0.0,
+            max_promotions=1, max_rollbacks=1, max_candidates=4,
+            max_gate_bytes=10_000,
+        ),
+    )
+    gate_calls: list[int] = []
+
+    def gate(expert: int, stage: str):
+        gate_calls.append(expert)
+        if expert == 1:
+            return {"delta_bpb": -0.05, "prior_delta_bpb": {}, "gate_bytes": 1000}
+        if expert == 2:
+            return {
+                "delta_bpb": -0.05, "prior_delta_bpb": {"T1": 0.2},
+                "gate_bytes": 1000,
+            }
+        return {"delta_bpb": -0.05, "prior_delta_bpb": {}, "gate_bytes": 1000}
+
+    report = consolidator.run("T1", gate)
+    verdicts = {v["expert_id"]: v["decision"] for v in report.verdicts}
+    assert verdicts == {1: "promoted", 2: "rolled_back", 3: "quarantined"}
+    assert 3 not in gate_calls  # trust filter runs before the verifier
+    assert stack.expert_metadata(1)["status"] == "promoted"
+    assert stack.expert_metadata(1)["trust_tier"] == "T2"
+    assert stack.expert_metadata(2)["status"] == "rolled_back"
+    assert float(stack.active_mask[2]) == 0.0
+    assert _all_bit_equal(
+        stack.export_expert_state(2), stack.export_expert_state(0)
+    ), "rollback restores the parent snapshot"
+    assert stack.expert_metadata(3)["status"] == "quarantined"
+    assert store.records(expert_id=2)[0].status == "quarantined"
+    assert report.counts()["promoted"] == 1
+    assert report.counts()["rolled_back"] == 1
+
+
+@requires_torch
+def test_episodic_store_is_append_only():
+    store = moe_sleep.EpisodicSlotStore()
+    store.add(stage="T1", step=0, expert_id=0, source="task", loss_bpb=1.0,
+              surprise_bpb=0.0, trust_tier="T2", payload_sha256="b" * 64)
+    record = store.records()[0]
+    with pytest.raises(ValueError):
+        store.append(record)  # same slot id: append-only
+    assert store.quarantine([record.slot_id]) == 1
+    assert store.records()[0].status == "quarantined"
+
+
+# ---------------------------------------------------------------------------
+# 7. adapter package + guarded upload
+# ---------------------------------------------------------------------------
+@requires_torch
+def test_adapter_package_roundtrip_and_hash_guard(tmp_path):
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B2", seed=0)
+    stack.hotswap_expert_(2, _random_expert_state(stack, 2, seed=5))
+    stack.set_expert_metadata(2, parent_expert=0, spawn_trigger="surprise>x",
+                              trust_tier="T1", task_history=["T1"])
+    path = tmp_path / "package.npz"
+    summary = moe_package.save_adapter_package(
+        path,
+        stack=stack,
+        base_checkpoint={"tag": "base", "sha256": "c" * 64},
+        lora_config={"rank": 16, "alpha": 32.0},
+        tag="phase4b-b2-s0",
+        arm="B2",
+        seed=0,
+    )
+    assert path.is_file() and summary["experts"] == [0, 1, 2, 3]
+    loaded = moe_package.load_adapter_package(path)
+    assert loaded.metadata[2].parent_expert == 0
+    assert loaded.metadata[2].spawn_trigger == "surprise>x"
+    assert loaded.metadata[2].trust_tier == "T1"
+    assert loaded.metadata[2].task_history == ("T1",)
+    for expert in loaded.expert_ids():
+        expected = {
+            name: tensor.detach().numpy()
+            for name, tensor in stack.export_expert_state(expert).items()
+        }
+        assert set(loaded.experts[expert]) == set(expected)
+        for name, array in expected.items():
+            assert np.array_equal(loaded.experts[expert][name], array)
+
+    # Any tensor tampering is caught by the recorded weights sha256.
+    payload = hub.load_checkpoint(path)
+    tampered = dict(payload.params)
+    first = sorted(k for k in tampered if k.startswith("moe.expert2."))[0]
+    tampered[first] = tampered[first] + 1.0
+    bad_path = tmp_path / "tampered.npz"
+    hub.save_checkpoint(
+        bad_path,
+        params=tampered,
+        optimizer=payload.optimizer,
+        rng=np.random.default_rng(0),
+        stream_pos=payload.stream_pos,
+        step=payload.step,
+        extra_state=payload.extra_state,
+    )
+    with pytest.raises(moe_package.PackageCorruptionError):
+        moe_package.load_adapter_package(bad_path)
+
+
+@requires_torch
+def test_hf_upload_guard_refuses_base_latest_and_phase4a(tmp_path):
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B2", seed=0)
+    path = tmp_path / "package.npz"
+    moe_package.save_adapter_package(
+        path, stack=stack,
+        base_checkpoint={"tag": "base", "sha256": "d" * 64},
+        lora_config={"rank": 16}, tag="phase4b-b2-s0", arm="B2", seed=0,
+    )
+    remote = _FakeRemote()
+    result = moe_upload.guarded_upload_phase4b(
+        remote, path, tag="phase4b-b2-s0", arm="B2", seed=0,
+        hub_dir=tmp_path / "hub",
+    )
+    assert result["uploaded"] is True
+    assert result["set_latest_called"] is False
+    assert result["adapter_only"] is True
+    assert len(remote.uploads) == 1
+    assert remote.uploads[0][0].tag == "phase4b-b2-s0"
+    assert remote.set_latest_calls == 0
+
+    before = len(remote.uploads)
+    for bad_tag, kwargs in [
+        (cl_upload.BASE_TAG, {}),
+        ("phase3-base-window-61035", {}),
+        ("latest", {}),
+        ("refs/latest.json", {}),
+        ("phase4a-a3-s0", {}),
+        ("phase4b-b2-s0-never", {}),
+        ("phase4b-b2", {}),
+        ("other-b2-s0", {}),
+        ("phase4b-a3-s0", {}),
+        ("phase4b-b2-s0", {"arm": "B2", "seed": 1}),
+        ("phase4b-b2-s0", {"arm": "B3", "seed": 0}),
+    ]:
+        with pytest.raises(moe_upload.Phase4bUploadGuardError):
+            moe_upload.guarded_upload_phase4b(
+                remote, path, tag=bad_tag, hub_dir=tmp_path / "hub", **kwargs
+            )
+    with pytest.raises(moe_upload.Phase4bUploadGuardError):
+        moe_upload.refuse_phase4b_path("refs/latest.json")
+    assert len(remote.uploads) == before
+    assert remote.set_latest_calls == 0
+
+    # An adapter-only namespace may not smuggle base weights.
+    smuggled = tmp_path / "smuggled.npz"
+    hub.save_checkpoint(
+        smuggled,
+        params={"frontend.embedding.weight": np.ones((4, 4), dtype=np.float32)},
+        optimizer={"x::m": np.zeros(1, dtype=np.float32)},
+        rng=np.random.default_rng(0), stream_pos=0, step=0,
+        extra_state={
+            "phase": "phase4b", "checkpoint_kind": "adapter",
+            "experts": [{"expert_id": 0}],
+            "base_checkpoint": {"sha256": "e" * 64}, "arm": "B2", "seed": 0,
+        },
+    )
+    with pytest.raises(moe_upload.Phase4bUploadGuardError):
+        moe_upload.guarded_upload_phase4b(
+            remote, smuggled, tag="phase4b-b2-s0", hub_dir=tmp_path / "hub"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 8. serving merge
+# ---------------------------------------------------------------------------
+@requires_torch
+def test_merge_adapter_for_serving_parity_and_base_untouched():
+    model = pretrain.ArmModel(_tiny_cfg(seed=1))
+    stack = moe_arms.build_arm_stack(model, "B2", seed=0)
+    stack.hotswap_expert_(2, _random_expert_state(stack, 2, seed=9))
+    stack.set_label_policy(2)
+    # One document keeps the capacity filter (ceil(1.25 * B / K)) from dropping
+    # the assignment; a dropped document has weight 0 by design.
+    ids = torch.randint(0, 256, (1, 23))
+    with torch.no_grad():
+        hooked = model(ids)
+    base_snapshot = {
+        name: param.detach().clone()
+        for name, param in model.named_parameters()
+        if not name.startswith("moe.")
+    }
+    served = moe_serving.merge_adapter_for_serving(model, 2)
+    with torch.no_grad():
+        merged = served(ids)
+    assert torch.allclose(hooked, merged, atol=1e-4, rtol=1e-4)
+    for name, param in model.named_parameters():
+        if name.startswith("moe."):
+            continue
+        assert torch.equal(param.detach(), base_snapshot[name]), name
+    assert (
+        served.model.frontend.embedding.weight.data_ptr()
+        != model.frontend.embedding.weight.data_ptr()
+    )
+    with pytest.raises(IndexError):
+        moe_serving.merge_adapter_for_serving(model, 4)
+    # An inactive expert cannot be served.
+    b3_model = pretrain.ArmModel(_tiny_cfg(seed=1))
+    b3 = moe_arms.build_arm_stack(b3_model, "B3", seed=0)
+    assert b3.active_expert_count() == 1
+    with pytest.raises(ValueError):
+        moe_serving.merge_adapter_for_serving(b3_model, 1)
+
+
+# ---------------------------------------------------------------------------
+# slot hot-swap contract
+# ---------------------------------------------------------------------------
+@requires_torch
+def test_slot_hotswap_preserves_identity_and_serves_the_right_expert():
+    model = pretrain.ArmModel(_tiny_cfg())
+    reference_model = pretrain.ArmModel(_tiny_cfg())
+    reference_model.load_state_dict(model.state_dict())
+    stack = moe_arms.build_arm_stack(model, "B2", seed=0, slot_count=2)
+    reference = moe_arms.build_arm_stack(reference_model, "B2", seed=0)
+
+    before = {
+        name: (id(param), param.data_ptr(), tuple(param.shape), param.dtype)
+        for name, param in stack.named_parameters()
+    }
+    ids = torch.randint(0, 256, (1, 19))
+    for expert in (1, 3, 1):
+        stack.set_label_policy(expert)
+        with torch.no_grad():
+            out = model(ids)
+        slot = int(stack.slots.slot_of[expert].item())
+        assert slot >= 0 and stack.slots.assignment[slot] == expert
+        # Same expert weights served from a resident stack give the same output.
+        reference.hotswap_expert_(expert, stack.slots.host[expert])
+        reference.set_label_policy(expert)
+        with torch.no_grad():
+            expected = reference_model(ids)
+        assert torch.allclose(out, expected, atol=1e-4, rtol=1e-4)
+    after = {
+        name: (id(param), param.data_ptr(), tuple(param.shape), param.dtype)
+        for name, param in stack.named_parameters()
+    }
+    assert before == after
+    assert stack.slots.swaps >= 2
+
+
+# ---------------------------------------------------------------------------
+# CLI dry-run / prereg / tiny smoke
+# ---------------------------------------------------------------------------
+def _text(seed: int, n: int) -> bytes:
+    rng = np.random.default_rng(int(seed))
+    alphabet = np.frombuffer(
+        b"abcdefghijklmnopqrstuvwxyz      ,.;:!?0123456789", dtype=np.uint8
+    )
+    return bytes(rng.choice(alphabet, size=int(n)))
+
+
+def _write_fixture_corpus(root: Path) -> Path:
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    for i, name in enumerate(("t1.txt", "t2.txt", "t3.txt")):
+        docs = [_text(100 + i * 100 + j, 400) for j in range(9)]
+        docs.append(_text(100 + i * 100 + 99, 130_000))
+        (root / name).write_bytes(b"\n\n".join(docs))
+    (root / "fw_replay.txt").write_bytes(
+        b"\n\n".join(_text(500 + i, 400) for i in range(3))
+    )
+    (root / "fw_retain_eval.txt").write_bytes(_text(600, 130_000))
+    (root / "synth_train.txt").write_bytes(
+        b"card|f1|T1|The sky is blue on clear days.\n"
+        b"card|f2|T2|Copper conducts electricity well.\n"
+        b"card|f3|T3|Ice melts at zero degrees.\n"
+    )
+    (root / "synth_fact_eval.txt").write_bytes(
+        b"card|f9|T1|Water boils at one hundred degrees.\n"
+        b"query|q1|f9|exact_span|The boiling point fact: |one hundred degrees\n"
+        b"query|q2|f9|generation|Say: |one hundred degrees\n"
+    )
+    names = (
+        "t1.txt", "t2.txt", "t3.txt", "fw_replay.txt", "fw_retain_eval.txt",
+        "synth_train.txt", "synth_fact_eval.txt",
+    )
+    (root / "phase4a_manifest.json").write_text(
+        json.dumps({"files": {n: {"bytes": (root / n).stat().st_size} for n in names}}),
+        encoding="utf-8",
+    )
+    return root
+
+
+def _write_fixture_probes(root: Path) -> tuple[Path, Path]:
+    root = Path(root)
+    eval_dir = root / "eval"
+    shift_dir = root / "eval_shift"
+    for directory, count, base in ((eval_dir, 2, 900), (shift_dir, 1, 950)):
+        directory.mkdir(parents=True, exist_ok=True)
+        for i in range(count):
+            (directory / f"probe_{i}.txt").write_bytes(_text(base + i, 130_000))
+        (directory / "manifest.json").write_text(
+            json.dumps({"files": count}), encoding="utf-8"
+        )
+    return eval_dir, shift_dir
+
+
+@pytest.fixture()
+def fixture_corpus(tmp_path):
+    return _write_fixture_corpus(tmp_path / "corpus")
+
+
+@pytest.fixture()
+def fixture_probes(tmp_path):
+    return _write_fixture_probes(tmp_path / "probes")
+
+
+def test_cli_dry_run_prereg_hash_is_deterministic_and_complete(
+    fixture_corpus, fixture_probes, capsys
+):
+    eval_dir, shift_dir = fixture_probes
+    argv = [
+        "--dry-run", "--json", "--arm", "B2", "--seed", "0", "--tiny-model",
+        "--data-dir", str(fixture_corpus),
+        "--eval-dir", str(eval_dir), "--eval-shift-dir", str(shift_dir),
+    ]
+    assert phase4b.main(argv) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert phase4b.main(argv) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert first["prereg_hash"] == second["prereg_hash"]
+    assert first["prereg_hash"] == hash_payload(first["prereg"])
+    payload = first["prereg"]
+    assert set(payload["arms"]) == {"B0", "B1", "B2", "B3"}
+    assert payload["arms"]["B1"]["rank"] == 64
+    assert payload["arms"]["B3"]["spawn"]["delta_bpb"] == 0.25
+    assert payload["arms"]["B3"]["sleep"]["min_trust_tier"] == "T2"
+    assert payload["spawn"]["delta_bpb"] == 0.25
+    assert payload["sleep"]["max_gate_bytes"] == 360_000
+    assert payload["schedule"]["eval_points"] == list(phase4b.EVAL_POINTS)
+    assert payload["data"]["manifest_sha256"] is not None
+    assert payload["matched_budget"]["tokens"] == 14_745_600
+    assert payload["optimizer_reset"]["reset_optimizer"] is True
+    assert payload["routing"]["top_k"] == 1
+    assert payload["routing"]["replay_routing"] == "free"
+    assert first["resolved"]["tiny_model"] is True
+    assert first["resolved"]["substrate"]["d_model"] == 32
+    assert first["param_counts"]["expert_per_unit"] == 17_408
+
+    # Pre-registration is sensitive to the arm choice.
+    assert phase4b.main([
+        "--print-prereg-hash", "--arm", "B1", "--tiny-model",
+        "--data-dir", str(fixture_corpus), "--eval-dir", str(eval_dir),
+        "--eval-shift-dir", str(shift_dir),
+    ]) == 0
+    line = capsys.readouterr().out.strip()
+    assert line.startswith("prereg_hash = ")
+    assert first["prereg_hash"] not in line
+    assert phase4b.main([
+        "--print-prereg-hash", "--arm", "B3", "--tiny-model",
+        "--data-dir", str(fixture_corpus), "--eval-dir", str(eval_dir),
+        "--eval-shift-dir", str(shift_dir),
+    ]) == 0
+    assert capsys.readouterr().out.strip().startswith("prereg_hash = ")
+
+    # The full (non-tiny) run resolves the matched 8,192-token batch / 1,800 steps.
+    assert phase4b.main([
+        "--dry-run", "--json", "--arm", "B2",
+        "--data-dir", str(fixture_corpus), "--eval-dir", str(eval_dir),
+        "--eval-shift-dir", str(shift_dir),
+    ]) == 0
+    full = json.loads(capsys.readouterr().out)
+    assert full["resolved"]["tiny_model"] is False
+    assert full["resolved"]["substrate"]["d_model"] == 640
+    assert full["resolved"]["effective_batch_tokens"] == 8192
+    assert full["resolved"]["total_planned_steps"] == 1800
+
+
+@requires_torch
+def test_cli_tiny_smoke_runs_the_moe_pipeline(
+    fixture_corpus, fixture_probes, tmp_path, capsys
+):
+    eval_dir, shift_dir = fixture_probes
+    run_dir = tmp_path / "run"
+    out = tmp_path / "b2.json"
+    argv = [
+        "--arm", "B2", "--smoke-steps", "1", "--max-steps", "1",
+        "--data-dir", str(fixture_corpus),
+        "--eval-dir", str(eval_dir), "--eval-shift-dir", str(shift_dir),
+        "--run-dir", str(run_dir), "--out", str(out),
+    ]
+    assert phase4b.main(argv) == 0
+    assert "COMPLETED" in capsys.readouterr().out
+    artifact = json.loads(out.read_text(encoding="utf-8"))
+    assert artifact["status"] == "COMPLETED"
+    assert artifact["arm"] == "B2"
+    assert artifact["prereg_hash"] == hash_payload(artifact["prereg"])
+    assert artifact["provenance"]["substrate"]["config"]["d_model"] == 32
+    assert artifact["training"]["optimizer"]["reset_optimizer"] is True
+    assert artifact["training"]["optimizer"]["moments_zero"] is True
+    assert artifact["training"]["optimizer"]["param_elements"] == (
+        4 * 17_408 + (32 * 4 + 4)
+    )
+    assert artifact["training"]["phase3_optimizer_loaded"] is False
+    assert artifact["moe"]["active_experts"] == 4
+    assert set(artifact["eval"]) >= set(phase4b.EVAL_POINTS)
+    for stage in phase4b.EVAL_POINTS:
+        point = artifact["eval"][stage]
+        assert point["T1_eval"]["status"] == "MEASURED"
+        assert point["probes_eval"]["status"] == "MEASURED"
+        assert point["fw_retain_eval"]["status"] == "MEASURED"
+        assert point["synth_fact_eval"]["status"] == "MEASURED"
+    assert artifact["derived"]["ACQUIRE"]["T1"] is not None
+    # Adapter packages were saved (after T1 and the final boundary).
+    assert len(artifact["checkpoints"]) >= 2
+    for entry in artifact["checkpoints"]:
+        assert Path(entry["path"]).is_file()
+        loaded = moe_package.load_adapter_package(entry["path"])
+        assert loaded.metadata
+
+
+@requires_torch
+def test_cli_slot_hotswap_smoke(fixture_corpus, fixture_probes, tmp_path, capsys):
+    eval_dir, shift_dir = fixture_probes
+    out = tmp_path / "b0_slots.json"
+    argv = [
+        "--arm", "B0", "--smoke-steps", "1", "--max-steps", "1",
+        "--slot-count", "2",
+        "--data-dir", str(fixture_corpus),
+        "--eval-dir", str(eval_dir), "--eval-shift-dir", str(shift_dir),
+        "--run-dir", str(tmp_path / "run"), "--out", str(out),
+    ]
+    assert phase4b.main(argv) == 0
+    artifact = json.loads(out.read_text(encoding="utf-8"))
+    assert artifact["moe"]["slot_count"] == 2
+    assert artifact["moe"]["slot_swaps"] >= 1
+    assert artifact["checkpoints"] == []  # packages need resident mode

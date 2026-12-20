@@ -1,0 +1,318 @@
+"""Phase 4b arm definitions, parameter arithmetic and optimizer construction.
+
+Arms (matched budget: 1,800 steps x 8,192 tokens = 14,745,600 tokens)
+---------------------------------------------------------------------
+B0  oracle_k4         K=4 (1 shared + 3 domain), r=16 each, task-label oracle
+                      routing + label-routed replay (upper bound).
+B1  single_r64        one r=64 LoRA (exactly 4 x A3's 2,088,960 = 8,355,840
+                      adapter params), same replay.
+B2  learned_top1_k4   K=4 r=16, learned top-1 router + warmup + Switch aux
+                      balance loss; ``--replay-routing label|free`` (free is the
+                      documented default).
+B3  spawn_sleep_moe   starts with the shared r=16 expert, spawns by surprise
+                      across T1->T2->T3 and runs one sleep-consolidation cycle
+                      per task boundary (episodic store, trust tiers, strict
+                      promotion/rollback gate).
+
+All arms keep the Phase 4a substrate and stream (25% ``fw_replay`` + 10%
+``synth_train``), start from a FRESH AdamW (``reset_optimizer=True``) and never
+resume the Phase 3 optimizer.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+from tmt3.cl import lora as lora_mod
+from tmt3.cl import train as cl_train
+from tmt3.moe import experts as experts_mod
+from tmt3.train import pretrain
+
+ARMS = ("B0", "B1", "B2", "B3")
+
+#: Matched compute budget every arm runs (b8 on T4 or b4 x accum 2 on rima).
+MATCHED_STEPS = 1_800
+EFFECTIVE_BATCH_TOKENS = 8_192
+MATCHED_TOKENS = MATCHED_STEPS * EFFECTIVE_BATCH_TOKENS  # 14,745,600
+STEPS_PER_TASK = MATCHED_STEPS // 3                      # 600
+
+#: Phase 4a A3 adapter size at the locked substrate (the B1 multiplier base).
+A3_ADAPTER_PARAMS = 2_088_960
+B1_R64_PARAMS = 4 * A3_ADAPTER_PARAMS  # 8,355,840
+
+ARM_HYPERPARAMS: dict[str, dict[str, Any]] = {
+    "B0": {
+        "kind": "oracle_k4",
+        "n_experts": 4,
+        "max_experts": 4,
+        "rank": 16,
+        "alpha": 32.0,
+        "lora_scale": 2.0,
+        "routing": "oracle",
+        "top_k": 1,
+        "router_warmup": 0,
+        "aux_alpha": 0.0,
+        "capacity_factor": None,
+        "replay_routing": "label",
+        "replay_ratio": 0.25,
+        "lr": 3e-4,
+        "weight_decay": 0.01,
+        "grad_clip": 1.0,
+        "betas": (0.9, 0.95),
+        "reset_optimizer": True,
+    },
+    "B1": {
+        "kind": "single_r64",
+        "n_experts": 1,
+        "max_experts": 1,
+        "rank": 64,
+        "alpha": 128.0,
+        "lora_scale": 2.0,
+        "routing": "learned",
+        "top_k": 1,
+        "router_warmup": 0,
+        "aux_alpha": 0.0,
+        "capacity_factor": None,
+        "replay_routing": "label",
+        "replay_ratio": 0.25,
+        "lr": 3e-4,
+        "weight_decay": 0.01,
+        "grad_clip": 1.0,
+        "betas": (0.9, 0.95),
+        "reset_optimizer": True,
+    },
+    "B2": {
+        "kind": "learned_top1_k4",
+        "n_experts": 4,
+        "max_experts": 4,
+        "rank": 16,
+        "alpha": 32.0,
+        "lora_scale": 2.0,
+        "routing": "learned",
+        "top_k": 1,
+        "router_warmup": 100,
+        "aux_alpha": 0.01,
+        "capacity_factor": 1.25,
+        "replay_routing": "free",
+        "replay_ratio": 0.25,
+        "lr": 3e-4,
+        "weight_decay": 0.01,
+        "grad_clip": 1.0,
+        "betas": (0.9, 0.95),
+        "reset_optimizer": True,
+    },
+    "B3": {
+        "kind": "spawn_sleep_moe",
+        "n_experts": 1,
+        "max_experts": 4,
+        "rank": 16,
+        "alpha": 32.0,
+        "lora_scale": 2.0,
+        "routing": "learned",
+        "top_k": 1,
+        "router_warmup": 50,
+        "aux_alpha": 0.01,
+        "capacity_factor": 1.25,
+        "replay_routing": "free",
+        "replay_ratio": 0.25,
+        "lr": 3e-4,
+        "weight_decay": 0.01,
+        "grad_clip": 1.0,
+        "betas": (0.9, 0.95),
+        "reset_optimizer": True,
+        "spawn": {
+            "delta_bpb": 0.25,
+            "min_consecutive": 4,
+            "max_experts": 4,
+            "symmetry_noise": 0.02,
+            "ema_beta": 0.9,
+            "cooldown_docs": 16,
+        },
+        "sleep": {
+            "min_trust_tier": "T2",
+            "promote_delta_bpb": 0.01,
+            "regression_tol_bpb": 0.0,
+            "max_promotions": 1,
+            "max_rollbacks": 1,
+            "max_candidates": 4,
+            "max_gate_bytes": 360_000,
+        },
+    },
+}
+
+
+def expert_param_count(
+    *,
+    d_model: int,
+    d_ff: int,
+    n_layers: int,
+    rank: int,
+    n_experts: int = 1,
+) -> int:
+    """LoRA parameters for ``n_experts`` rank-``rank`` experts on all targets."""
+    shapes = lora_mod._shapes(int(d_model), int(d_ff), int(rank))
+    per_expert = sum(
+        shapes[f"{target}_A"][0] * shapes[f"{target}_A"][1]
+        + shapes[f"{target}_B"][0] * shapes[f"{target}_B"][1]
+        for target in lora_mod.LORA_TARGETS
+    ) * int(n_layers)
+    return int(per_expert) * int(n_experts)
+
+
+def router_param_count(d_model: int, n_experts: int) -> int:
+    """Linear router parameters ``d_model * K + K``."""
+    return int(d_model) * int(n_experts) + int(n_experts)
+
+
+def expected_param_counts(
+    arm: str, substrate: Mapping[str, Any] = cl_train.BASE_SUBSTRATE
+) -> dict[str, int | None]:
+    """Pre-registered parameter arithmetic for one arm on a substrate."""
+    arm = str(arm).upper()
+    hp = ARM_HYPERPARAMS[arm]
+    d_model = int(substrate["d_model"])
+    d_ff = int(substrate["d_ff"])
+    n_layers = int(substrate["n_layers"])
+    allocated = int(hp["max_experts"])
+    rank = int(hp["rank"])
+    expert_all = expert_param_count(
+        d_model=d_model, d_ff=d_ff, n_layers=n_layers, rank=rank,
+        n_experts=allocated,
+    )
+    router = router_param_count(d_model, allocated)
+    active_initial = expert_param_count(
+        d_model=d_model, d_ff=d_ff, n_layers=n_layers, rank=rank,
+        n_experts=int(hp["n_experts"]),
+    )
+    trainable = active_initial + (router if allocated > 1 else 0)
+    return {
+        "expert_allocated": expert_all,
+        "expert_active_initial": active_initial,
+        "router": router if allocated > 1 else 0,
+        "trainable_initial": trainable,
+        "expert_per_unit": expert_param_count(
+            d_model=d_model, d_ff=d_ff, n_layers=n_layers, rank=rank, n_experts=1
+        ),
+    }
+
+
+def assert_param_contract() -> dict[str, dict[str, int | None]]:
+    """Assert the B0/B1/B2/B3 arithmetic, including B1 = 4 x A3 and K x r16.
+
+    Raises AssertionError on any drift.  Returns the table for the artefact.
+    """
+    table = {arm: expected_param_counts(arm) for arm in ARMS}
+    r16 = table["B0"]["expert_per_unit"]
+    assert r16 == A3_ADAPTER_PARAMS, (r16, A3_ADAPTER_PARAMS)
+    assert table["B0"]["expert_allocated"] == 4 * r16
+    assert table["B2"]["expert_allocated"] == 4 * r16
+    assert table["B1"]["expert_allocated"] == B1_R64_PARAMS == 4 * r16
+    assert table["B1"]["trainable_initial"] == B1_R64_PARAMS
+    assert table["B0"]["trainable_initial"] == 4 * r16 + 2_564
+    assert table["B2"]["trainable_initial"] == 4 * r16 + 2_564
+    assert table["B3"]["expert_active_initial"] == r16
+    assert table["B3"]["expert_allocated"] == 4 * r16
+    return table
+
+
+def build_arm_stack(
+    model,
+    arm: str,
+    *,
+    seed: int = 0,
+    top_k: int | None = None,
+    slot_count: int | None = None,
+    max_experts: int | None = None,
+) -> experts_mod.ExpertStack:
+    """Attach the arm's Adapter-MoE stack (base frozen, experts + router trainable)."""
+    arm = str(arm).upper()
+    if arm not in ARMS:
+        raise ValueError(f"unknown arm {arm!r}; expected one of {ARMS}")
+    hp = ARM_HYPERPARAMS[arm]
+    allocated = int(max_experts or hp["max_experts"])
+    if allocated < int(hp["n_experts"]):
+        raise ValueError(
+            f"max_experts {allocated} < arm's initial experts {hp['n_experts']}"
+        )
+    config = experts_mod.ExpertConfig(
+        n_experts=int(hp["n_experts"]),
+        max_experts=allocated,
+        rank=int(hp["rank"]),
+        alpha=float(hp["alpha"]),
+        top_k=int(top_k if top_k is not None else hp["top_k"]),
+        routing=str(hp["routing"]),
+        warmup_steps=int(hp["router_warmup"]),
+        aux_alpha=float(hp["aux_alpha"]),
+        capacity_factor=hp["capacity_factor"],
+        slot_count=slot_count,
+        seed=int(seed),
+    )
+    stack = experts_mod.attach_adapter_moe(model, config)
+    if slot_count is not None and int(slot_count) < stack.n_experts:
+        stack.enable_slot_mode(int(slot_count))
+    return stack
+
+
+def build_moe_optimizer(
+    stack: experts_mod.ExpertStack,
+    arm: str,
+    *,
+    lr: float | None = None,
+    weight_decay: float | None = None,
+    betas: tuple[float, float] | None = None,
+    clip: float | None = None,
+):
+    """Fresh AdamW over experts + router (``reset_optimizer=True``)."""
+    torch = pretrain.torch
+    if torch is None:
+        raise RuntimeError("needs torch; set TMT_TORCH_SITE")
+    arm = str(arm).upper()
+    hp = ARM_HYPERPARAMS[arm]
+    params = [p for p in stack.expert_parameters() if p.requires_grad]
+    if stack.n_experts > 1:
+        params += [p for p in stack.router_parameters() if p.requires_grad]
+    if not params:
+        raise ValueError(f"no trainable parameters for arm {arm}")
+    lr_value = float(hp["lr"] if lr is None else lr)
+    wd_value = float(hp["weight_decay"] if weight_decay is None else weight_decay)
+    betas_value = tuple(hp["betas"] if betas is None else betas)
+    clip_value = float(hp["grad_clip"] if clip is None else clip)
+    optimizer = torch.optim.AdamW(
+        params, lr=lr_value, weight_decay=wd_value, betas=betas_value
+    )
+    if optimizer.state:
+        raise RuntimeError("fresh optimizer unexpectedly carries state")
+    report = {
+        "trainable": True,
+        "optimizer": f"moe_adamw_{arm.lower()}",
+        "reset_optimizer": True,
+        "fresh_optimizer": True,
+        "phase3_optimizer_loaded": False,
+        "state_entries_before_step": 0,
+        "moments_zero": True,
+        "param_count": len(params),
+        "param_elements": int(sum(p.numel() for p in params)),
+        "lr": lr_value,
+        "weight_decay": wd_value,
+        "grad_clip": clip_value,
+        "betas": [float(betas_value[0]), float(betas_value[1])],
+    }
+    return optimizer, report
+
+
+__all__ = [
+    "A3_ADAPTER_PARAMS",
+    "ARMS",
+    "ARM_HYPERPARAMS",
+    "B1_R64_PARAMS",
+    "EFFECTIVE_BATCH_TOKENS",
+    "MATCHED_STEPS",
+    "MATCHED_TOKENS",
+    "STEPS_PER_TASK",
+    "assert_param_contract",
+    "build_arm_stack",
+    "build_moe_optimizer",
+    "expected_param_counts",
+    "expert_param_count",
+    "router_param_count",
+]

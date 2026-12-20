@@ -1,6 +1,6 @@
 # Phase 4b adapter-MoE design draft (read-only)
 
-Status: DRAFT - no runs, no code, no commits. Date 2026-12-20.
+Status: DRAFT - design only; no Phase 4b training runs yet (0 CU spent in 4b), no 4b code, no commits. Phase 4a is complete and its audited numbers (max-eval-bytes 120,000 B) are folded in below; every Phase 4b compute figure is an estimate. Date 2026-12-20.
 Base: the Phase 4a LoRA hotswap contract (`src/tmt3/cl/lora.py`, worktree
 `wip/phase4-cl` @ `141d671`) on the immutable Phase 3 substrate
 `phase3-window-final-step061035` (sha `3003b015...`, 595,332,396 B).
@@ -19,7 +19,7 @@ Base: the Phase 4a LoRA hotswap contract (`src/tmt3/cl/lora.py`, worktree
 ## 1. Motivation
 
 - Phase 4a trained one adapter (A3) on the frozen base. It forgot less than
-  full-weight training at equal-or-better acquisition (numbers in section 3),
+  full-weight training at equal-or-better acquisition (numbers in section 2),
   so adapters are a credible CL unit on this substrate.
 - One adapter must share its rank budget across every task. A mixture of K
   adapters gives each task (or document cluster) its own expert while the base
@@ -31,7 +31,46 @@ Base: the Phase 4a LoRA hotswap contract (`src/tmt3/cl/lora.py`, worktree
   recompiles on expert swap - the property a naive "swap the nn.Module" design
   would lose (new parameter objects force retracing).
 
-## 2. Architecture sketch
+## 2. Grounding: Phase 4a audited numbers (max-eval-bytes 120,000 B)
+
+All bpb on the primary teacher-forced CE ruler. A0 is the frozen base on rima; trained arms are T4, seed 0 unless noted. Positive deltas = worse than T0 (forgetting); `-` = not in the audited set.
+
+A0 floor (frozen base, rima):
+
+| Probe | A0 bpb | SE |
+| --- | --- | --- |
+| T1_eval | 1.97939 | - |
+| T2_eval | 1.62354 | - |
+| T3_eval | 1.71447 | - |
+| fw_retain_eval | 1.38686 | 0.0416 |
+| eval/ | 1.29419 | 0.0075 |
+| eval_shift/ | 1.31275 | 0.0139 |
+| synth_fact_eval | 6.80486 | - |
+
+Trained arms (T4, seed 0; seed 1 in parentheses where replicated):
+
+| Arm | BWT s0 (s1) | fw_retain Δ | eval/ Δ | eval_shift/ Δ | T1 after T2 | T1 after T3 | T2 after T3 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A1 full AdamW, no replay | +0.2418 | +0.2251 | +0.1913 | +0.1796 | +0.4114 | +0.4300 | +0.2953 |
+| A2 full AdamW + 25% replay | +0.1013 (+0.0901) | +0.0229 | -0.0092 | -0.0042 | - | +0.2171 | +0.0867 |
+| A3 LoRA r16 + 25% replay | +0.1270 (+0.1201) | +0.0113 | -0.0135 | -0.0095 | +0.3381 | +0.2679 | +0.1130 |
+
+Acquisition (ACQUIRE = bpb after task i - bpb at T0; negative = learned):
+
+| Arm | ACQUIRE T1 / T2 / T3 |
+| --- | --- |
+| A1 | -0.811 / -0.171 / -0.264 |
+| A2 | -0.808 / -0.207 / -0.271 |
+| A3 | -0.696 / -0.207 / -0.240 |
+
+- **A3 footprint**: 2,088,960 adapter params; 25,997,538 B adapter checkpoint vs 593,226,978 B full.
+- **A4 caveat**: A4 (retrieval-only) ran at 80,003 B - the CE ruler's minimum slice - not 120,000 B. That is a slice mismatch vs the arms above: its numbers are NOT directly comparable and carry that caveat wherever quoted.
+- **A3 serving cost**: unmerged LoRA-hook serving on rima measured 67.5 tok/s, peak 272.7 MiB allocated / 284.0 MiB reserved. Merged serving is expected to recover ~135-146 tok/s (estimate; the merge removes the hook overhead).
+- **A3 shape**: keeps the base best (fw_retain/eval/eval_shift deltas all better than A2) but retains T1 worse than A2 (T1 after T3 +0.268 s0 / +0.255 s1 vs +0.217 / +0.191), because T1/T2/T3 share one r16 adapter and prior-replay is 0.
+
+**Why MoE**: the observed failure is a rank collision, not a raw capacity shortage - one r16 adapter must serve three tasks and the T1 expert state is overwritten by T2/T3. Separate routed experts give each task its own r16 (no collision), while replay routed to the owning expert keeps old tasks refreshed. The 4a numbers also set the bar: MoE must beat the single A3 adapter under the same ruler, and B1 (section C) tests whether it is anything more than 4x rank.
+
+## 3. Architecture sketch
 
 - **Base**: frozen Phase 3 window model (49.36M params, 188.3 MiB fp32,
   `requires_grad=False` via `attach_lora`). Only router + experts train.
@@ -47,54 +86,199 @@ Base: the Phase 4a LoRA hotswap contract (`src/tmt3/cl/lora.py`, worktree
   the Phase 4a budget (phase4-cl-design-draft.md section b).
 - **Router**: linear map from the last hidden state `h_t` (d_model 640) to K
   logits, or from a pooled document vector. Cost 640xK + K params (K=4: 2,564;
-  K=8: 5,128) - negligible. Top-1 softmax is the first arm; top-2 an ablation.
-- **Compile-safe combine**: the hook must not branch on routing in Python.
-  Two formulations to test:
-  - (a) *resident stack*: all K experts in fixed tensors shaped `(K, ...)` per
-    target; compute the K deltas, gather top-k with tensor indexing, weight by
-    gate probs. No hotswap inside the training loop.
-  - (b) *slot hotswap*: S < K adapter slots resident; between documents
-    hotswap_ the needed experts into slots from host RAM. Per-document routing
-    bounds the swap count; per-token routing would thrash.
+  K=8: 5,128) - negligible. **Locked: top-1 softmax**; top-2 is a flag-gated
+  ablation, never the default. Per-token routing in the resident path; pooled
+  per-document routing where the decision must be made once per document
+  (slot hotswap, replay).
+- **K**: **locked K=4 = 1 shared expert + 3 domain experts** for B0-B3; spawn
+  may grow the active count to max_K=8 (section A).
+- **Compile-safe combine**: **locked resident stack** - all K experts in fixed
+  `(K, ...)` tensors per target; compute the K deltas, gather with tensor
+  indexing, weight by gate probs. No Python branch on routing values inside the
+  compiled loop. **Slot hotswap (S < K)** remains the documented path when K
+  exceeds resident memory (larger K, rima): S slots resident, per-document
+  `hotswap_()` from host RAM; per-document routing bounds the swap count,
+  per-token routing would thrash.
 - **Allocation**: every expert A/B and the router are allocated once at attach
   time with the Phase 4a shapes/dtypes. `hotswap_` is all-or-nothing: it
   validates the full key set and every shape before mutating anything.
 
-## 3. Training plan sketch
+Locked defaults (2026-12-20): top-1 first (top-2 ablation only); resident stack
+for training, slot hotswap for larger K / rima; K=4 = 1 shared + 3 domain;
+aux alpha 0.01; capacity factor 1.25; replay routing label-routed for B0, free
+for B2.
+
+## 4. Training plan sketch
 
 - **Streams**: same Phase 4a task order T1->T2->T3, same document-disjoint
   corpus, 25% `fw_replay` mix and the fixed 10% `synth_train` component
   (run_phase4_cl.py docstring), so A1-A3 comparisons stay like-for-like.
-- **Router warmup**: first W steps route uniformly (or with a task-label
-  prior) while experts differentiate, then anneal to learned routing. Avoids
-  locking onto noise before there is any expert signal.
+- **Router warmup**: first W steps route with the task-label prior (shared
+  expert always on + the task's domain expert) while experts differentiate,
+  then anneal linearly to learned top-1. The mechanism is locked; W is pinned
+  in the pre-reg payload (proposal: W = 180 steps = 10% of the arm, anneal over
+  the next 180).
 - **Load balance**: Switch-style auxiliary loss `L_aux = alpha * K * sum_i
-  f_i * P_i` (f_i = routed token fraction, P_i = mean gate prob), alpha ~0.01.
-  Capacity factor ~1.25 with token dropping, or dropless with a capped max;
-  log dropped-token rate per expert either way.
-- **Replay**: replay documents carry their source task label. Draft option:
-  route replay to the expert that owns that task (supervised on replay only)
-  so old knowledge is refreshed where it lives; the alternative is free
-  routing, measured against it.
-- **Evidence for adapter+replay** (T4, seed 0; seed 1 in parentheses):
+  f_i * P_i` (f_i = routed token fraction, P_i = mean gate prob), **alpha = 0.01
+  locked**, **capacity factor 1.25** with token dropping; dropless with a capped
+  max is the ablation. Log dropped-token rate and per-expert f_i/P_i always.
+- **Replay routing**: a pinned switch, never silently changed - **label-routed**
+  sends replay to the expert that owns its source task (default for B0 oracle),
+  **free** lets the router decide (default for B2). Both are logged per arm.
 
-| Arm | BWT (positive = forgetting) | ACQUIRE T1 / T2 / T3 |
+## A. Surprise-gated clone/spawn trigger
+
+Spawn only at a block boundary (task boundary or fixed episode block), never
+mid-block, and only during sleep (section B); wake never changes the active
+expert set. All max_K slots are allocated at attach time and inactive experts
+are masked, so spawning flips a mask/gate, never a tensor shape - no
+`torch.compile` retrace.
+
+Birth rule, exact:
+1. Score block b teacher-forced under each active expert e (shared expert on,
+   b routed to e alone) on a bounded held-out slice (20,000 B, the CE ruler
+   slice size).
+2. `surprise_e = bpb_e(b) - ref_e`, where `ref_e` is expert e's running mean
+   bpb on the verified tokens it owns (EWMA, default half-life one task).
+3. Spawn iff `min_e surprise_e > delta_bpb` **and** active K < max_K. The min
+   is exactly "exceeds ALL active experts by the margin": even the
+   least-surprised expert is surprised by more than delta_bpb.
+
+Margin calibration (Phase 4a, 120,000 B):
+- 2 x the noisiest audited SE = 2 x 0.0416 = 0.083 (fw_retain; eval 0.0075,
+  eval_shift 0.0139).
+- Smallest observed real arm separation on T1 retain: A3 vs A2 = 0.051 (s0),
+  0.064 (s1).
+- Smallest A0 cross-task gap: T2 -> T3 = 0.091 (1.71447 - 1.62354); T1 -> T3
+  0.265; T1 -> T2 0.356.
+- **Locked default delta_bpb = 0.08**, calibration band 0.05-0.10. Below 0.05
+  it spawns on noise (~1.2 x the largest SE); above 0.10 a new task at the
+  T2->T3 A0 distance (0.091) would not trigger. The band is pre-registered;
+  0.08 is the default.
+
+Parent choice:
+- Primary: closest expert by block CE, `argmin_e bpb_e(b)`.
+- Diagnostic / tie-break: cosine between the pooled mean hidden state on b and
+  each expert's pooled centroid.
+- If the best expert is within delta_bpb/2 of the shared expert, there is no
+  clear parent -> use fresh init instead.
+
+Clone vs fresh init:
+- Default: clone the closest expert - copy its A/B into the new slot.
+- Fresh init (no clear parent): copy the shared adapter if one exists, else
+  A ~ U(-1/sqrt(fan_in), 1/sqrt(fan_in)) with B = 0 (zero delta at birth, the
+  lora.py init).
+- Either way, **symmetry breaking is mandatory**: perturb B with small seeded
+  noise (new seed = f(step, expert id)), give the new router row a positive
+  bias for warmup traffic, and start fresh Adam moments. Without it the clone
+  and parent are identical functions, the router gets no gradient signal, and
+  aux loss splits traffic arbitrarily.
+
+max_K:
+- max_K = 8 on this substrate (architecture table; memory in section 7). At
+  K == max_K a spawn is suppressed and logged; only a merge/prune in the same
+  sleep cycle can free a slot.
+
+Utility-based merge/prune (sleep only):
+- Per expert track usage f_i, mean gate prob P_i, and utility = CE improvement
+  on the verified blocks it owns + CE improvement on replay when removed.
+- Prune if f_i ~ 0 over a full cycle, or utility <= 0 (removal costs less than
+  the ruler SE).
+- Merge two experts if their delta cosine is high AND the merged expert's CE
+  <= both parents' CE + SE; keep the higher-utility parent (or average the
+  deltas).
+- Never prune the only expert owning a prior task's replay without the BWT
+  check in the section B promotion gate.
+
+## B. Offline sleep-consolidation & trust-tier verifier gate
+
+Strict wake/sleep split:
+- **Wake** = read-only serving + append-only episodic slot store. No optimizer
+  step and no weight write; routing and slot hotswap are allowed, training is
+  not. Each episode is appended as (tokens, task label, trust_tier, verifier
+  record, expert routing, timestamp). Append-only means corrections are new
+  records referencing the old id, never edits.
+- **trust_tier** is assigned at write time by the verifier gate and frozen:
+  - `verified`: a deterministic verifier accepted the episode - exact match on
+    known gold, unit-test exit code, tool return code, schema check. No learned
+    judge and no model self-grading.
+  - `quarantined`: everything else, including unverified free-form generation
+    and anything the verifier rejected. Kept for audit; never trained on.
+- **Sleep** = candidate training at a boundary (after T1, T2, T3). Sleep
+  trains candidate adapters ONLY on verified episodic replay + deterministic
+  verifiable synthetic tasks (synth_train cards with gold answers). **No
+  unverified free-form dreaming**: self-generated text is quarantined unless a
+  deterministic verifier accepts it (then it is verified). Sleep is bounded
+  (proposal: 300 steps per boundary, 900 total for B3) and runs on T4 or rima
+  CPU.
+
+Promotion gates (candidate vs incumbent, 120,000 B ruler, seed 0):
+
+| Gate | Threshold | Basis |
 | --- | --- | --- |
-| A1 full AdamW, no replay | +0.242 | -0.811 / -0.171 / -0.264 |
-| A2 full AdamW + 25% replay | +0.101 (+0.090 s1) | -0.808 / -0.207 / -0.271 |
-| A3 LoRA r16 + 25% replay | +0.127 (+0.120 s1) | -0.696 / -0.207 / -0.240 |
+| target ACQUIRE improvement | >= +0.02 bpb (min_gain_bpb) | 2.7 x eval SE 0.0075; 1.4 x eval_shift SE |
+| fw_retain regression | <= +0.08 | ~2 x SE 0.0416 |
+| eval/ regression | <= +0.015 | 2 x SE 0.0075 |
+| eval_shift/ regression | <= +0.03 | ~2 x SE 0.0139 |
+| prior-task BWT regression | <= +0.05 | above the A2/A3 seed spread (<=0.011), well below the A1-A2 BWT gap (0.14) |
 
-  A3 forgets less than A1 (+0.127 vs +0.242) though it acquires T1 less
-  (-0.696 vs -0.811), with T2/T3 at least as good. That is the case for
-  adapters as experts; MoE has to beat the single A3 adapter to be worth it.
+- All gates must pass; any failure = reject (candidate discarded, incumbent
+  keeps serving).
+- Rollback: every promoted candidate is snapshotted; if a later check puts it
+  outside a cap it is restored by parameter copy (the hotswap contract - no
+  retraining).
+- The same gate is what bounds "dreaming": unverified data can never enter the
+  verified set, so it can never enter a promoted adapter.
 
-## 4. Proved vs open
+## C. First arms B0-B3: pre-reg config, CU/time
+
+Common config (every arm): fork from `phase3-window-final-step061035`, seed 0,
+T1->T2->T3, 1,800 steps = 14,745,600 tokens, b8 x 1024 on T4 / b4 x accum 2 on
+rima, `reset_optimizer=True`, 25% `fw_replay` + 10% `synth_train` (task 0.65),
+max-eval-bytes 120,000, eval points T0/after_T1/after_T2/after_T3, same data
+manifest and order as Phase 4a.
+
+| Arm | Routing | Experts / trainable | Replay routing | Question it answers |
+| --- | --- | --- | --- | --- |
+| B0 oracle_k4 | oracle (task label) | K=4 (1 shared + 3 domain), 8,355,840 adapter params | label-routed | routing ceiling: how good is MoE with perfect routing? |
+| B1 single_r64 | n/a | one r64 adapter = 8,355,840 params (4x A3) | n/a | capacity control: is MoE more than 4x rank? |
+| B2 learned_top1_k4 | learned top-1 + warmup + aux 0.01 | K=4, 8,355,840 | free | does a learned router recover B0? |
+| B3 spawn_sleep_moe | learned + surprise spawn | starts 1 shared expert, spawns across T1->T2->T3 | free | does spawn+sleep beat fixed K? |
+
+B3 runs one sleep cycle per boundary with the section B gates; B0-B2 are fixed
+K=4 with no spawn and no sleep (so no merge/prune either).
+
+CU/time (estimates, not measurements - no 4b run exists):
+- Phase 4a anchor: ~26 min and ~0.57 CU per arm at 1.32 CU/h.
+- MoE gather + router overhead (the resident stack computes all K deltas), B1's
+  r64 (4x A3 adapter FLOPs, no router), B3's ~900 sleep steps -> ~30-40 min =
+  ~0.7-0.9 CU per arm.
+
+| Scope | Est. CU |
+| --- | --- |
+| seed 0, 4 arms | 2.8-3.6 |
+| seed 0+1, 8 arm-runs | 5.6-7.2 |
+
+Budget (balance 43.52 CU; abort at 41.0; hard floor 40.0):
+- Headroom today: 2.52 CU to abort, 3.52 CU to floor.
+- Full seed-0 pilot (2.8-3.6 CU) does NOT fit even at the low estimate:
+  43.52 - 2.8 = 40.72 < 41.0 abort (high estimate 39.92 < 40.0 floor).
+- 3 arms (2.1-2.7 CU): only the low estimate fits (ends 41.42 > 41.0); the high
+  estimate ends at 40.82, below abort.
+- 2 arms B0+B2 (1.4-1.8 CU): fits (ends 42.12-41.72 > 41.0).
+- Dec 24's +50 CU deposit -> ~93.5 CU: the full seed-0+1 pilot ends at
+  ~86.3-87.9 CU, comfortably above abort and floor.
+- **Verdict from the numbers**: wait for the Dec 24 deposit unless a 2-arm
+  B0+B2 pilot is worth 1.4-1.8 CU now. The 4-arm pilot is not affordable today
+  under the 41.0 abort rule.
+
+## 5. Proved vs open
 
 Proved (Phase 4a, T4):
 - Hotswap is compile-safe in the verified configuration: output changes,
   `data_ptr` unchanged, parameter set unchanged, no recompile (60.7 s <= 240 s).
 - Adapter-only training with replay retains better than full-weight training
-  without replay (table above).
+  without replay (section 2).
 - Adapter checkpoints are ~23x smaller (25,997,538 B vs 593,226,978 B).
 - The ACQUIRE/RETAIN/BWT ruler and artifact schema work on adapter arms.
 
@@ -102,18 +286,21 @@ Open (no evidence yet - do not assume):
 - **Router quality**: whether a hidden-state router separates tasks at all on
   this substrate; routing is only as good as its signal.
 - **Expert collapse**: with 3 tasks and K=4-8 some experts may see few tokens;
-  needs f_i/P_i logging and a dead-expert metric.
+  needs f_i/P_i logging and a dead-expert metric (mechanism specified in
+  section A, unmeasured).
 - **Memory at K experts on rima**: the 32 MiB/expert figure is arithmetic,
   not a measurement, and materialising K deltas may cost more activations
-  than one adapter.
+  than one adapter. Slot hotswap is the documented fallback.
 - **Whether MoE beats a single A3 adapter** under the same ruler
-  (ACQUIRE/RETAIN/BWT), same data order, seeds 0/1.
-- **Routing under torch.compile**: data-dependent gather is the graph-break
-  risk; a static-shape formulation is required, not yet written.
-- **Hotswap inside a compiled training loop**: 4a verified swap and compile
-  separately on T4, not per-document swap during training.
+  (ACQUIRE/RETAIN/BWT), same data order, seeds 0/1. B1 is the capacity control.
+- **Routing under torch.compile**: the locked formulation is the resident
+  `(K, ...)` stack with tensor-indexed gather (section 3); not yet written.
+- **Hotswap inside a compiled training loop**: not needed in the resident
+  path; slot hotswap is per-document and only for K beyond resident memory
+  (4a verified swap and compile separately on T4, not per-document swap during
+  training).
 
-## 5. Non-goals
+## 6. Non-goals
 
 - No change to the Phase 3 base, its tag or checkpoint; the base stays frozen.
 - No new CUDA/Triton kernels - this is Python/torch-level routing.
@@ -125,17 +312,22 @@ Open (no evidence yet - do not assume):
   and never touches `refs/latest.json`; a 4b namespace and guard decision
   must come first.
 
-## 6. Risks / decisions needed
+## 7. Risks and open decisions
 
 - **Memory**: K=8, all experts trainable, B8 is near the rima cap by
   arithmetic (~3,380 of 4,034 MiB); B4 is the safe default. Measure before
   trusting.
 - **Router collapse / shortcut**: label-routed replay can teach the router
-  task identity instead of content. Compare against free routing.
+  task identity instead of content. The locked switch (label for B0, free for
+  B2) is the controlled comparison.
+- **Spawn on noise**: delta_bpb is calibrated to 2 x the largest audited SE,
+  but per-task probe SEs are not all audited yet - re-lock delta_bpb after B0.
+- **Sleep leakage**: the verifier gate is only as good as the verifier; a
+  verifier bug admits bad data. Tier corrections are append-only records and
+  every promoted adapter is rollback-able.
 - **Confounded BWT**: acquisition differs between arms, so always quote the
   ACQUIRE and BWT pair together.
 - **Data**: reuse the Phase 4a contamination gate and corpus unless a new
   domain stream is chosen.
-- **Decisions needed**: top-1 or top-2 first; resident stack or slot
-  hotswap; per-task experts (3 + shared) or free K; whether replay is routed
-  by label.
+- **Still open (not locked)**: max_K (8 proposed), warmup W, sleep step budget,
+  and the 4b upload namespace - all pre-reg fields, to be pinned before any run.
