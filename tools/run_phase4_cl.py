@@ -100,7 +100,6 @@ class Phase4Config:
     compile: bool = False
     batch_size: int = 4
     grad_accum: int = 2
-    mx150_kernels: bool = False
     steps_per_task: int = DEFAULT_STEPS_PER_TASK
     max_steps: int | None = None
     replay_ratio: float | None = None
@@ -266,7 +265,6 @@ class Phase4Config:
                 "torch_compile": bool(self.compile),
                 "mode": "default" if self.compile else None,
             },
-            "mx150_kernels": bool(self.mx150_kernels),
             "substrate": substrate,
             "batch_size": int(self.batch_size),
             "grad_accum": int(self.grad_accum),
@@ -305,13 +303,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--compile", action="store_true", dest="compile")
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--grad-accum", type=int, default=2)
-    p.add_argument(
-        "--mx150-kernels",
-        "--backend-kernels",
-        dest="mx150_kernels",
-        action="store_true",
-        help="opt in to the gated MX150 CUDA kernels (TMT_MX150_KERNELS=1)",
-    )
     p.add_argument("--steps", type=int, default=None, help="alias for --steps-per-task")
     p.add_argument("--steps-per-task", type=int, default=None)
     p.add_argument("--max-steps", type=int, default=None)
@@ -368,7 +359,6 @@ def config_from_args(args, parser: argparse.ArgumentParser) -> Phase4Config:
         compile=bool(args.compile),
         batch_size=args.batch_size,
         grad_accum=args.grad_accum,
-        mx150_kernels=bool(args.mx150_kernels),
         steps_per_task=steps_per_task,
         max_steps=args.max_steps,
         replay_ratio=args.replay_ratio,
@@ -603,7 +593,6 @@ def prereg_payload(
             "torch_compile": bool(cfg.compile),
             "mode": "default" if cfg.compile else None,
         },
-        "mx150_kernels": bool(cfg.mx150_kernels),
         "device": cfg.device,
         "precision": cfg.precision,
         "seed": int(cfg.seed),
@@ -647,7 +636,6 @@ def dry_run(cfg: Phase4Config) -> dict[str, Any]:
             "compile_mode": "default" if cfg.compile else None,
             "device": cfg.device,
             "precision": cfg.precision,
-            "mx150_kernels": bool(cfg.mx150_kernels),
         },
     }
 
@@ -669,8 +657,7 @@ def format_dry_run(result: Mapping[str, Any], *, hash_only: bool = False,
         f"replay_ratio {result['resolved']['replay_ratio']} "
         f"prior_replay_ratio {result['resolved']['prior_replay_ratio']} "
         f"synth_train_mix {result['resolved']['synth_train_mix']}",
-        f"compile {result['resolved']['compile']['torch_compile']} "
-        f"mx150_kernels {result['resolved']['mx150_kernels']}",
+        f"compile {result['resolved']['compile']['torch_compile']}",
         f"tiny_model {result['resolved']['tiny_model']} "
         f"eval_only {result['resolved']['eval_only']}",
         f"max_eval_bytes {result['resolved']['max_eval_bytes']}",
@@ -1199,8 +1186,6 @@ def evaluate_stage(
 # ---------------------------------------------------------------------------
 def run_phase4(cfg: Phase4Config) -> dict[str, Any]:
     cfg.validate()
-    if cfg.mx150_kernels:
-        os.environ["TMT_MX150_KERNELS"] = "1"
     started_at = time.perf_counter()
     device = _resolve_device(cfg.device)
     corpus = cl_data.load_corpus(cfg.data_dir_path, verify_disjoint=True)
@@ -1733,7 +1718,6 @@ def _assemble_artifact(
                 "precision": cfg.precision,
                 "torch_compile": bool(cfg.compile),
                 "compile_mode": "default" if cfg.compile else None,
-                "mx150_kernels": bool(cfg.mx150_kernels),
                 "tiny_model": bool(cfg.is_tiny),
                 "eval_only": bool(cfg.eval_only),
             },

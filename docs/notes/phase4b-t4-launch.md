@@ -10,7 +10,7 @@ Staged files:
 - `tools/phase4b_t4_run.sh` - single-command T4 driver (preflight, then B0 -> B1
   -> B2 -> B3 seed 0, one log per arm, `ALL_DONE` only if every arm exits 0).
 - `tools/phase4b_t4_preflight.py` - resident-stack `torch.compile(fullgraph=True)`
-  forward+backward check plus the Pascal-kernel gate.
+  forward+backward check plus the window fast-path check.
 - `results/phase4b/prereg_<ARM>.json` - dry-run pre-registration payloads
   (gitignored; `results/phase4b/prereg_hashes.txt` records both runs per arm).
 

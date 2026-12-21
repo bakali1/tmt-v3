@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Phase 4b T4 preflight: resident-stack torch.compile + Pascal-kernel gate.
+"""Phase 4b T4 preflight: resident-stack torch.compile + window fast-path check.
 
 Run this FIRST on a T4 session, before ``tools/phase4b_t4_run.sh``:
 
@@ -7,9 +7,11 @@ Run this FIRST on a T4 session, before ``tools/phase4b_t4_run.sh``:
         python tools/phase4b_t4_preflight.py --device cuda
 
 It builds the B0 K=4 resident-stack Adapter-MoE on the locked Phase 3
-substrate, asserts the Pascal (MX150 / sm_61) kernel gate stays OFF even when
-``TMT_MX150_KERNELS=1`` is forced - a T4 is sm_75, so FP16-AMP + torch.compile
-must never select those kernels - compiles one forward+backward step with
+substrate, verifies the unified window-attention fast-path API (CUDA/Triton
+availability, the bound Triton symbols and the dtype/capability selectors for
+this device) - FP32 uses the efficient-window path and FP16-AMP on sm_75+
+uses the fused/native path when Triton is available, while CPU runs the
+pure-PyTorch fallback - compiles one forward+backward step with
 ``torch.compile(fullgraph=True)`` and prints one compact JSON verdict.
 
 Local CPU check on the tiny substrate (no GPU needed):
@@ -40,7 +42,7 @@ from tmt3.core import window_attn  # noqa: E402
 from tmt3.moe import arms as moe_arms  # noqa: E402
 from tmt3.train import pretrain  # noqa: E402
 
-SCHEMA = "tmt3.phase4b.t4_preflight.v1"
+SCHEMA = "tmt3.phase4b.t4_preflight.v2"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -67,35 +69,75 @@ def _resolve_device(torch, requested: str):
     return torch.device(requested)
 
 
-def _kernel_gate(torch, device) -> tuple[bool, dict[str, bool]]:
-    """The Pascal kernel gate must be OFF on this device, even when forced.
+def _fast_path_checks(torch, device) -> tuple[bool, dict[str, bool]]:
+    """Verify the unified window-attention fast-path API for this device.
 
-    ``TMT_MX150_KERNELS=1`` is set for the probe so the check is meaningful:
-    on a T4 (sm_75) the gate must still refuse FP32, FP16-AMP and autocast.
+    The old Pascal-only opt-in gate was removed when main unified the MX150
+    FP32 and T4 FP16-AMP optimization chains. Probe the live ``window_attn`` /
+    ``_triton_window_attn`` symbols the forward pass guards on: on CUDA the
+    Triton fast path must be bound and the dtype/capability selectors must pick
+    the expected window kernel; on CPU they must stay on the pure-PyTorch
+    fallback. Every check is computed, never skipped.
     """
-    previous = os.environ.get(window_attn.MX150_KERNELS_ENV)
-    os.environ[window_attn.MX150_KERNELS_ENV] = "1"
-    flags: dict[str, bool] = {}
-    try:
-        flags["forced_env_fp32"] = bool(
-            window_attn.mx150_kernels_enabled(device, torch.float32)
+    from tmt3.core import _triton_window_attn
+
+    cuda = device.type == "cuda"
+    triton_available = bool(_triton_window_attn.triton_available())
+    triton_consistent = bool(
+        triton_available
+        == bool(
+            getattr(_triton_window_attn, "_HAVE_TRITON", False)
+            and torch.cuda.is_available()
         )
-        flags["forced_env_fp16"] = bool(
-            window_attn.mx150_kernels_enabled(device, torch.float16)
-        )
-        with torch.autocast(
-            device_type=device.type, dtype=torch.float16,
-            enabled=device.type == "cuda",
-        ):
-            flags["autocast_fp16"] = bool(
-                window_attn.mx150_kernels_enabled(device, torch.float16)
-            )
-    finally:
-        if previous is None:
-            os.environ.pop(window_attn.MX150_KERNELS_ENV, None)
-        else:
-            os.environ[window_attn.MX150_KERNELS_ENV] = previous
-    return (not any(flags.values())), flags
+    )
+    bound_qkv = getattr(window_attn, "_QKVBiasRoPELayout", None)
+    impl_qkv = getattr(_triton_window_attn, "QKVBiasRoPELayout", None)
+    qkv_bound = bool(
+        bound_qkv is impl_qkv
+        and ((not triton_available) or impl_qkv is not None)
+    )
+    window_bound = bool(window_attn._TRITON_WINDOW_AVAILABLE == triton_available)
+    fused_linear_symbol = bool(hasattr(window_attn, "_FusedLinearBias"))
+
+    capability = (
+        tuple(int(v) for v in torch.cuda.get_device_capability(device))
+        if cuda
+        else None
+    )
+    aten_ops = bool(
+        hasattr(torch.ops.aten, "_efficient_attention_forward")
+        and hasattr(torch.ops.aten, "_efficient_attention_backward")
+    )
+    seq_len, window = 64, 64
+    fp32_probe = torch.zeros(1, 1, 1, 64, device=device, dtype=torch.float32)
+    fp16_probe = torch.zeros(1, 1, 1, 64, device=device, dtype=torch.float16)
+    efficient = bool(
+        window_attn._can_use_efficient_window(fp32_probe, seq_len, window)
+    )
+    native = bool(window_attn._can_use_native_window(fp16_probe, seq_len, window))
+    expected_efficient = bool(cuda and aten_ops)
+    expected_native = bool(
+        cuda and aten_ops and capability is not None and capability >= (7, 5)
+    )
+
+    autocast_outside = bool(window_attn._autocast_active(torch))
+    with torch.autocast(
+        device_type=device.type,
+        dtype=torch.float16 if cuda else torch.bfloat16,
+    ):
+        autocast_inside = bool(window_attn._autocast_active(torch))
+
+    flags: dict[str, bool] = {
+        "triton_availability_consistent": triton_consistent,
+        "triton_ready_on_target": bool((not cuda) or triton_available),
+        "window_triton_bound": window_bound,
+        "qkv_rope_layout_bound": qkv_bound,
+        "fused_linear_symbol": fused_linear_symbol,
+        "efficient_window_selection": bool(efficient == expected_efficient),
+        "native_window_selection": bool(native == expected_native),
+        "autocast_guard": bool((not autocast_outside) and autocast_inside),
+    }
+    return all(flags.values()), flags
 
 
 def _build(torch, args, device):
@@ -196,8 +238,8 @@ def main(argv=None) -> int:
         "torch": None,
         "tmt_torch_site": os.environ.get("TMT_TORCH_SITE"),
         "precision": None,
-        "kernels_off": False,
-        "kernel_gate": {},
+        "fast_path_ok": False,
+        "fast_path_checks": {},
         "compiled_ok": False,
         "graph_breaks": None,
         "param_counts": {},
@@ -218,9 +260,9 @@ def main(argv=None) -> int:
                 int(v) for v in torch.cuda.get_device_capability(device)
             ]
 
-        kernels_off, kernel_flags = _kernel_gate(torch, device)
-        verdict["kernels_off"] = bool(kernels_off)
-        verdict["kernel_gate"] = kernel_flags
+        fast_path_ok, fast_path_checks = _fast_path_checks(torch, device)
+        verdict["fast_path_ok"] = bool(fast_path_ok)
+        verdict["fast_path_checks"] = fast_path_checks
 
         substrate, seq_len, precision, model, stack = _build(torch, args, device)
         verdict["precision"] = precision
@@ -251,7 +293,7 @@ def main(argv=None) -> int:
             raise RuntimeError(step.get("error", "torch.compile failed"))
 
         verdict["ok"] = bool(
-            verdict["kernels_off"]
+            verdict["fast_path_ok"]
             and verdict["compiled_ok"]
             and verdict["graph_breaks"] == 0
             and verdict["param_contract_ok"]

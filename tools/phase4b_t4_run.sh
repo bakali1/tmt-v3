@@ -56,7 +56,7 @@ if [ "${UPLOAD:-0}" = "1" ]; then
   UPLOAD_ARGS+=(--upload)
 fi
 
-# 0. compile + Pascal-kernel gate before spending any GPU time.
+# 0. compile + window fast-path check before spending any GPU time.
 if [ "$SKIP_PREFLIGHT" != "1" ]; then
   echo "[t4] preflight start $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   if ! "$PYTHON" "$REPO/tools/phase4b_t4_preflight.py" --device cuda \
