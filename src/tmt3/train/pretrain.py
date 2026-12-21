@@ -630,6 +630,19 @@ if torch is not None:
             self.param_role = "weight"
 
         def forward(self, x):
+            if (
+                x.is_cuda
+                and x.dtype == torch.float32
+                and not torch.is_autocast_enabled()
+                and torch.is_grad_enabled()
+                and (x.requires_grad or self.weight.requires_grad)
+            ):
+                try:
+                    from tmt3.core import _triton_tmt0
+                    if _triton_tmt0.triton_available():
+                        return _triton_tmt0.FusedRMSNorm.apply(x, self.weight, self.eps)
+                except Exception:  # noqa: BLE001, S110
+                    pass
             scale = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
             return x * scale * self.weight
 
@@ -644,7 +657,30 @@ if torch is not None:
             self.down = torch.nn.Linear(int(d_ff), int(d_model), bias=False)
 
         def forward(self, x):
-            return self.down(torch.nn.functional.silu(self.gate(x)) * self.up(x))
+            if (
+                x.is_cuda
+                and x.dtype == torch.float32
+                and not torch.is_autocast_enabled()
+                and torch.is_grad_enabled()
+                and (
+                    x.requires_grad
+                    or self.gate.weight.requires_grad
+                    or self.up.weight.requires_grad
+                    or self.down.weight.requires_grad
+                )
+            ):
+                try:
+                    from tmt3.core import _triton_tmt0
+                    if _triton_tmt0.triton_available():
+                        gate = _triton_tmt0.FusedLinearNN.apply(x, self.gate.weight)
+                        up = _triton_tmt0.FusedLinearNN.apply(x, self.up.weight)
+                        act = _triton_tmt0.FusedSiLUMul.apply(gate, up)
+                        return _triton_tmt0.FusedLinearNN.apply(act, self.down.weight)
+                except Exception:  # noqa: BLE001, S110
+                    pass
+            return self.down(
+                torch.nn.functional.silu(self.gate(x)) * self.up(x)
+            )
 
     class _BlockHolder(torch.nn.Module):
         """Registers a (plain) block's role-tagged parameters in the module tree.
@@ -683,6 +719,10 @@ if torch is not None:
                 result = block.chunkwise(x)
             else:  # window / tmt0: the frozen forward(x[, state]) interface
                 result = block.forward(x)
+            return result[0] if isinstance(result, tuple) else result
+
+        def forward_pre_silu(self, x):
+            result = self.block.forward_pre_silu(x)
             return result[0] if isinstance(result, tuple) else result
 
     class ArmModel(torch.nn.Module):
@@ -747,6 +787,64 @@ if torch is not None:
             hybrid delta stream grows to ~1e5 by layer 2 and NaN by layer 12.
             """
             x = self.frontend.embed(ids)
+            use_fused = False
+            if (
+                x.is_cuda
+                and x.dtype == torch.float32
+                and not torch.is_autocast_enabled()
+                and len(self.blocks) > 0
+                and torch.is_grad_enabled()
+                and (
+                    x.requires_grad
+                    or any(p.requires_grad for p in self.parameters())
+                )
+            ):
+                try:
+                    from tmt3.core import _triton_tmt0
+                    use_fused = _triton_tmt0.triton_available()
+                except Exception:  # noqa: BLE001
+                    use_fused = False
+            if use_fused:
+                from tmt3.core import _triton_tmt0
+
+                # Fuse every residual add with the following RMSNorm (and its
+                # backward residual accumulation), except the very first block
+                # norm which has no preceding add. TMT0 blocks also return the
+                # pre-SiLU readout so SiLU is fused into that add+RMSNorm.
+                use_pre_silu = all(
+                    hasattr(holder.block, "forward_pre_silu")
+                    for holder in self.blocks
+                )
+                if use_pre_silu:
+                    h = self.blocks[0].forward_pre_silu(self.norms[0](x))
+                    x, y = _triton_tmt0.FusedAddSiLURMSNorm.apply(
+                        x, h, self.mlp_norms[0].weight, self.mlp_norms[0].eps
+                    )
+                else:
+                    h = self.blocks[0](self.norms[0](x))
+                    x, y = _triton_tmt0.FusedAddRMSNorm.apply(
+                        x, h, self.mlp_norms[0].weight, self.mlp_norms[0].eps
+                    )
+                u = self.mlps[0](y)
+                for index in range(1, len(self.blocks)):
+                    x, y = _triton_tmt0.FusedAddRMSNorm.apply(
+                        x, u, self.norms[index].weight, self.norms[index].eps
+                    )
+                    if use_pre_silu:
+                        h = self.blocks[index].forward_pre_silu(y)
+                        x, y = _triton_tmt0.FusedAddSiLURMSNorm.apply(
+                            x, h, self.mlp_norms[index].weight, self.mlp_norms[index].eps
+                        )
+                    else:
+                        h = self.blocks[index](y)
+                        x, y = _triton_tmt0.FusedAddRMSNorm.apply(
+                            x, h, self.mlp_norms[index].weight, self.mlp_norms[index].eps
+                        )
+                    u = self.mlps[index](y)
+                _, y = _triton_tmt0.FusedAddRMSNorm.apply(
+                    x, u, self.final_norm.weight, self.final_norm.eps
+                )
+                return self.frontend.logits(y)
             for holder, norm, mlp_norm, mlp in zip(
                 self.blocks, self.norms, self.mlp_norms, self.mlps
             ):
@@ -937,6 +1035,13 @@ def _apply_optimizer_step(scaler, optimizer, clip: float, parameters) -> bool:
     a non-resumable checkpoint.
     """
     if scaler is None:
+        if torch.cuda.is_available():
+            try:
+                from tmt3.core import _triton_tmt0
+                if _triton_tmt0.clipped_adamw_step(optimizer, parameters, clip):
+                    return True
+            except Exception:  # noqa: BLE001, S110
+                pass
         torch.nn.utils.clip_grad_norm_(parameters, clip)
         optimizer.step()
         return True

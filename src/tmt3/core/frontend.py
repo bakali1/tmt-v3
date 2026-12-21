@@ -110,6 +110,21 @@ if torch is not None:
 
         def logits(self, hidden):
             """``[..., seq, d_model]`` hidden states -> vocabulary logits (tied)."""
+            if (
+                hidden.is_cuda
+                and hidden.dtype == torch.float32
+                and not torch.is_autocast_enabled()
+                and torch.is_grad_enabled()
+                and (hidden.requires_grad or self.embedding.weight.requires_grad)
+            ):
+                try:
+                    from tmt3.core import _triton_tmt0
+                    if _triton_tmt0.triton_available():
+                        return _triton_tmt0.FusedLinearNN.apply(
+                            hidden, self.embedding.weight
+                        )
+                except Exception:  # noqa: BLE001, S110
+                    pass
             return self.head(hidden)
 
         def vocab_size(self) -> int:
