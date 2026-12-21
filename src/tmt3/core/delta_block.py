@@ -114,6 +114,20 @@ def _require_torch():
     return torch
 
 
+def _autocast_active() -> bool:
+    """True when an autocast region is active (CUDA or CPU)."""
+    t = torch
+    if t is None:
+        return False
+    for args in ((), ("cuda",), ("cpu",)):
+        try:
+            if t.is_autocast_enabled(*args):
+                return True
+        except Exception:  # noqa: BLE001 - signature varies across torch
+            continue
+    return False
+
+
 def _autocast_off(device):
     """Keep the delta core in FP32 even under an outer AMP autocast region."""
     t = _require_torch()
@@ -131,6 +145,183 @@ _KEY_EPS = 1e-6
 
 #: Accepted values for :attr:`DeltaBlock.kernel`.
 DELTA_KERNELS = ("reference", "fla")
+
+if torch is not None:
+
+    class _ChunkwiseDeltaFn(torch.autograd.Function):
+        """Chunk-parallel delta-rule core with a hand-written backward.
+
+        Forward is the exact chunkwise WY form of :meth:`DeltaBlock.recurrent`:
+        inside a chunk ``(I + tril(diag(beta) K K^T, -1)) [W|U] = diag(beta)
+        [V|K]``, then the inter-chunk state scan ``S' = S + K^T VN`` with
+        ``VN = W - U S``, and ``O = Q S + tril(Q K^T) VN``. The FP32 carried
+        state is the only sequential part.
+
+        The backward is derived analytically instead of through autograd: the
+        reverse state scan accumulates ``dS`` in place (one tensor) and reuses
+        the forward's saved ``VN``/prefix states, so the per-iteration
+        accumulation nodes autograd would create disappear. The math is the
+        exact reverse-mode derivative of the forward - no approximation.
+        """
+
+        @staticmethod
+        def forward(ctx, q, k, v, beta, s, chunk):
+            t = torch
+            seq, dh = q.shape[-2], q.shape[-1]
+            c = int(chunk)
+            n_chunks = (seq + c - 1) // c
+            pad = n_chunks * c - seq
+            if pad:
+                q = t.nn.functional.pad(q, (0, 0, 0, pad))
+                k = t.nn.functional.pad(k, (0, 0, 0, pad))
+                v = t.nn.functional.pad(v, (0, 0, 0, pad))
+                beta = t.nn.functional.pad(beta, (0, pad))
+            b, h = q.shape[:2]
+            n = b * h
+            # [B, H, T, D] -> [NC, N, C, D] in ONE layout copy (view + permute
+            # + reshape); chunk slices are then contiguous for every bmm.
+            qc = q.view(b, h, n_chunks, c, dh).permute(2, 0, 1, 3, 4).reshape(n_chunks, n, c, dh)
+            kc = k.view(b, h, n_chunks, c, dh).permute(2, 0, 1, 3, 4).reshape(n_chunks, n, c, dh)
+            vc = v.view(b, h, n_chunks, c, dh).permute(2, 0, 1, 3, 4).reshape(n_chunks, n, c, dh)
+            bc = beta.view(b, h, n_chunks, c).permute(2, 0, 1, 3).reshape(n_chunks, n, c)
+            nc = n_chunks * n
+            q3 = qc.reshape(nc, c, dh)
+            k3 = kc.reshape(nc, c, dh)
+            v3 = vc.reshape(nc, c, dh)
+            b3 = bc.reshape(nc, c)
+
+            eye = t.eye(c, dtype=t.float32, device=q.device)
+            kb = k3 * b3[..., None]
+            vb = v3 * b3[..., None]
+            kk = t.bmm(kb, k3.transpose(-1, -2))
+            a = eye + t.tril(kk, diagonal=-1)
+            rhs = t.cat((vb, kb), dim=-1)
+            # Explicit unit-lower-triangular inverse (C rhs columns beats the
+            # 2D-column solve) then one GEMM: the backward becomes GEMM-only.
+            ainv = t.linalg.solve_triangular(
+                a, eye.expand(nc, c, c), upper=False, unitriangular=True
+            )
+            sol = t.bmm(ainv, rhs)
+            w, u = sol.split((dh, dh), dim=-1)
+            w = w.reshape(n_chunks, n, c, dh)
+            u = u.reshape(n_chunks, n, c, dh)
+
+            s_in = s.reshape(n, dh, dh)
+            st = s_in
+            states = []
+            v_new_list = []
+            for ci in range(n_chunks):
+                states.append(st)
+                vn = t.baddbmm(w[ci], u[ci], st, beta=1.0, alpha=-1.0)
+                st = t.baddbmm(st, kc[ci].transpose(-1, -2), vn)
+                v_new_list.append(vn)
+            state_prefix = t.stack(states, dim=0)   # [NC, N, K, V]
+            v_new = t.stack(v_new_list, dim=0)      # [NC, N, C, V]
+
+            qk = t.bmm(q3, k3.transpose(-1, -2))
+            o = t.baddbmm(
+                t.bmm(q3, state_prefix.reshape(nc, dh, dh)),
+                t.tril(qk),
+                v_new.reshape(nc, c, dh),
+            )
+            o = o.view(n_chunks, n, c, dh).permute(1, 0, 2, 3).reshape(n, n_chunks * c, dh)
+
+            ctx.save_for_backward(q3, k3, v3, b3, ainv, sol, state_prefix, v_new)
+            ctx.chunk = c
+            ctx.n_chunks = n_chunks
+            ctx.bh = (b, h)
+            ctx.seq = seq
+            ctx.dh = dh
+            return o[:, :seq].reshape(b, h, seq, dh), st.reshape(b, h, dh, dh)
+
+        @staticmethod
+        def backward(ctx, do, ds_final):
+            t = torch
+            q3, k3, v3, b3, ainv, sol, state_prefix, v_new = ctx.saved_tensors
+            c = ctx.chunk
+            n_chunks = ctx.n_chunks
+            b, h = ctx.bh
+            seq = ctx.seq
+            dh = ctx.dh
+            n = b * h
+            nc = n_chunks * n
+            total = n_chunks * c
+            if do is None:
+                do = t.zeros(b, h, seq, dh, dtype=q3.dtype, device=q3.device)
+            if total == seq:  # no padding: skip the zero-fill + copy
+                do3 = do.reshape(n, n_chunks, c, dh).permute(1, 0, 2, 3).contiguous()
+            else:
+                do_p = t.zeros(n, total, dh, dtype=q3.dtype, device=q3.device)
+                do_p[:, :seq] = do.reshape(n, seq, dh)
+                do3 = do_p.reshape(n, n_chunks, c, dh).permute(1, 0, 2, 3).contiguous()
+            do3 = do3.reshape(nc, c, dh)
+
+            sp = state_prefix.reshape(nc, dh, dh)
+            vn = v_new.reshape(nc, c, dh)
+
+            # ---- output phase: o = q S + tril(q k^T) vn
+            qk = t.bmm(q3, k3.transpose(-1, -2))
+            m = t.tril(qk)
+            dq3 = t.bmm(do3, sp.transpose(-1, -2))
+            dsp = t.bmm(q3.transpose(-1, -2), do3)
+            dvn = t.bmm(m.transpose(-1, -2), do3)
+            dm = t.bmm(do3, vn.transpose(-1, -2))
+            dqk = t.tril(dm)
+            dq3 = t.baddbmm(dq3, dqk, k3)
+            dk3 = t.bmm(dqk.transpose(-1, -2), q3)
+
+            # ---- reverse state scan
+            if ds_final is not None:
+                g = ds_final.reshape(n, dh, dh).clone()
+            else:
+                g = t.zeros(n, dh, dh, dtype=q3.dtype, device=q3.device)
+            dw_list = []
+            du_list = []
+            dk_list = []
+            dvn4 = dvn.reshape(n_chunks, n, c, dh)
+            k4 = k3.view(n_chunks, n, c, dh)
+            sp4 = state_prefix
+            vn4 = v_new
+            u4 = sol.view(n_chunks, n, c, 2 * dh)[..., dh:]
+            dsp4 = dsp.reshape(n_chunks, n, dh, dh)
+            for ci in range(n_chunks - 1, -1, -1):
+                dvn_c = t.baddbmm(dvn4[ci], k4[ci], g)
+                dk_list.append(t.bmm(vn4[ci], g.transpose(-1, -2)))
+                g.add_(dsp4[ci])
+                dw_list.append(dvn_c)
+                du_list.append(t.bmm(dvn_c, sp4[ci].transpose(-1, -2)).neg_())
+                g = t.baddbmm(g, u4[ci].transpose(-1, -2), dvn_c, alpha=-1.0)
+            dk3.view(n_chunks, n, c, dh).add_(t.stack(dk_list[::-1], dim=0))
+            dw = t.stack(dw_list[::-1], dim=0)
+            du = t.stack(du_list[::-1], dim=0)
+
+            # ---- WY solve: sol = ainv rhs, ainv = a^-1
+            dsol = t.cat((dw, du), dim=-1).reshape(nc, c, 2 * dh)
+            drhs = t.bmm(ainv.transpose(-1, -2), dsol)
+            da = t.bmm(drhs, sol.transpose(-1, -2)).neg_()
+            dkk = t.tril(da, diagonal=-1)
+            kb = k3 * b3[..., None]
+            dkb = t.bmm(dkk, k3)
+            dk3 = t.baddbmm(dk3, dkk.transpose(-1, -2), kb)
+            dvb, dkb2 = drhs.split((dh, dh), dim=-1)
+            dkb = dkb + dkb2
+            dv3 = dvb * b3[..., None]
+            dk3 = dk3 + dkb * b3[..., None]
+            db3 = (dvb * v3).sum(-1) + (dkb * k3).sum(-1)
+
+            dq = dq3.view(n_chunks, n, c, dh).permute(1, 0, 2, 3).reshape(n, total, dh)
+            dk = dk3.view(n_chunks, n, c, dh).permute(1, 0, 2, 3).reshape(n, total, dh)
+            dv = dv3.view(n_chunks, n, c, dh).permute(1, 0, 2, 3).reshape(n, total, dh)
+            dbeta = db3.view(n_chunks, n, c).permute(1, 0, 2).reshape(n, total)
+            return (
+                dq[:, :seq].reshape(b, h, seq, dh),
+                dk[:, :seq].reshape(b, h, seq, dh),
+                dv[:, :seq].reshape(b, h, seq, dh),
+                dbeta[:, :seq].reshape(b, h, seq),
+                g.reshape(b, h, dh, dh),
+                None,
+            )
+
 
 #: Activation dtypes accepted by the FLA kernel path (``activation_dtype``).
 #: FLA's chunk delta rule rejects float32, but the block keeps float32 as its
@@ -198,6 +389,16 @@ class DeltaBlock:
 
     #: RoPE base frequency when positional rotation is enabled.
     rope_base = DEFAULT_ROPE_BASE
+
+    #: Run the four delta projections through autocast FP16 GEMMs on T4-class
+    #: hardware. The delta core and its carried state stay FP32; only the
+    #: projection outputs are rounded to the autocast dtype. Off outside AMP
+    #: (and on sm_61 the gating keeps the locked FP32 FusedLinearNN path).
+    fp16_proj = os.environ.get("TMT_DELTA_FP16_PROJ", "1") != "0"
+
+    #: Which delta projections may use the FP16-AMP T4 path: ``all``, ``vo``,
+    #: ``o`` or ``qk``. Exists to price the accuracy/speed trade-off.
+    fp16_proj_scope = os.environ.get("TMT_DELTA_FP16_PROJ_SCOPE", "all")
 
     def __init__(
         self,
@@ -311,6 +512,61 @@ class DeltaBlock:
         return s.float().to(device)
 
     # -- internals ---------------------------------------------------------
+    def _use_fp16_proj(self, lin):
+        """Whether ``lin`` is in the configured FP16-AMP projection scope."""
+        if not self.fp16_proj:
+            return False
+        scope = self.fp16_proj_scope
+        if scope == "vo":
+            return lin is self.v_proj or lin is self.o_proj
+        if scope == "o":
+            return lin is self.o_proj
+        if scope == "qk":
+            return lin is self.q_proj or lin is self.k_proj
+        return True
+
+    def _linear(self, x, lin):
+        """Bias-free projection through the shared NN-GEMM fast path on CUDA."""
+        t = torch
+        if (
+            self._use_fp16_proj(lin)
+            and x.is_cuda
+            and x.dtype == t.float32
+            and lin.weight.is_cuda
+            and lin.bias is None
+            and _autocast_active()
+        ):
+            try:
+                if tuple(t.cuda.get_device_capability(x.device)) >= (7, 5):
+                    # FP16-AMP T4 path: the core and state remain FP32; the
+                    # projection output is rounded to the autocast dtype.
+                    return lin(x)
+            except Exception:  # noqa: BLE001 - fall back to the FP32 path
+                pass
+        if (
+            t is not None
+            and x.is_cuda
+            and x.dtype == t.float32
+            and lin.weight.is_cuda
+            and lin.weight.dtype == t.float32
+            and lin.bias is None
+        ):
+            try:
+                from tmt3.core import _triton_tmt0
+
+                if _triton_tmt0.triton_available():
+                    # The delta core is FP32 by contract. Under an outer AMP
+                    # autocast region the raw torch.mm inside FusedLinearNN
+                    # would autocast its output to FP16 while the saved FP32
+                    # weight makes the backward fail on a Half x float matmul;
+                    # keep this GEMM and its backward in FP32. No-op when AMP
+                    # is inactive (the locked sm_61 FP32 path).
+                    with _autocast_off(x.device):
+                        return _triton_tmt0.FusedLinearNN.apply(x, lin.weight)
+            except Exception:  # noqa: BLE001 - fall back to PyTorch Linear
+                pass
+        return lin(x)
+
     def _project(self, x):
         """Project ``x`` [B, T, d_model] to the per-head delta-rule inputs.
 
@@ -329,9 +585,9 @@ class DeltaBlock:
         h, dh = self.n_heads, self.head_dim
 
         xf = x.float()
-        q = self.q_proj(xf).view(b, seq, h, dh).transpose(1, 2)
-        k = self.k_proj(xf).view(b, seq, h, dh).transpose(1, 2)
-        v = self.v_proj(xf).view(b, seq, h, dh).transpose(1, 2)
+        q = self._linear(xf, self.q_proj).view(b, seq, h, dh).transpose(1, 2)
+        k = self._linear(xf, self.k_proj).view(b, seq, h, dh).transpose(1, 2)
+        v = self._linear(xf, self.v_proj).view(b, seq, h, dh).transpose(1, 2)
         beta = t.sigmoid(self.beta_proj(xf).float()).transpose(1, 2)  # [B, H, T]
         gate = t.sigmoid(self.gate_proj(xf).float())  # [B, T, H]
 
@@ -363,7 +619,7 @@ class DeltaBlock:
         """Gated output projection: [B, H, T, D] FP32 -> [B, T, d_model]."""
         b, h, seq, dh = out_bhtd.shape
         out = out_bhtd.transpose(1, 2) * gate[..., None]  # [B, T, H, D]
-        out = self.o_proj(out.reshape(b, seq, h * dh))
+        out = self._linear(out.reshape(b, seq, h * dh), self.o_proj)
         return out.to(x_dtype)
 
     # -- public interface --------------------------------------------------
@@ -516,41 +772,15 @@ class DeltaBlock:
         return input_dtype if input_dtype in (t.float16, t.bfloat16) else t.float32
 
     def _chunkwise_reference(self, q, k, v, beta, s):
-        """The pure-PyTorch chunkwise form (the original block math, unchanged)."""
-        t = _require_torch()
-        seq, dh = q.shape[-2], q.shape[-1]
-        c = self.chunk
-        n_chunks = (seq + c - 1) // c
-        pad = n_chunks * c - seq
-        if pad:
-            q = t.nn.functional.pad(q, (0, 0, 0, pad))
-            k = t.nn.functional.pad(k, (0, 0, 0, pad))
-            v = t.nn.functional.pad(v, (0, 0, 0, pad))
-            beta = t.nn.functional.pad(beta, (0, pad))
+        """The pure-PyTorch chunkwise form (the original block math, unchanged).
 
-        eye = t.eye(c, dtype=t.float32, device=q.device)
-        outs = []
-        for ci in range(n_chunks):
-            sl = slice(ci * c, (ci + 1) * c)
-            qc, kc, vc = q[:, :, sl], k[:, :, sl], v[:, :, sl]
-            bc = beta[:, :, sl]
-
-            # Intra-chunk inversion (FP32): (I + tril(diag(beta) K K^T, -1))
-            # is unit lower triangular; solve it against diag(beta) [V; K].
-            kk = kc @ kc.transpose(-1, -2)
-            a = eye + t.tril(kk * bc[..., :, None], diagonal=-1)
-            rhs = t.cat((vc, kc), dim=-1) * bc[..., None]
-            sol = t.linalg.solve_triangular(
-                a, rhs, upper=False, unitriangular=True
-            )
-            w, u = sol.split((dh, dh), dim=-1)
-
-            v_new = w - u @ s                       # corrected values
-            o = qc @ s + t.tril(qc @ kc.transpose(-1, -2)) @ v_new
-            s = s + kc.transpose(-1, -2) @ v_new     # state at chunk end
-            outs.append(o)
-
-        return t.cat(outs, dim=2)[:, :, :seq], s
+        Dispatches to :class:`_ChunkwiseDeltaFn`: the chunk-level steps are
+        batched over every chunk at once and only the inter-chunk state scan is
+        sequential (it is a true recurrence). The math is exactly the per-chunk
+        loop it replaces: the same WY solve, the same post-update read and the
+        same FP32 carried state.
+        """
+        return _ChunkwiseDeltaFn.apply(q, k, v, beta, s, self.chunk)
 
     def _chunkwise_fla(
         self, q, k, v, beta, s, *, stateless=False, activation_dtype=None
