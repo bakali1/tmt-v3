@@ -554,7 +554,11 @@ class DeltaBlock:
             try:
                 from tmt3.core import _triton_tmt0
 
-                if _triton_tmt0.triton_available():
+                if (
+                    t.is_grad_enabled()
+                    and (x.requires_grad or lin.weight.requires_grad)
+                    and _triton_tmt0.triton_available()
+                ):
                     # The delta core is FP32 by contract. Under an outer AMP
                     # autocast region the raw torch.mm inside FusedLinearNN
                     # would autocast its output to FP16 while the saved FP32

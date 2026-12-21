@@ -618,6 +618,8 @@ if torch is not None:
                 x.is_cuda
                 and x.dtype == torch.float32
                 and not torch.is_autocast_enabled()
+                and torch.is_grad_enabled()
+                and (x.requires_grad or self.weight.requires_grad)
             ):
                 try:
                     from tmt3.core import _triton_tmt0
@@ -643,6 +645,13 @@ if torch is not None:
                 x.is_cuda
                 and x.dtype == torch.float32
                 and not torch.is_autocast_enabled()
+                and torch.is_grad_enabled()
+                and (
+                    x.requires_grad
+                    or self.gate.weight.requires_grad
+                    or self.up.weight.requires_grad
+                    or self.down.weight.requires_grad
+                )
             ):
                 try:
                     from tmt3.core import _triton_tmt0
@@ -768,6 +777,11 @@ if torch is not None:
                 and x.dtype == torch.float32
                 and not torch.is_autocast_enabled()
                 and len(self.blocks) > 0
+                and torch.is_grad_enabled()
+                and (
+                    x.requires_grad
+                    or any(p.requires_grad for p in self.parameters())
+                )
             ):
                 try:
                     from tmt3.core import _triton_tmt0

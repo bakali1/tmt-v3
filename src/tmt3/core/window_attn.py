@@ -579,6 +579,8 @@ class WindowAttention:
             and (lin.bias is None or lin.bias.is_cuda)
             and lin.weight.dtype == t.float32
             and not _autocast_active(t)
+            and t.is_grad_enabled()
+            and (x.requires_grad or lin.weight.requires_grad)
         ):
             try:
                 from tmt3.core import _triton_tmt0
@@ -658,6 +660,7 @@ class WindowAttention:
         if (
             kv_cache is None
             and torch.is_grad_enabled()
+            and (x.requires_grad or self.qkv.weight.requires_grad)
             and _autocast_active(torch)
             and x.is_cuda
             and x.dtype == torch.float32
@@ -680,6 +683,7 @@ class WindowAttention:
         if (
             kv_cache is None
             and torch.is_grad_enabled()
+            and (x.requires_grad or self.qkv.weight.requires_grad)
             and not _autocast_active(torch)
             and x.is_cuda
             and x.dtype == torch.float32

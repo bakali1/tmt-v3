@@ -114,6 +114,8 @@ if torch is not None:
                 hidden.is_cuda
                 and hidden.dtype == torch.float32
                 and not torch.is_autocast_enabled()
+                and torch.is_grad_enabled()
+                and (hidden.requires_grad or self.embedding.weight.requires_grad)
             ):
                 try:
                     from tmt3.core import _triton_tmt0

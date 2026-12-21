@@ -533,7 +533,13 @@ class TMT0Block:
         t4 = _t4_amp(s)
         h = None
         # T4 AMP: ATen layer_norm beats the Triton fused LN (fwd -10 ms net).
-        if s.is_cuda and s.dtype == torch.float32 and not t4:
+        if (
+            s.is_cuda
+            and s.dtype == torch.float32
+            and not t4
+            and torch.is_grad_enabled()
+            and (s.requires_grad or ln_g.requires_grad or ln_b.requires_grad)
+        ):
             try:
                 from tmt3.core import _triton_tmt0
                 if _triton_tmt0.triton_available():
@@ -556,7 +562,11 @@ class TMT0Block:
                 else:
                     try:
                         from tmt3.core import _triton_tmt0
-                        if _triton_tmt0.triton_available():
+                        if (
+                            torch.is_grad_enabled()
+                            and (h.requires_grad or W.requires_grad)
+                            and _triton_tmt0.triton_available()
+                        ):
                             z = _triton_tmt0.FusedLinearNN.apply(h, W)
                     except Exception:  # noqa: BLE001
                         z = None
