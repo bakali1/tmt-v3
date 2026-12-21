@@ -12,6 +12,8 @@ falls back to the pure-PyTorch scan in :mod:`tmt3.core.tmt0_block`.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 try:  # pragma: no cover - exercised only where triton is installed
     import torch
     import triton
@@ -23,6 +25,24 @@ except Exception:  # noqa: BLE001  # pragma: no cover
     triton = None
     tl = None
     _HAVE_TRITON = False
+
+
+def _autocast_off(device):
+    """Disable autocast for the enclosed ops (no-op outside an AMP region).
+
+    torch.compile with ``backward_pass_autocast='same_as_forward'`` replays the
+    forward's autocast state in the traced backward: a FP32 GEMM saved by the
+    forward would silently run as FP16 in the backward while eager runs it in
+    FP32. Wrapping the backward GEMMs keeps the FP32 contract identical in
+    both modes; outside an autocast region this is a no-op cost.
+    """
+    t = torch
+    if t is None or device is None:
+        return nullcontext()
+    try:
+        return t.autocast(device_type=device.type, enabled=False)
+    except (TypeError, RuntimeError):
+        return nullcontext()
 
 
 if _HAVE_TRITON:
@@ -80,22 +100,35 @@ if _HAVE_TRITON:
         tl.store(ds0_ptr + b * D + offs, a * q, mask=mask)
 
     def scan_forward(x, a, s0):
-        """Triton recurrence forward. ``x`` [B,T,D], ``a`` [D], ``s0`` [B,D]."""
+        """Triton recurrence forward. ``x`` [B,T,D], ``a`` [D], ``s0`` [B,D].
+
+        ``x`` may be FP16 (the AMP residual stream): the kernel converts each
+        element to FP32 in registers, so the recurrence still runs in FP32. The
+        returned states are FP32 either way - the readout consumes FP32 states.
+        """
         import torch
 
         B, T, D = x.shape
-        y = torch.empty_like(x)
+        out_dtype = torch.float32 if x.dtype in (torch.float16, torch.bfloat16) else x.dtype
+        y = torch.empty(x.shape, device=x.device, dtype=out_dtype)
         block = 128
         grid = (triton.cdiv(D, block), B)
-        _scan_fwd_kernel[grid](x, a, s0, y, D, T, BLOCK=block, num_warps=4)
+        _scan_fwd_kernel[grid](x, a, s0, y, D, T, BLOCK=block, num_warps=2)
         return y
 
-    def scan_backward(grad_y, y, a, s0):
-        """Triton recurrence backward: returns ``(dx, da, ds0)``."""
+    def scan_backward(grad_y, y, a, s0, dx_dtype=None):
+        """Triton recurrence backward: returns ``(dx, da, ds0)``.
+
+        ``dx_dtype`` lets the caller write ``dx`` directly in the dtype of the
+        original block input (FP16 under AMP): the downstream cast would round
+        it to that dtype anyway, so this is bit-identical and one kernel less.
+        """
         import torch
 
         B, T, D = grad_y.shape
-        dx = torch.empty_like(grad_y)
+        dx = torch.empty(
+            grad_y.shape, device=grad_y.device, dtype=dx_dtype or grad_y.dtype
+        )
         da_part = torch.empty((B, D), device=grad_y.device, dtype=torch.float32)
         ds0 = torch.empty_like(s0)
         block = 128
@@ -104,7 +137,7 @@ if _HAVE_TRITON:
             grad_y.contiguous(), y, a, s0,
             dx, da_part, ds0,
             D, T,
-            BLOCK=block, num_warps=4,
+            BLOCK=block, num_warps=2,
         )
         da = da_part.sum(dim=0)
         return dx, da, ds0
@@ -674,8 +707,13 @@ if _HAVE_TRITON:
             x2, weight = ctx.saved_tensors
             N = ctx.n
             go2 = grad_out.contiguous().reshape(-1, N)
-            gx = torch.mm(go2, weight) if ctx.needs_input_grad[0] else None
-            gw = torch.mm(go2.t(), x2) if ctx.needs_input_grad[1] else None
+            # Keep the backward GEMMs in the same dtype as the forward: with
+            # torch.compile's backward_pass_autocast='same_as_forward' the
+            # traced backward would otherwise autocast these FP32 GEMMs to
+            # FP16 while eager runs them in FP32.
+            with _autocast_off(grad_out.device):
+                gx = torch.mm(go2, weight) if ctx.needs_input_grad[0] else None
+                gw = torch.mm(go2.t(), x2) if ctx.needs_input_grad[1] else None
             if gx is not None:
                 gx = gx.reshape(ctx.x_shape)
             return gx, gw

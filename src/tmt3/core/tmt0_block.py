@@ -146,6 +146,28 @@ def _autocast_active(device):
             return False
 
 
+def _t4_class(tensor) -> bool:
+    """True for CUDA tensors on the T4/Turing Tensor-Core class (sm_75+)."""
+    t = _require_torch()
+    if not tensor.is_cuda:
+        return False
+    try:
+        return tuple(t.cuda.get_device_capability(tensor.device)) >= (7, 5)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _t4_amp(tensor) -> bool:
+    """True in the T4-class regime: sm_75+ CUDA tensor under active autocast.
+
+    That is where FP16 Tensor Cores exist and the Pascal FP32 fast paths are
+    pure overhead: the recurrence/readout still run in FP32, but the Triton
+    fused-LN / NN-GEMM + transpose path no longer pays off against ATen LN
+    and cuBLAS NT SGEMM.
+    """
+    return _t4_class(tensor) and _autocast_active(tensor.device)
+
+
 def _linear_scan_forward(x, a, s0):
     """Solve ``s_t = a * s_{t-1} + x_t`` (``s_{-1} = s0``) for all t.
 
@@ -169,6 +191,35 @@ def _linear_scan_forward(x, a, s0):
 
 
 if torch is not None:
+
+    class _ReadoutLinear(torch.autograd.Function):
+        """FP32 readout GEMM ``x @ W.T`` with an explicitly FP32 backward.
+
+        Same math and dtypes as ``torch.mm(h, W.t())`` but the backward runs
+        inside ``_autocast_off``: torch.compile's
+        ``backward_pass_autocast='same_as_forward'`` would otherwise autocast
+        the saved-FP32 GEMMs to FP16 in the traced backward, while eager (the
+        reference) runs them in FP32.
+        """
+
+        @staticmethod
+        def forward(ctx, x, weight):
+            ctx.save_for_backward(x, weight)
+            ctx.x_shape = tuple(x.shape)
+            with _autocast_off(x.device):
+                return torch.mm(x.reshape(-1, x.shape[-1]), weight.t()).reshape(
+                    ctx.x_shape
+                )
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            x, weight = ctx.saved_tensors
+            go2 = grad_out.reshape(-1, grad_out.shape[-1])
+            x2 = x.reshape(-1, x.shape[-1])
+            with _autocast_off(grad_out.device):
+                gx = torch.mm(go2, weight)
+                gw = torch.mm(go2.t(), x2)
+            return gx.reshape(ctx.x_shape), gw
 
     class _TMT0Scan(torch.autograd.Function):
         """Exact linear recurrence with an explicit reverse-scan backward."""
@@ -202,6 +253,7 @@ if torch is not None:
 
             y = _triton_tmt0.scan_forward(x, a, s0)
             ctx.save_for_backward(y, a, s0)
+            ctx.x_dtype = x.dtype
             return y
 
         @staticmethod
@@ -209,11 +261,19 @@ if torch is not None:
             from tmt3.core import _triton_tmt0
 
             y, a, s0 = ctx.saved_tensors
-            dx, da, ds0 = _triton_tmt0.scan_backward(grad_y, y, a, s0)
+            dx, da, ds0 = _triton_tmt0.scan_backward(
+                grad_y, y, a, s0, dx_dtype=ctx.x_dtype
+            )
             return dx, da, ds0
 
     def _use_triton_scan(x) -> bool:
-        if not (x.is_cuda and x.dtype == torch.float32):
+        if not x.is_cuda:
+            return False
+        # FP16 state I/O is a T4/Turing win only; Pascal (sm_61) keeps FP32.
+        ok_dtype = x.dtype == torch.float32 or (
+            x.dtype == torch.float16 and _t4_class(x)
+        )
+        if not ok_dtype:
             return False
         try:
             from tmt3.core import _triton_tmt0
@@ -470,8 +530,10 @@ class TMT0Block:
 
     def _readout(self, s, W, ln_g, ln_b, apply_silu=True):
         torch = _require_torch()
+        t4 = _t4_amp(s)
         h = None
-        if s.is_cuda and s.dtype == torch.float32:
+        # T4 AMP: ATen layer_norm beats the Triton fused LN (fwd -10 ms net).
+        if s.is_cuda and s.dtype == torch.float32 and not t4:
             try:
                 from tmt3.core import _triton_tmt0
                 if _triton_tmt0.triton_available():
@@ -487,12 +549,17 @@ class TMT0Block:
         with _autocast_off(s.device):
             z = None
             if h.is_cuda and h.dtype == torch.float32:
-                try:
-                    from tmt3.core import _triton_tmt0
-                    if _triton_tmt0.triton_available():
-                        z = _triton_tmt0.FusedLinearNN.apply(h, W)
-                except Exception:  # noqa: BLE001
-                    z = None
+                if t4:
+                    # T4 AMP: cuBLAS NT SGEMM without the Triton transpose,
+                    # with an explicitly FP32 backward (_ReadoutLinear).
+                    z = _ReadoutLinear.apply(h, W)
+                else:
+                    try:
+                        from tmt3.core import _triton_tmt0
+                        if _triton_tmt0.triton_available():
+                            z = _triton_tmt0.FusedLinearNN.apply(h, W)
+                    except Exception:  # noqa: BLE001
+                        z = None
             if z is None:
                 z = torch.mm(h.reshape(-1, self.d_model), W.t()).reshape_as(h)
         if not apply_silu:
@@ -521,7 +588,8 @@ class TMT0Block:
         W, ln_g, ln_b = (p.to(compute) for p in (self.W, self.ln_g, self.ln_b))
         a = torch.sigmoid(self.decay.to(compute))
         s0 = self._state_tensor(state, x3, compute)
-        states = _linear_scan(x3.to(compute), a, s0)
+        scan_in = x3 if _use_triton_scan(x3) else x3.to(compute)
+        states = _linear_scan(scan_in, a, s0)
         if x3.device.type == "cpu":
             # CPU keeps the per-step readout contract (one saved FP32 weight
             # operand per step, bitwise identical under autocast) while still
@@ -549,7 +617,8 @@ class TMT0Block:
         W, ln_g, ln_b = (p.to(compute) for p in (self.W, self.ln_g, self.ln_b))
         a = torch.sigmoid(self.decay.to(compute))
         s0 = self._state_tensor(None, x3, compute)
-        states = _linear_scan(x3.to(compute), a, s0)
+        scan_in = x3 if _use_triton_scan(x3) else x3.to(compute)
+        states = _linear_scan(scan_in, a, s0)
         z = self._readout(states, W, ln_g, ln_b, apply_silu=False).to(x3.dtype)
         return (z.squeeze(1) if squeeze else z), TMT0State(states[:, -1])
 
