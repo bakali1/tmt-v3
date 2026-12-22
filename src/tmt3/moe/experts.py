@@ -71,9 +71,16 @@ class ExpertConfig:
     routing: str = "learned"
     warmup_steps: int = 0
     aux_alpha: float = 0.01
-    capacity_factor: float | None = 1.25
+    capacity_factor: float | None = None
     slot_count: int | None = None
     seed: int = 0
+    # -- proto router (only read when routing == "proto") ------------------
+    proto_layer: int = 8
+    sim_threshold: float = 0.8125
+    ema_beta: float = 0.9
+    centroid_update: str = "ema"
+    probation_docs: int = 0
+    probation_margin: float = 0.0
 
     def __post_init__(self) -> None:
         if isinstance(self.n_experts, bool) or not isinstance(self.n_experts, int) or self.n_experts < 1:
@@ -113,6 +120,12 @@ class ExpertConfig:
             warmup_steps=int(self.warmup_steps),
             aux_alpha=float(self.aux_alpha),
             capacity_factor=self.capacity_factor,
+            proto_layer=int(self.proto_layer),
+            sim_threshold=float(self.sim_threshold),
+            ema_beta=float(self.ema_beta),
+            centroid_update=str(self.centroid_update),
+            probation_docs=int(self.probation_docs),
+            probation_margin=float(self.probation_margin),
         )
 
 
@@ -449,17 +462,67 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             **{**self.router.config.__dict__, "mode": mode}
         )
 
+    # -- proto routing (frozen-base keys, host-side bank) -------------------
+    def extract_keys(self, model, ids, *, layer: int | None = None):
+        """Pooled frozen-base hidden state at ``proto_layer`` (no adapters).
+
+        Temporarily removes every adapter hook so the base representation is
+        exactly the frozen model's (it never drifts across T1 -> T2 -> T3),
+        captures the residual stream entering ``norms[layer]``, mean-pools it
+        and restores the hooks.  Runs eagerly under ``no_grad`` in eval mode.
+        """
+        torch = _torch()
+        layer = int(self.config.proto_layer if layer is None else layer)
+        target = model.norms[layer] if layer < len(model.norms) else model.final_norm
+        captured: dict[str, Any] = {}
+
+        def hook(module, inputs):
+            captured["hidden"] = inputs[0]
+
+        saved = list(self._hooks)
+        for handle in saved:
+            handle.remove()
+        self._hooks = []
+        self._attached_model_id = None
+        handle = target.register_forward_pre_hook(hook)
+        was_training = bool(model.training)
+        model.eval()
+        try:
+            with torch.no_grad():
+                model(ids)
+        finally:
+            handle.remove()
+            if was_training:
+                model.train()
+            self.attach_hooks(model)
+        hidden = captured["hidden"]
+        return hidden.mean(dim=1).detach()
+
+    def proto_assign(self, keys, *, update: bool = True):
+        return self.router.proto_assign(keys, update=update)
+
+    def seed_proto_centroid(self, slot: int, key) -> None:
+        self.router.seed_centroid(slot, key)
+
+    def proto_report(self) -> dict[str, Any]:
+        return self.router.proto_report()
+
     # -- hooks --------------------------------------------------------------
     def _route(self, pooled) -> None:
-        labels = self._labels
-        if self._label_policy is not None:
-            labels = _torch().full(
-                (int(pooled.shape[0]),),
-                int(self._label_policy),
-                dtype=_torch().long,
-                device=pooled.device,
-            )
-        output = self.router.route(pooled, labels=labels, step=self._step)
+        if getattr(self.router, "is_proto", False):
+            # Proto routing is decided host-side from frozen-base keys; the
+            # compiled forward only reads the resulting static index tensor.
+            output = self.router.route(pooled)
+        else:
+            labels = self._labels
+            if self._label_policy is not None:
+                labels = _torch().full(
+                    (int(pooled.shape[0]),),
+                    int(self._label_policy),
+                    dtype=_torch().long,
+                    device=pooled.device,
+                )
+            output = self.router.route(pooled, labels=labels, step=self._step)
         self._last_output = output
         self._top_idx = output.top_idx
         self._top_weights = output.top_weights

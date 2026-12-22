@@ -32,6 +32,13 @@ from tmt3.moe.experts import ExpertStack
 TRUST_RANK = {tier: rank for rank, tier in enumerate(TRUST_TIERS)}
 
 
+def _trust_tier_counts(records: Sequence["EpisodeRecord"]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for record in records:
+        counts[record.trust_tier] = counts.get(record.trust_tier, 0) + 1
+    return counts
+
+
 @dataclass(frozen=True)
 class EpisodeRecord:
     """One wake-phase document event stored in the episodic slot store."""
@@ -258,6 +265,9 @@ class SleepConsolidator:
             "reason": reason,
             "evidence_slots": slot_ids,
             "evidence_trust_tier": self.store.best_trust_tier(evidence),
+            "episode_count": len(evidence),
+            "trust_tier_counts": _trust_tier_counts(evidence),
+            "target_acquire": None,
         }
 
     def run(self, stage: str, gate_fn: GateFn) -> SleepReport:
@@ -298,9 +308,13 @@ class SleepConsolidator:
             base = {
                 "expert_id": int(expert),
                 "delta_bpb": delta,
+                # Target ACQUIRE: bpb change on the stage's own task.
+                "target_acquire": delta,
                 "prior_delta_bpb": prior,
                 "evidence_slots": [r.slot_id for r in evidence],
                 "evidence_trust_tier": best_tier,
+                "episode_count": len(evidence),
+                "trust_tier_counts": _trust_tier_counts(evidence),
                 "gate_bytes": cost,
             }
             if regressed:

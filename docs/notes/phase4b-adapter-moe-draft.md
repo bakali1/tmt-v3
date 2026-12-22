@@ -331,3 +331,56 @@ Open (no evidence yet - do not assume):
   domain stream is chosen.
 - **Still open (not locked)**: max_K (8 proposed), warmup W, sleep step budget,
   and the 4b upload namespace - all pre-reg fields, to be pinned before any run.
+
+## 8. Seed-0 audit reconciliation (2026-12-22, branch `wip/phase4b-moe`)
+
+The four seed-0 pilots (`results/phase4b/B0..B3.json`, free-tier T4, 0 CU) are
+audited. Findings that supersede the earlier proposals above:
+
+- **B2 (`learned_top1_k4`) capacity was the bottleneck, not the router.**
+  `capacity_factor=1.25` with `b8`, `K=4` gives `capacity=3` per expert, so the
+  arm silently dropped **12.1% / 22.0% / 22.8%** of documents across T1/T2/T3.
+  Its assignment histogram was nevertheless uniform (`H = ln 4`): the learned
+  router balanced perfectly and the drops were pure capacity overflow.
+- **B3 (`spawn_sleep_moe`) collapsed and never fed its clones.** The routing
+  histogram was `[4800, 0, 0, 0]` in every stage (62.5% dropped), even though
+  7 experts spawned (3/2/2 across T1/T2/T3). Because the collapsed linear
+  router never selected a clone, every sleep verdict was
+  `quarantined: unverified evidence (None)` - the candidates genuinely had
+  **zero** episodic records. `SleepConsolidator.run` was honest; the wake phase
+  starved it.
+
+Locked by this audit (and by the frozen-base separability probe):
+
+- `capacity_factor=None` is the default for new arms: `capacity = batch size`,
+  `dropped_frac == 0.0`. `1.25` stays strictly opt-in so legacy B2/B3 preregs
+  reproduce byte-identically.
+- Spawn `delta_bpb = 0.25`, `max_experts = 4`, `min_consecutive = 4`,
+  `cooldown_docs = 16`, `ema_beta = 0.9` (supersedes the earlier `0.08`
+  proposal, which was calibrated before the seed-0 run).
+- `sleep.py` performs **0 gradient steps**: it only gates, promotes, rolls
+  back or quarantines. Promotion requires a clean verifier win; prior-task
+  regression rolls back; T1-only or absent evidence quarantines.
+- Frozen-base domain separability probe (no adapters, FP32, 64 windows/source):
+  nearest-centroid accuracy over T1/T2/T3/fw_replay is **94.1-94.5%** at every
+  captured layer (chance 25%). **Layer 8** is locked for the centroid bank: it
+  has the only clean positive within/between gap (`max between 0.8054 < min
+  within 0.8197`), the largest min-margin (`T2 vs fw_replay = 0.0414`) and the
+  best online-bank accuracy under slow EMA (`85.5%` vs `60.9%` frozen).
+  `sim_threshold = 0.8125` = midpoint of that gap; centroid update is slow
+  **EMA (`beta=0.9`)**. (Layer 12 scored marginally higher offline - 94.5% -
+  but its gap is negative, so it is unusable as an *unlabeled* bank.)
+- New arms (never overwriting `B*.json`):
+  - **`B2_proto`** (`learned_proto_k4`, K=4, r=16): resident `(K, ...)` stack,
+    no Switch aux (`aux_loss_weight = 0.0`), top-1 over the L8 frozen-base
+    centroid bank. A document claims a free slot when its max cosine is below
+    `sim_threshold`, else routes to `argmax`. The bank is updated with in-place
+    tensor writes (unchanged `data_ptr`) in a host-side per-document loop, so
+    the compiled forward only reads a static index tensor.
+  - **`B3_fixed`** (`spawn_sleep_moe_fixed`, `max_experts=4`, r=16): the seed-0
+    B3 spawn/sleep policy with the cosine-centroid router. A spawn seeds the new
+    slot's centroid from the triggering document's frozen-base key and opens a
+    `probation_docs = 48` window (`probation_margin = 0.78`) so the clone gets
+    gradients and true-tier episodic evidence (T2 task / T1 replay+synth).
+  - **`B0_r64`** (`oracle_k4_r64`, K=4 x r=64): identical oracle task routing to
+    B0 but r=64 per expert - 8,355,840 active params/task, 33,423,360 allocated.

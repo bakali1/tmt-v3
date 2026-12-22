@@ -26,7 +26,18 @@ from tmt3.cl import upload as cl_upload
 PHASE4B_PREFIX = "phase4b-"
 LATEST_REF = cl_upload.LATEST_REF
 FORBIDDEN_TAGS = frozenset(cl_upload.FORBIDDEN_TAGS)
-_TAG_RE = re.compile(r"^phase4b-(b[0-3])-s([0-9]+)$")
+_TAG_RE = re.compile(r"^phase4b-(b[0-3](?:r64|proto|fix)?)-s([0-9]+)$")
+#: Arm -> tag component.  Legacy B0-B3 keep their plain ``bN`` tags; the
+#: post-audit arms get guarded prefixes ``b0r64`` / ``b2proto`` / ``b3fix``.
+_TAG_ARMS = {
+    "b0": "b0",
+    "b1": "b1",
+    "b2": "b2",
+    "b3": "b3",
+    "b0_r64": "b0r64",
+    "b2_proto": "b2proto",
+    "b3_fixed": "b3fix",
+}
 #: Adapter tensor prefixes a Phase 4b package may carry (never base weights).
 ADAPTER_KEY_PREFIXES = ("moe.expert", "moe.router", "lora.")
 
@@ -37,13 +48,13 @@ class Phase4bUploadGuardError(ValueError):
 
 def expected_phase4b_tag(arm: str, seed: int) -> str:
     arm_norm = str(arm).strip().lower()
-    if arm_norm not in ("b0", "b1", "b2", "b3"):
+    if arm_norm not in _TAG_ARMS:
         raise Phase4bUploadGuardError(
-            f"invalid Phase 4b arm {arm!r}; expected B0..B3"
+            f"invalid Phase 4b arm {arm!r}; expected one of {sorted(_TAG_ARMS)}"
         )
     if isinstance(seed, bool) or int(seed) < 0:
         raise Phase4bUploadGuardError(f"seed must be a non-negative int, got {seed!r}")
-    return f"{PHASE4B_PREFIX}{arm_norm}-s{int(seed)}"
+    return f"{PHASE4B_PREFIX}{_TAG_ARMS[arm_norm]}-s{int(seed)}"
 
 
 def validate_phase4b_tag(tag: str, *, arm: str | None = None, seed: int | None = None) -> str:

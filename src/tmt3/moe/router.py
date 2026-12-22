@@ -12,16 +12,23 @@ Modes
              blended with the uniform distribution during a warmup window.
 ``oracle``   task-label routing: a label ``>= 0`` forces the one-hot expert,
              ``-1`` falls back to the learned (warmup-blended) distribution.
+``proto``    an unlabeled centroid bank over frozen-base pooled hidden states:
+             a document claims a free slot when its max cosine similarity is
+             below ``sim_threshold``, otherwise it routes to the nearest slot
+             and the bank is updated in place (``ema`` or ``frozen``).  The
+             host-side assignment is injected as ``proto_idx``; the compiled
+             forward only reads the resulting static index tensor.
 
 Load balancing
 --------------
 Switch-style auxiliary loss ``L_aux = alpha * K * sum_i f_i * P_i`` where
 ``f_i`` is the hard top-1 assignment fraction (detached) and ``P_i`` is the
-mean softmax probability.  Capacity at ``capacity_factor`` (default 1.25) is
-enforced on the selected assignments with a deterministic, stable-sort order
-(highest weight first, ties keep the lower document index, then the lower
-slot); dropped assignments keep their index but get weight 0, so the gather
-shape never changes.
+mean softmax probability.  Capacity is dropless by default (``capacity_factor
+is None`` -> ``capacity = batch size``, nothing dropped).  An opt-in
+``capacity_factor`` (legacy B2/B3 use 1.25) is enforced on the selected
+assignments with a deterministic, stable-sort order (highest weight first,
+ties keep the lower document index, then the lower slot); dropped assignments
+keep their index but get weight 0, so the gather shape never changes.
 
 Tie-breaking
 ------------
@@ -39,7 +46,10 @@ from typing import Any
 from tmt3.train import pretrain
 
 #: Routing modes.
-ROUTER_MODES = ("learned", "oracle")
+ROUTER_MODES = ("learned", "oracle", "proto")
+
+#: Centroid-bank update rules for the ``proto`` router.
+PROTO_UPDATE_RULES = ("ema", "frozen")
 
 
 def _torch():
@@ -61,7 +71,14 @@ class RouterConfig:
     mode: str = "learned"
     warmup_steps: int = 0
     aux_alpha: float = 0.01
-    capacity_factor: float | None = 1.25
+    capacity_factor: float | None = None
+    # -- proto routing (ignored by learned/oracle) -----------------------
+    proto_layer: int = 8
+    sim_threshold: float = 0.8125
+    ema_beta: float = 0.9
+    centroid_update: str = "ema"
+    probation_docs: int = 0
+    probation_margin: float = 0.0
 
     def __post_init__(self) -> None:
         if isinstance(self.n_experts, bool) or not isinstance(self.n_experts, int) or self.n_experts < 1:
@@ -82,6 +99,21 @@ class RouterConfig:
             raise ValueError(
                 f"capacity_factor must be > 0 or None, got {self.capacity_factor!r}"
             )
+        if int(self.proto_layer) < 0:
+            raise ValueError(f"proto_layer must be >= 0, got {self.proto_layer!r}")
+        if not (0.0 <= float(self.sim_threshold) <= 1.0):
+            raise ValueError(
+                f"sim_threshold must be in [0, 1], got {self.sim_threshold!r}"
+            )
+        if not (0.0 < float(self.ema_beta) <= 1.0):
+            raise ValueError(f"ema_beta must be in (0, 1], got {self.ema_beta!r}")
+        if self.centroid_update not in PROTO_UPDATE_RULES:
+            raise ValueError(
+                f"centroid_update must be one of {PROTO_UPDATE_RULES}, "
+                f"got {self.centroid_update!r}"
+            )
+        if int(self.probation_docs) < 0:
+            raise ValueError("probation_docs must be >= 0")
 
 
 @dataclass
@@ -115,18 +147,22 @@ def topk_deterministic(probs, k: int):
     return idx, weights
 
 
-def capacity_mask(probs, top_idx, top_weights, capacity_factor: float):
+def capacity_mask(probs, top_idx, top_weights, capacity_factor: float | None):
     """Deterministic capacity filter over the selected assignments.
 
-    Returns ``(masked_weights, dropped_fraction, capacity)``.  ``capacity`` is
-    ``ceil(capacity_factor * B / K)`` assignments per expert (at least 1).
-    Assignments are ranked by weight (stable: lower document index, then lower
-    slot wins a tie); a dropped assignment keeps its expert index with weight 0
-    so every gather shape stays static.
+    Returns ``(masked_weights, dropped_fraction, capacity)``.  With
+    ``capacity_factor=None`` the arm is dropless: ``capacity = B`` (every
+    document fits its expert) and ``dropped_fraction`` is exactly 0.  Otherwise
+    ``capacity`` is ``ceil(capacity_factor * B / K)`` assignments per expert
+    (at least 1).  Assignments are ranked by weight (stable: lower document
+    index, then lower slot wins a tie); a dropped assignment keeps its expert
+    index with weight 0 so every gather shape stays static.
     """
     torch = _torch()
     b, k = int(top_idx.shape[0]), int(top_idx.shape[1])
     n_experts = int(probs.shape[-1])
+    if capacity_factor is None:
+        return top_weights, torch.zeros((), dtype=top_weights.dtype, device=top_weights.device), b
     capacity = max(1, int(math.ceil(float(capacity_factor) * b / n_experts)))
     flat_idx = top_idx.reshape(-1)
     flat_w = top_weights.reshape(-1)
@@ -165,7 +201,28 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
         torch = _torch()
         self.config = config or RouterConfig()
         self.d_model = int(d_model)
-        self.proj = torch.nn.Linear(self.d_model, self.config.n_experts, bias=True)
+        self.is_proto = self.config.mode == "proto"
+        if self.is_proto:
+            # The proto router has no linear projection: its "router" is the
+            # unlabeled centroid bank below (buffers, never optimizer state).
+            self.proj = None
+            self.register_buffer(
+                "proto_centroids", torch.zeros(self.config.n_experts, self.d_model)
+            )
+            self.register_buffer(
+                "proto_counts", torch.zeros(self.config.n_experts, dtype=torch.long)
+            )
+            self.register_buffer(
+                "proto_filled", torch.zeros(self.config.n_experts, dtype=torch.bool)
+            )
+            # Per-slot probation window (spawn: force docs near the seed).
+            self.register_buffer(
+                "proto_probation", torch.zeros(self.config.n_experts, dtype=torch.long)
+            )
+            self._proto_idx = None
+        else:
+            self.proj = torch.nn.Linear(self.d_model, self.config.n_experts, bias=True)
+            self._proto_idx = None
         self.register_buffer(
             "active_mask",
             torch.ones(self.config.n_experts, dtype=torch.bool),
@@ -184,9 +241,145 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
         torch = _torch()
         warmup = int(self.config.warmup_steps)
         if warmup <= 0:
-            return torch.ones((), dtype=torch.float32, device=self.proj.weight.device)
-        value = torch.as_tensor(step, dtype=torch.float32, device=self.proj.weight.device)
+            return torch.ones((), dtype=torch.float32, device=self.active_mask.device)
+        value = torch.as_tensor(step, dtype=torch.float32, device=self.active_mask.device)
         return (value / float(warmup)).clamp(0.0, 1.0)
+
+    # -- proto centroid bank (host-side, in-place) -------------------------
+    def _normalize(self, keys):
+        torch = _torch()
+        return torch.nn.functional.normalize(keys.float(), dim=-1)
+
+    def _update_slot(self, slot: int, x, beta: float) -> None:
+        torch = _torch()
+        with torch.no_grad():
+            if self.config.centroid_update == "ema":
+                blended = (1.0 - beta) * self.proto_centroids[slot] + beta * x
+                self.proto_centroids[slot].copy_(
+                    torch.nn.functional.normalize(blended, dim=-1)
+                )
+            self.proto_counts[slot] += 1
+
+    def proto_assign(self, keys, *, update: bool = True):
+        """Host-side unlabeled assignment; updates the bank in place.
+
+        Returns the ``(B, 1)`` expert index tensor and stores it as
+        ``proto_idx`` for the next compiled forward.  Centroid writes use
+        ``copy_``/indexed assignment so every buffer ``data_ptr`` is unchanged.
+        """
+        torch = _torch()
+        with torch.no_grad():
+            keys = self._normalize(keys.detach())
+            thresh = float(self.config.sim_threshold)
+            beta = float(self.config.ema_beta)
+            margin = float(self.config.probation_margin)
+            out: list[int] = []
+            for b in range(int(keys.shape[0])):
+                x = keys[b]
+                sims = self.proto_centroids @ x
+                avail = self.proto_filled & self.active_mask
+                neg_inf = torch.finfo(sims.dtype).min
+                # probation window: force docs close to a freshly seeded slot
+                prob_sims = sims.masked_fill(~(avail & (self.proto_probation > 0)), neg_inf)
+                if bool((self.proto_probation > 0).any()) and float(prob_sims.max()) >= margin:
+                    slot = int(torch.argmax(prob_sims).item())
+                    out.append(slot)
+                    if update:
+                        self._update_slot(slot, x, beta)
+                        self.proto_probation[slot] = torch.clamp_min(
+                            self.proto_probation[slot] - 1, 0
+                        )
+                    continue
+                # Only *active* slots may be claimed: a spawn activates the
+                # slot before seeding it, so B3_fixed never claims a slot the
+                # spawner has not opened.
+                free = (self.active_mask & ~self.proto_filled).nonzero()
+                best = sims.masked_fill(~avail, neg_inf)
+                if int(free.numel()) and (
+                    not bool(avail.any()) or float(best.max()) < thresh
+                ):
+                    slot = int(free[0].item())
+                    out.append(slot)
+                    if update:
+                        self.proto_centroids[slot].copy_(x)
+                        self.proto_counts[slot] = 1
+                        self.proto_filled[slot] = True
+                    continue
+                slot = int(torch.argmax(best).item())
+                out.append(slot)
+                if update:
+                    self._update_slot(slot, x, beta)
+        idx = torch.tensor(out, dtype=torch.long, device=keys.device).reshape(-1, 1)
+        self._proto_idx = idx.detach()
+        return idx
+
+    def seed_centroid(self, slot: int, key) -> None:
+        """Spawn hook: seed ``slot`` from a frozen-base key and open probation."""
+        torch = _torch()
+        with torch.no_grad():
+            x = self._normalize(key.reshape(1, -1))[0]
+            self.proto_centroids[int(slot)].copy_(x)
+            self.proto_counts[int(slot)] = 1
+            self.proto_filled[int(slot)] = True
+            if int(self.config.probation_docs) > 0:
+                self.proto_probation[int(slot)] = int(self.config.probation_docs)
+
+    def reset_proto(self) -> None:
+        torch = _torch()
+        with torch.no_grad():
+            self.proto_centroids.zero_()
+            self.proto_counts.zero_()
+            self.proto_filled.fill_(False)
+            self.proto_probation.zero_()
+        self._proto_idx = None
+
+    def proto_report(self) -> dict[str, Any]:
+        torch = _torch()
+        occupied = self.proto_filled & self.active_mask
+        return {
+            "mode": "proto",
+            "layer": int(self.config.proto_layer),
+            "sim_threshold": float(self.config.sim_threshold),
+            "centroid_update": str(self.config.centroid_update),
+            "ema_beta": float(self.config.ema_beta),
+            "probation_docs": int(self.config.probation_docs),
+            "probation_margin": float(self.config.probation_margin),
+            "active_slots": int(self.active_mask.sum().item()),
+            "filled_slots": int(occupied.sum().item()),
+            "counts": [int(v) for v in self.proto_counts.tolist()],
+            "centroid_data_ptrs": [int(self.proto_centroids.data_ptr())],
+        }
+
+    def _route_proto(self, pooled) -> RouterOutput:
+        torch = _torch()
+        idx = self._proto_idx
+        if idx is None or int(idx.shape[0]) != int(pooled.shape[0]):
+            # Fallback for a bare forward (no host assignment yet): nearest
+            # filled slot, never claims or updates.
+            keys = self._normalize(pooled.detach())
+            sims = keys @ self.proto_centroids.T
+            sims = sims.masked_fill(
+                ~(self.proto_filled & self.active_mask)[None, :],
+                torch.finfo(sims.dtype).min,
+            )
+            idx = sims.argmax(dim=-1, keepdim=True)
+        probs = torch.zeros(
+            int(pooled.shape[0]),
+            int(self.config.n_experts),
+            dtype=torch.float32,
+            device=pooled.device,
+        )
+        probs.scatter_(1, idx, 1.0)
+        zeros = torch.zeros((), dtype=torch.float32, device=pooled.device)
+        return RouterOutput(
+            probs=probs,
+            top_idx=idx,
+            top_weights=torch.ones_like(probs[:, :1]),
+            aux_loss=None,
+            capacity=int(pooled.shape[0]),
+            dropped_fraction=zeros,
+            warmup_lambda=torch.ones((), dtype=torch.float32, device=pooled.device),
+        )
 
     def route(self, pooled, *, labels=None, step=0) -> RouterOutput:
         """Route a batch of pooled document vectors.
@@ -196,6 +389,9 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
         and ``-1`` routes freely.
         """
         torch = _torch()
+        if self.is_proto:
+            return self._route_proto(pooled)
+
         logits = self.proj(pooled)
         mask = self.active_mask
         logits = logits.masked_fill(~mask, float("-inf"))
@@ -235,13 +431,12 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
             else None
         )
 
-        if self.config.capacity_factor is None:
-            dropped = torch.zeros((), dtype=probs.dtype, device=probs.device)
-            capacity = None
-        else:
-            top_weights, dropped, capacity = capacity_mask(
-                probs, top_idx, top_weights, float(self.config.capacity_factor)
-            )
+        top_weights, dropped, capacity = capacity_mask(
+            probs,
+            top_idx,
+            top_weights,
+            None if self.config.capacity_factor is None else float(self.config.capacity_factor),
+        )
         return RouterOutput(
             probs=probs,
             top_idx=top_idx,
@@ -255,6 +450,7 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
 
 __all__ = [
     "MoERouter",
+    "PROTO_UPDATE_RULES",
     "ROUTER_MODES",
     "RouterConfig",
     "RouterOutput",

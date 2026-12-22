@@ -951,3 +951,214 @@ def test_cli_slot_hotswap_smoke(fixture_corpus, fixture_probes, tmp_path, capsys
     assert artifact["moe"]["slot_count"] == 2
     assert artifact["moe"]["slot_swaps"] >= 1
     assert artifact["checkpoints"] == []  # packages need resident mode
+
+
+# ---------------------------------------------------------------------------
+# 12. dropless capacity + proto arms (post-audit fixes)
+# ---------------------------------------------------------------------------
+@requires_torch
+def test_capacity_none_is_dropless_while_legacy_125_still_drops():
+    # All 8 documents route to expert 0.
+    probs = torch.zeros(8, 4)
+    probs[:, 0] = 1.0
+    idx, weights = moe_router.topk_deterministic(probs, 1)
+
+    masked, dropped, capacity = moe_router.capacity_mask(probs, idx, weights, None)
+    assert capacity == 8                       # capacity = batch size
+    assert float(dropped) == 0.0                # nothing silently dropped
+    assert float(masked.sum()) == 8.0
+
+    # Opt-in legacy capacity factor reproduces the old ceil(1.25 * B / K) = 3.
+    masked, dropped, capacity = moe_router.capacity_mask(probs, idx, weights, 1.25)
+    assert capacity == 3
+    assert float(dropped) == pytest.approx(5 / 8)
+    assert float(masked.sum()) == 3.0
+
+    # And through the full route() path (default is now dropless).
+    router = moe_router.MoERouter(8, moe_router.RouterConfig(n_experts=4))
+    out = router.route(torch.randn(8, 8), labels=torch.zeros(8, dtype=torch.long))
+    assert out.capacity == 8
+    assert float(out.dropped_fraction) == 0.0
+
+
+@requires_torch
+def test_b2_proto_routes_orthogonal_clusters_without_aux_and_keeps_data_ptrs():
+    config = moe_router.RouterConfig(
+        n_experts=8, mode="proto", sim_threshold=0.9, ema_beta=0.9
+    )
+    router = moe_router.MoERouter(16, config)
+    torch.manual_seed(0)
+    # Eight well-separated clusters: one direction repeated per cluster.
+    basis = torch.nn.functional.normalize(torch.randn(4, 16), dim=-1)
+    keys = torch.cat([basis[i] + 0.01 * torch.randn(3, 16) for i in range(4)])
+    keys = torch.nn.functional.normalize(keys, dim=-1)
+
+    ptr = router.proto_centroids.data_ptr()
+    counts_ptr = router.proto_counts.data_ptr()
+    assignment = router.proto_assign(keys).reshape(-1).tolist()
+    # Each of the four clusters owns a distinct slot.
+    for cluster in range(4):
+        slots = assignment[cluster * 3 : (cluster + 1) * 3]
+        assert len(set(slots)) == 1
+    assert len(set(assignment)) == 4
+    # In-place writes never reallocate the bank.
+    assert router.proto_centroids.data_ptr() == ptr
+    assert router.proto_counts.data_ptr() == counts_ptr
+
+    # No Switch aux loss in proto mode.
+    out = router.route(torch.randn(4, 16))
+    assert out.aux_loss is None
+    assert out.capacity == 4 and float(out.dropped_fraction) == 0.0
+
+
+def test_legacy_arm_set_is_pinned_for_prereg_hashes():
+    # ARMS is hashed into every prereg payload; it must stay the legacy four.
+    assert moe_arms.ARMS == ("B0", "B1", "B2", "B3")
+    assert set(moe_arms.EXTRA_ARMS).isdisjoint(moe_arms.ARMS)
+    assert moe_arms.ALL_ARMS == moe_arms.ARMS + moe_arms.EXTRA_ARMS
+    assert moe_arms.display_name("B2_PROTO") == "B2_proto"
+
+
+@requires_torch
+def test_b2_proto_stage_logs_per_source_histograms(fixture_corpus):
+    from tmt3.cl import data as cl_data
+
+    cfg = phase4b.Phase4bConfig(
+        arm="B2_proto", device="cpu", precision="fp32", batch_size=4,
+        grad_accum=1, steps_per_task=1, smoke_steps=1,
+        data_dir=str(fixture_corpus),
+    )
+    corpus = cl_data.load_corpus(Path(fixture_corpus), verify_disjoint=True)
+    model = cl_train.build_model(
+        cl_train.build_pretrain_config(
+            substrate=cfg.substrate, seq_len=cfg.seq_len,
+            batch_size=cfg.batch_size, seed=cfg.seed, out_dir="runs/test",
+        ),
+        device=torch.device("cpu"),
+    )
+    stack = moe_arms.build_arm_stack(model, cfg.arm_norm, seed=0)
+    optimizer, _ = moe_arms.build_moe_optimizer(stack, cfg.arm_norm)
+    params = [p for g in optimizer.param_groups for p in g["params"]]
+    state = phase4b._TrainState(
+        optimizer=optimizer, optimizer_report={}, params=params,
+        stack=stack, grad_clip=1.0,
+    )
+    report = phase4b._train_stage_moe(
+        cfg, model, model, corpus, state, stage_index=0, steps=1,
+        device=torch.device("cpu"),
+    )
+    router = report["router"]
+    assert set(router["source_routing"]) == set(cl_data.SOURCE_ORDER)
+    assert sum(v["total"] for v in router["source_routing"].values()) == 4
+    assert router["dropped_fraction_mean"] == 0.0
+    assert router["capacity"] == 4
+    assert router["proto"]["mode"] == "proto"
+
+
+@requires_torch
+def test_b3_fixed_spawn_seeds_probation_stores_evidence_and_sleeps():
+    import hashlib
+
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B3_FIXED", seed=0)
+    spawner = moe_spawn.SurpriseSpawner(
+        moe_spawn.SpawnConfig(
+            delta_bpb=0.25, min_consecutive=2, max_experts=4,
+            symmetry_noise=0.02, ema_beta=0.5, cooldown_docs=0,
+        ),
+        stack,
+        seed=0,
+    )
+    torch.manual_seed(3)
+    keys = torch.nn.functional.normalize(torch.randn(4, 32), dim=-1)
+    events = spawner.observe([0.5, 0.5, 2.0, 2.0], stage="T1", step=0, keys=keys)
+    assert len(events) == 1
+    spawned = events[0].expert_id
+    # Centroid seeded from the triggering document and probation opened.
+    assert bool(stack.router.proto_filled[spawned])
+    assert int(stack.router.proto_probation[spawned]) == 48
+
+    # A document close to the seed is forced onto the clone.
+    near = torch.nn.functional.normalize(keys[3] + 0.01 * torch.randn(32), dim=-1)[None]
+    assignment = int(stack.proto_assign(near).item())
+    assert assignment == spawned
+    assert int(stack.router.proto_probation[spawned]) == 47
+
+    # Episodic records carry the true source trust tier (T2 task / T1 aux).
+    store = moe_sleep.EpisodicSlotStore()
+    for tier in ("T2", "T1"):
+        store.add(
+            stage="T1", step=0, expert_id=spawned, source="task" if tier == "T2" else "fw_replay",
+            loss_bpb=1.0, surprise_bpb=0.3, trust_tier=tier,
+            payload_sha256=hashlib.sha256(b"x").hexdigest(),
+        )
+    assert [r.trust_tier for r in store.records(expert_id=spawned)] == ["T2", "T1"]
+
+    # Clean win promotes.
+    consolidator = moe_sleep.SleepConsolidator(
+        stack, store, moe_sleep.SleepConfig(min_trust_tier="T2", promote_delta_bpb=0.01)
+    )
+    report = consolidator.run("T1", lambda e, s: {"delta_bpb": -0.05, "prior_delta_bpb": {}})
+    assert report.verdicts[0]["decision"] == "promoted"
+
+    # Prior-task regression rolls back (re-arm the candidate for a new cycle).
+    stack.set_expert_metadata(spawned, status="spawned")
+    store2 = moe_sleep.EpisodicSlotStore()
+    store2.add(
+        stage="T1", step=0, expert_id=spawned, source="task", loss_bpb=1.0,
+        surprise_bpb=0.3, trust_tier="T2",
+        payload_sha256=hashlib.sha256(b"y").hexdigest(),
+    )
+    consolidator2 = moe_sleep.SleepConsolidator(
+        stack, store2, moe_sleep.SleepConfig(min_trust_tier="T2", promote_delta_bpb=0.01)
+    )
+    report2 = consolidator2.run(
+        "T1", lambda e, s: {"delta_bpb": -0.05, "prior_delta_bpb": {"T0": 0.2}}
+    )
+    assert report2.verdicts[0]["decision"] == "rolled_back"
+
+    # T1-only evidence quarantines (never a silent promote).
+    stack.activate_expert(spawned)
+    stack.set_expert_metadata(spawned, status="spawned")
+    store3 = moe_sleep.EpisodicSlotStore()
+    store3.add(
+        stage="T1", step=0, expert_id=spawned, source="synth", loss_bpb=1.0,
+        surprise_bpb=0.3, trust_tier="T1",
+        payload_sha256=hashlib.sha256(b"z").hexdigest(),
+    )
+    consolidator3 = moe_sleep.SleepConsolidator(
+        stack, store3, moe_sleep.SleepConfig(min_trust_tier="T2")
+    )
+    report3 = consolidator3.run("T1", lambda e, s: {"delta_bpb": -0.05})
+    assert report3.verdicts[0]["decision"] == "quarantined"
+    assert report3.verdicts[0]["reason"] == "unverified evidence (T1)"
+
+
+@requires_torch
+def test_b0_r64_param_counts_and_task_isolation():
+    counts = moe_arms.expected_param_counts("B0_R64")
+    assert counts["expert_per_unit"] == 8_355_840       # one r64 expert per task
+    assert counts["expert_allocated"] == 33_423_360     # K=4 x r64
+    assert counts["router"] == 2_564
+    assert counts["trainable_initial"] == 33_425_924
+
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B0_R64", seed=0)
+    optimizer, report = moe_arms.build_moe_optimizer(stack, "B0_R64")
+    assert report["reset_optimizer"] is True
+    snapshots = {e: stack.export_expert_state(e) for e in range(4)}
+    generator = torch.Generator().manual_seed(0)
+    inputs = torch.randint(0, 256, (4, 32), generator=generator)
+    targets = torch.randint(0, 256, (4, 32), generator=generator)
+    stack.set_step(0)
+    stack.set_labels(torch.full((4,), 2, dtype=torch.long))
+    loss, _ = phase4b._forward_loss_moe(
+        model, inputs.numpy(), targets.numpy(), torch.device("cpu"), False
+    )
+    (loss + stack.pop_aux_loss()).backward()
+    stack.protect_unselected(optimizer, selected={2})
+    optimizer.step()
+    stack.restore_unselected(optimizer)
+    for expert in (0, 1, 3):
+        assert _all_bit_equal(stack.export_expert_state(expert), snapshots[expert])
+    assert not _all_bit_equal(stack.export_expert_state(2), snapshots[2])

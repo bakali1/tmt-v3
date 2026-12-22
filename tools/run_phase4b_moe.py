@@ -87,6 +87,19 @@ DEFAULT_MAX_EVAL_BYTES = cl_eval.DEFAULT_MAX_EVAL_BYTES
 LN2 = math.log(2.0)
 
 
+def _assignment_entropy(counts: Sequence[int]) -> float:
+    """Shannon entropy (nats) of a routing histogram; ``ln K`` when uniform."""
+    total = float(sum(int(c) for c in counts))
+    if total <= 0:
+        return 0.0
+    entropy = 0.0
+    for count in counts:
+        if int(count) > 0:
+            p = float(count) / total
+            entropy -= p * math.log(p)
+    return entropy
+
+
 class Phase4bError(RuntimeError):
     """A Phase 4b run/configuration error."""
 
@@ -216,12 +229,20 @@ class Phase4bConfig:
     def resolved_out(self) -> Path:
         if self.out:
             return Path(self.out)
+        if self.arm_norm in moe_arms.EXTRA_ARMS:
+            # Never overwrite the audited B*.json artifacts.
+            return (
+                Path("results") / "phase4b"
+                / f"{moe_arms.display_name(self.arm_norm)}.json"
+            )
         return Path("results") / f"phase4b-{self.arm_norm.lower()}-s{int(self.seed)}.json"
 
     def validate(self) -> None:
         arm = self.arm_norm
-        if arm not in moe_arms.ARMS:
-            raise Phase4bError(f"unknown arm {self.arm!r}; expected one of {moe_arms.ARMS}")
+        if arm not in moe_arms.ALL_ARMS:
+            raise Phase4bError(
+                f"unknown arm {self.arm!r}; expected one of {moe_arms.ALL_ARMS}"
+            )
         if isinstance(self.seed, bool) or not isinstance(self.seed, int) or self.seed < 0:
             raise Phase4bError(f"seed must be a non-negative int, got {self.seed!r}")
         if self.device not in ("cpu", "cuda", "auto"):
@@ -285,7 +306,7 @@ class Phase4bConfig:
                 "max-eval-bytes must be >= 80,003 so the 3 x 20,000 B CE slices "
                 f"are disjoint; got {self.max_eval_bytes!r}"
             )
-        if self.upload and self.arm_norm not in moe_arms.ARMS:
+        if self.upload and self.arm_norm not in moe_arms.ALL_ARMS:
             raise Phase4bError(f"no Phase 4b upload for arm {self.arm_norm}")
 
     def scaffold(self) -> dict[str, Any]:
@@ -553,11 +574,11 @@ def prereg_payload(
             "compile_safe": "static (K, ...) tensors, tensor-gather selection",
         },
         "spawn": {
-            "enabled": selected == "B3",
+            "enabled": selected in ("B3", "B3_FIXED"),
             **spawn_cfg,
         },
         "sleep": {
-            "enabled": selected == "B3",
+            "enabled": selected in ("B3", "B3_FIXED"),
             **sleep_cfg,
             "store": "append-only episodic slot store",
             "policy": (
@@ -600,6 +621,10 @@ def prereg_payload(
         "precision": cfg.precision,
         "seed": int(cfg.seed),
     }
+    # Proto routing details are pinned only for the post-audit arms, so the
+    # legacy B0-B3 payloads (and their hashes) stay byte-identical.
+    if hp.get("proto") is not None:
+        payload["routing"]["proto"] = dict(hp["proto"])
     return payload
 
 
@@ -837,7 +862,7 @@ def document_labels(
         # A single expert has nothing to route between.
         labels[:] = 0
         return labels
-    oracle = cfg.arm_norm == "B0"
+    oracle = cfg.arm_norm in ("B0", "B0_R64")
     label_replay = oracle or cfg.resolved_replay_routing == "label"
     if oracle:
         labels[choices == 0] = 1 + int(stage_index)  # task -> its domain expert
@@ -1006,6 +1031,9 @@ def _train_stage_moe(
         "capacity": None,
     }
     spawn_events: list[dict[str, Any]] = []
+    proto = bool(getattr(stack.router, "is_proto", False))
+    source_routing = {name: [0] * n_experts for name in cl_data.SOURCE_ORDER}
+    source_totals = {name: 0 for name in cl_data.SOURCE_ORDER}
     for local_step in range(int(steps)):
         inputs, targets = stream.batch_for_step(local_step)
         labels = document_labels(
@@ -1018,12 +1046,22 @@ def _train_stage_moe(
         doc_losses: list[float] = []
         doc_experts: list[int] = []
         doc_bytes: list[bytes] = []
+        step_keys: list[Any] = []
         selected_union: set[int] = set()
         finite = True
         unscaled = False
         for micro in range(grad_accum):
             lo = micro * micro_batch
             hi = lo + micro_batch
+            if proto:
+                # Extra frozen-base forward: keys never drift with the adapter
+                # state (adapters are inactive during this pass).
+                ids = torch.from_numpy(
+                    np.asarray(inputs[lo:hi]).astype(np.int64, copy=False)
+                ).to(device)
+                keys = stack.extract_keys(model, ids)
+                stack.proto_assign(keys)
+                step_keys.append(keys.detach())
             stack.set_labels(torch.from_numpy(labels[lo:hi]))
             loss, per_doc = _forward_loss_moe(
                 forward_model, inputs[lo:hi], targets[lo:hi], device, use_amp
@@ -1051,8 +1089,12 @@ def _train_stage_moe(
             else:
                 selected_union.update(int(v) for v in routing.top_idx.detach().reshape(-1).tolist())
         if state.spawner is not None and finite:
+            spawn_keys = torch.cat(step_keys, dim=0) if step_keys else None
             events = state.spawner.observe(
-                doc_losses, stage=stage_name, step=state.global_step
+                doc_losses,
+                stage=stage_name,
+                step=state.global_step,
+                keys=spawn_keys,
             )
             spawn_events.extend(event.to_dict() for event in events)
         if state.store is not None and finite:
@@ -1079,6 +1121,17 @@ def _train_stage_moe(
                     trust_tier=_trust_tier_for_source(choice),
                     payload_sha256=hashlib.sha256(doc_bytes[doc_index]).hexdigest(),
                 )
+        if finite and doc_experts:
+            # Per-source routing histogram (task / fw_replay / synth), split
+            # from the mixed stream so balance can be read per source.
+            for doc_index, expert in enumerate(doc_experts):
+                choice = int(
+                    stream.choices[local_step * micro_batch * grad_accum + doc_index]
+                )
+                source_name = cl_data.SOURCE_ORDER[choice]
+                source_totals[source_name] += 1
+                if 0 <= int(expert) < len(source_routing[source_name]):
+                    source_routing[source_name][int(expert)] += 1
         if finite and scaler is not None:
             scaler.unscale_(optimizer)
             unscaled = True
@@ -1137,6 +1190,19 @@ def _train_stage_moe(
         "dead_experts": [
             e for e, c in enumerate(router_stats["assignment_counts"]) if c == 0
         ],
+        "router_entropy": _assignment_entropy(router_stats["assignment_counts"]),
+        "source_routing": {
+            name: {
+                "counts": list(source_routing[name]),
+                "fractions": [
+                    v / source_totals[name] if source_totals[name] else 0.0
+                    for v in source_routing[name]
+                ],
+                "total": int(source_totals[name]),
+            }
+            for name in cl_data.SOURCE_ORDER
+        },
+        "proto": stack.proto_report() if proto else None,
     }
     return {
         "stage": stage_name,
@@ -1161,6 +1227,34 @@ def _train_stage_moe(
 # ---------------------------------------------------------------------------
 # evaluation (reuses the Phase 4a helpers; oracle labels per eval set)
 # ---------------------------------------------------------------------------
+def _proto_eval_policy(cfg: Phase4bConfig, stack, model, data: bytes, device):
+    """Pin one proto expert for an eval set from its frozen-base keys.
+
+    Eval runs one slice at a time (``B=1``), so a single-element ``proto_idx``
+    covers every slice of the set.  The bank is read-only here (``update=
+    False``): evaluation never mutates the centroids.
+    """
+    if not getattr(stack.router, "is_proto", False) or not data:
+        return None
+    torch = pretrain.torch
+    seq = int(cfg.seq_len)
+    raw = np.frombuffer(bytes(data), dtype=np.uint8)
+    if raw.size >= seq:
+        n = min(8, max(1, raw.size // seq))
+        chunk = raw[: n * seq].reshape(n, seq)
+    else:
+        chunk = raw[None, :]
+    ids = torch.from_numpy(chunk.astype(np.int64, copy=False)).to(device)
+    keys = stack.extract_keys(model, ids)
+    idx = stack.proto_assign(keys, update=False).reshape(-1)
+    counts = torch.bincount(idx, minlength=int(stack.n_experts))
+    slot = int(counts.argmax().item())
+    stack.router._proto_idx = torch.tensor(
+        [[slot]], dtype=torch.long, device=device
+    )
+    return slot
+
+
 def evaluate_stage_moe(
     cfg: Phase4bConfig,
     corpus: cl_data.Phase4aCorpus,
@@ -1186,7 +1280,7 @@ def evaluate_stage_moe(
     amp = bool(cfg.precision == "fp16-amp" and device.type == "cuda")
     eval_block = max(int(cfg.seq_len), 256)
     adapter = cl_eval.ArmLogprobs(model, block=eval_block, device=device, amp=amp)
-    oracle = cfg.arm_norm == "B0"
+    oracle = cfg.arm_norm in ("B0", "B0_R64")
     point: dict[str, Any] = {}
 
     def policy(expert: int) -> None:
@@ -1205,6 +1299,9 @@ def evaluate_stage_moe(
             continue
         policy(0)
         blobs = phase4a._load_probe_blobs(Path(path), cfg.max_eval_bytes)
+        routed = _proto_eval_policy(
+            cfg, stack, model, b"".join(blobs.values()), device
+        )
         result = phase4a._eval_ce_for_set(
             adapter,
             blobs,
@@ -1214,10 +1311,14 @@ def evaluate_stage_moe(
         )
         result["path_name"] = Path(path).name
         result["files"] = sorted(blobs)
+        result["routed_expert"] = routed
         point[set_name] = result
 
     for index, task in enumerate(TASK_ORDER):
         policy(1 + index)
+        routed = _proto_eval_policy(
+            cfg, stack, model, corpus.task_eval_bytes(task), device
+        )
         result = phase4a._eval_ce_for_set(
             adapter,
             {task: corpus.task_eval_bytes(task)},
@@ -1243,6 +1344,7 @@ def evaluate_stage_moe(
                 "overlap_guard": result.get("overlap_guard"),
                 "overlap_guard_bytes": result.get("overlap_guard_bytes"),
                 "routed_label": 1 + index if oracle else None,
+                "routed_expert": routed,
             }
         else:
             point[f"{task}_eval"] = {
@@ -1251,6 +1353,9 @@ def evaluate_stage_moe(
             }
 
     policy(0)
+    routed = _proto_eval_policy(
+        cfg, stack, model, corpus.fw_retain_bytes, device
+    )
     retention_result = phase4a._eval_ce_for_set(
         adapter,
         {"fw_retain_eval": corpus.fw_retain_bytes},
@@ -1259,6 +1364,7 @@ def evaluate_stage_moe(
         max_eval_bytes=cfg.max_eval_bytes,
     )
     retention_result["files"] = ["fw_retain_eval.txt"]
+    retention_result["routed_expert"] = routed
     point["fw_retain_eval"] = retention_result
 
     try:
@@ -1274,6 +1380,13 @@ def evaluate_stage_moe(
             "status": "FAILED",
             "reason": f"{type(exc).__name__}: {exc}",
         }
+    if isinstance(point.get("synth_fact_eval"), dict) and getattr(
+        stack.router, "is_proto", False
+    ):
+        idx = stack.router._proto_idx
+        point["synth_fact_eval"]["routed_expert"] = (
+            int(idx.reshape(-1)[0]) if idx is not None else None
+        )
 
     if cfg.generation_recall:
         try:
@@ -1351,7 +1464,7 @@ def run_phase4b(cfg: Phase4bConfig) -> dict[str, Any]:
     spawner = None
     store = None
     consolidator = None
-    if arm == "B3" and not cfg.eval_only:
+    if arm in ("B3", "B3_FIXED") and not cfg.eval_only:
         spawn_cfg = moe_spawn.SpawnConfig(**dict(cfg.hyperparams["spawn"]))
         spawner = moe_spawn.SurpriseSpawner(spawn_cfg, stack, seed=int(cfg.seed))
         store = moe_sleep.EpisodicSlotStore()

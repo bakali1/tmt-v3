@@ -28,7 +28,26 @@ from tmt3.cl import train as cl_train
 from tmt3.moe import experts as experts_mod
 from tmt3.train import pretrain
 
+#: The four pinned Phase 4b arms.  ``ARMS`` stays exactly this tuple because
+#: the pre-registration payload hashes it: adding to it would change the
+#: recorded B0-B3 prereg hashes.
 ARMS = ("B0", "B1", "B2", "B3")
+#: Follow-up arms fixed by the Phase 4b seed-0 audit (never overwrite B*).
+EXTRA_ARMS = ("B0_R64", "B2_PROTO", "B3_FIXED")
+ALL_ARMS = ARMS + EXTRA_ARMS
+
+#: Human/artifact names for the extra arms (``results/phase4b/<name>.json``).
+ARM_DISPLAY = {
+    "B0_R64": "B0_r64",
+    "B2_PROTO": "B2_proto",
+    "B3_FIXED": "B3_fixed",
+}
+
+
+def display_name(arm: str) -> str:
+    """Canonical mixed-case arm name (``B2_PROTO`` -> ``B2_proto``)."""
+    arm = str(arm).upper()
+    return ARM_DISPLAY.get(arm, arm)
 
 #: Matched compute budget every arm runs (b8 on T4 or b4 x accum 2 on rima).
 MATCHED_STEPS = 1_800
@@ -138,6 +157,100 @@ ARM_HYPERPARAMS: dict[str, dict[str, Any]] = {
             "max_gate_bytes": 360_000,
         },
     },
+    # -- post-audit arms (seed-0 B0-B3 findings) ---------------------------
+    "B0_R64": {
+        "kind": "oracle_k4_r64",
+        "n_experts": 4,
+        "max_experts": 4,
+        "rank": 64,
+        "alpha": 128.0,
+        "lora_scale": 2.0,
+        "routing": "oracle",
+        "top_k": 1,
+        "router_warmup": 0,
+        "aux_alpha": 0.0,
+        "capacity_factor": None,
+        "replay_routing": "label",
+        "replay_ratio": 0.25,
+        "lr": 3e-4,
+        "weight_decay": 0.01,
+        "grad_clip": 1.0,
+        "betas": (0.9, 0.95),
+        "reset_optimizer": True,
+    },
+    "B2_PROTO": {
+        "kind": "learned_proto_k4",
+        "n_experts": 4,
+        "max_experts": 4,
+        "rank": 16,
+        "alpha": 32.0,
+        "lora_scale": 2.0,
+        "routing": "proto",
+        "top_k": 1,
+        "router_warmup": 0,
+        "aux_alpha": 0.0,
+        "capacity_factor": None,
+        "replay_routing": "free",
+        "replay_ratio": 0.25,
+        "lr": 3e-4,
+        "weight_decay": 0.01,
+        "grad_clip": 1.0,
+        "betas": (0.9, 0.95),
+        "reset_optimizer": True,
+        "proto": {
+            "layer": 8,
+            "sim_threshold": 0.8125,
+            "ema_beta": 0.9,
+            "centroid_update": "ema",
+            "probation_docs": 0,
+            "probation_margin": 0.0,
+        },
+    },
+    "B3_FIXED": {
+        "kind": "spawn_sleep_moe_fixed",
+        "n_experts": 1,
+        "max_experts": 4,
+        "rank": 16,
+        "alpha": 32.0,
+        "lora_scale": 2.0,
+        "routing": "proto",
+        "top_k": 1,
+        "router_warmup": 0,
+        "aux_alpha": 0.0,
+        "capacity_factor": None,
+        "replay_routing": "free",
+        "replay_ratio": 0.25,
+        "lr": 3e-4,
+        "weight_decay": 0.01,
+        "grad_clip": 1.0,
+        "betas": (0.9, 0.95),
+        "reset_optimizer": True,
+        "proto": {
+            "layer": 8,
+            "sim_threshold": 0.8125,
+            "ema_beta": 0.9,
+            "centroid_update": "ema",
+            "probation_docs": 48,
+            "probation_margin": 0.78,
+        },
+        "spawn": {
+            "delta_bpb": 0.25,
+            "min_consecutive": 4,
+            "max_experts": 4,
+            "symmetry_noise": 0.02,
+            "ema_beta": 0.9,
+            "cooldown_docs": 16,
+        },
+        "sleep": {
+            "min_trust_tier": "T2",
+            "promote_delta_bpb": 0.01,
+            "regression_tol_bpb": 0.0,
+            "max_promotions": 1,
+            "max_rollbacks": 1,
+            "max_candidates": 4,
+            "max_gate_bytes": 360_000,
+        },
+    },
 }
 
 
@@ -179,7 +292,13 @@ def expected_param_counts(
         d_model=d_model, d_ff=d_ff, n_layers=n_layers, rank=rank,
         n_experts=allocated,
     )
-    router = router_param_count(d_model, allocated)
+    # The proto router is an untrainable centroid bank (buffers), not a
+    # linear projection, so it contributes zero optimizer parameters.
+    router = (
+        0
+        if str(hp["routing"]) == "proto"
+        else router_param_count(d_model, allocated)
+    )
     active_initial = expert_param_count(
         d_model=d_model, d_ff=d_ff, n_layers=n_layers, rank=rank,
         n_experts=int(hp["n_experts"]),
@@ -212,6 +331,22 @@ def assert_param_contract() -> dict[str, dict[str, int | None]]:
     assert table["B2"]["trainable_initial"] == 4 * r16 + 2_564
     assert table["B3"]["expert_active_initial"] == r16
     assert table["B3"]["expert_allocated"] == 4 * r16
+    # -- post-audit arms --------------------------------------------------
+    extra = {arm: expected_param_counts(arm) for arm in EXTRA_ARMS}
+    r64 = extra["B0_R64"]["expert_per_unit"]
+    assert r64 == B1_R64_PARAMS == 4 * r16
+    # B0_r64: 4 x r64 allocated (33,423,360) but one expert active per doc.
+    assert extra["B0_R64"]["expert_allocated"] == 4 * r64 == 33_423_360
+    assert extra["B0_R64"]["expert_active_initial"] == 4 * r64
+    assert extra["B0_R64"]["router"] == 2_564
+    # Proto arms: no linear router, so the adapter count is the whole
+    # trainable set (8,355,840 for B2_proto, 2,088,960 initial for B3_fixed).
+    assert extra["B2_PROTO"]["expert_allocated"] == 4 * r16 == 8_355_840
+    assert extra["B2_PROTO"]["router"] == 0
+    assert extra["B2_PROTO"]["trainable_initial"] == 8_355_840
+    assert extra["B3_FIXED"]["expert_active_initial"] == r16
+    assert extra["B3_FIXED"]["expert_allocated"] == 4 * r16
+    assert extra["B3_FIXED"]["router"] == 0
     return table
 
 
@@ -226,14 +361,15 @@ def build_arm_stack(
 ) -> experts_mod.ExpertStack:
     """Attach the arm's Adapter-MoE stack (base frozen, experts + router trainable)."""
     arm = str(arm).upper()
-    if arm not in ARMS:
-        raise ValueError(f"unknown arm {arm!r}; expected one of {ARMS}")
+    if arm not in ALL_ARMS:
+        raise ValueError(f"unknown arm {arm!r}; expected one of {ALL_ARMS}")
     hp = ARM_HYPERPARAMS[arm]
     allocated = int(max_experts or hp["max_experts"])
     if allocated < int(hp["n_experts"]):
         raise ValueError(
             f"max_experts {allocated} < arm's initial experts {hp['n_experts']}"
         )
+    proto = dict(hp.get("proto") or {})
     config = experts_mod.ExpertConfig(
         n_experts=int(hp["n_experts"]),
         max_experts=allocated,
@@ -246,6 +382,12 @@ def build_arm_stack(
         capacity_factor=hp["capacity_factor"],
         slot_count=slot_count,
         seed=int(seed),
+        proto_layer=int(proto.get("layer", 8)),
+        sim_threshold=float(proto.get("sim_threshold", 0.8125)),
+        ema_beta=float(proto.get("ema_beta", 0.9)),
+        centroid_update=str(proto.get("centroid_update", "ema")),
+        probation_docs=int(proto.get("probation_docs", 0)),
+        probation_margin=float(proto.get("probation_margin", 0.0)),
     )
     stack = experts_mod.attach_adapter_moe(model, config)
     if slot_count is not None and int(slot_count) < stack.n_experts:
@@ -320,8 +462,12 @@ def build_moe_optimizer(
 
 __all__ = [
     "A3_ADAPTER_PARAMS",
+    "ALL_ARMS",
     "ARMS",
+    "ARM_DISPLAY",
     "ARM_HYPERPARAMS",
+    "EXTRA_ARMS",
+    "display_name",
     "B1_R64_PARAMS",
     "EFFECTIVE_BATCH_TOKENS",
     "MATCHED_STEPS",

@@ -137,7 +137,15 @@ class SurpriseSpawner:
             out[name] = (value + noise).to(dtype=tensor.dtype)
         return out
 
-    def _spawn(self, *, stage: str, step: int, surprise: float, loss_bpb: float) -> SpawnEvent | None:
+    def _spawn(
+        self,
+        *,
+        stage: str,
+        step: int,
+        surprise: float,
+        loss_bpb: float,
+        key=None,
+    ) -> SpawnEvent | None:
         stack = self.stack
         if stack.active_expert_count() >= min(int(self.config.max_experts), stack.n_experts):
             self.refusals += 1
@@ -174,6 +182,11 @@ class SurpriseSpawner:
             status="spawned",
         )
         stack.record_parent_state(expert_id, parent_state)
+        if key is not None and getattr(stack.router, "is_proto", False):
+            # Seed the new slot's centroid from the triggering document's
+            # frozen-base key and open its probation window so the clone
+            # actually receives gradients and stores episodic evidence.
+            stack.seed_proto_centroid(expert_id, key)
         self.spawns += 1
         self.cooldown = int(self.config.cooldown_docs)
         event = SpawnEvent(
@@ -190,13 +203,17 @@ class SurpriseSpawner:
         return event
 
     def observe(
-        self, losses: Sequence[float], *, stage: str, step: int
+        self, losses: Sequence[float], *, stage: str, step: int, keys=None
     ) -> list[SpawnEvent]:
-        """Feed per-document losses (nats/token) and return any spawn events."""
+        """Feed per-document losses (nats/token) and return any spawn events.
+
+        ``keys`` (optional ``(N, d)`` frozen-base pooled keys aligned with
+        ``losses``) seeds the centroid of a freshly spawned proto slot.
+        """
         events: list[SpawnEvent] = []
         beta = float(self.config.ema_beta)
         self.last_surprises = []
-        for loss in losses:
+        for doc_index, loss in enumerate(losses):
             loss_bpb = float(loss) / LN2
             if self.ema is None:
                 self.ema = loss_bpb
@@ -213,8 +230,15 @@ class SurpriseSpawner:
             else:
                 self.streak = 0
             if self.streak >= int(self.config.min_consecutive):
+                key = None
+                if keys is not None and doc_index < int(keys.shape[0]):
+                    key = keys[doc_index]
                 event = self._spawn(
-                    stage=stage, step=step, surprise=surprise, loss_bpb=loss_bpb
+                    stage=stage,
+                    step=step,
+                    surprise=surprise,
+                    loss_bpb=loss_bpb,
+                    key=key,
                 )
                 if event is not None:
                     events.append(event)
