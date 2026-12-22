@@ -289,89 +289,26 @@ if torch is not None:
 
             @staticmethod
             def backward(ctx, grad_out):
-                fn = getattr(torch.ops.aten, "_efficient_attention_backward", None)
-                if fn is None:
-                    raise RuntimeError("memory-efficient attention backward is unavailable")
                 q, k, v, out, lse, seed, offset = ctx.saved_tensors
-                b, t, h, d = q.shape
-                window = ctx.window
-                scale = ctx.scale
-                grad_out = grad_out.contiguous()
-                dq = torch.empty_like(q)
-                dk = torch.zeros_like(k)
-                dv = torch.zeros_like(v)
-                chunk = 64
-
-                # Leading chunk: up to window + 64 query rows can share one call
-                # with top-left causality.  Every query block in it is visited at
-                # key_start == 0, so the kernel's direct store initialises all of
-                # dQ; the kernel also sums its own dK/dV internally, avoiding
-                # repeated cross-chunk accumulation.
-                first_end = min(t, window + chunk)
-                gq, gk, gv, _ = fn(
-                    grad_out[:, :first_end],
-                    q[:, :first_end],
-                    k[:, :first_end],
-                    v[:, :first_end],
-                    None,
-                    out[:, :first_end],
-                    None,
-                    None,
-                    first_end,
-                    first_end,
-                    lse[:, :, :first_end],
-                    0.0,
+                # The aten backward op has no usable meta registration (it omits
+                # the ``out`` argument), so tracing the chunked loop directly makes
+                # Dynamo/fake-tensor dispatch fail on a positional/keyword
+                # collision in ``meta__efficient_attention_backward``.  The
+                # registered custom op below is opaque to Dynamo, carries its own
+                # fake implementation, and calls the aten kernel with schema
+                # keywords unchanged.
+                dq, dk, dv = torch.ops.tmt3.window_attn_bwd_chunked(
+                    grad_out.contiguous(),
+                    q,
+                    k,
+                    v,
+                    out,
+                    lse,
                     seed,
                     offset,
-                    1,
-                    False,
-                    scale=scale,
-                    window_size=window,
+                    ctx.window,
+                    ctx.scale,
                 )
-                dq[:, :first_end].copy_(gq)
-                dk[:, :first_end].add_(gk)
-                dv[:, :first_end].add_(gv)
-
-                # Remaining 64-row query blocks: shifted lower-right causality plus
-                # a tiny additive bias for the lower window edge.  Each call has
-                # one query block, so key_start == 0 again initialises all of dQ.
-                lower_bias = None
-                for t0 in range(first_end, t, chunk):
-                    t1 = min(t, t0 + chunk)
-                    q_len = t1 - t0
-                    k0 = max(0, t0 - window)
-                    kv_len = min(t, t1) - k0
-                    if lower_bias is None:
-                        q_idx = torch.arange(q_len, device=q.device)[:, None]
-                        k_idx = torch.arange(kv_len, device=q.device)[None, :]
-                        mask = torch.zeros(
-                            q_len, kv_len, device=q.device, dtype=q.dtype
-                        ).masked_fill(k_idx <= q_idx, float("-inf"))
-                        lower_bias = mask.view(1, 1, q_len, kv_len).expand(
-                            b, h, q_len, kv_len
-                        )
-                    gq, gk, gv, _ = fn(
-                        grad_out[:, t0:t1],
-                        q[:, t0:t1],
-                        k[:, k0:k0 + kv_len],
-                        v[:, k0:k0 + kv_len],
-                        lower_bias,
-                        out[:, t0:t1],
-                        None,
-                        None,
-                        q_len,
-                        kv_len,
-                        lse[:, :, t0:t1],
-                        0.0,
-                        seed,
-                        offset,
-                        2,
-                        False,
-                        scale=scale,
-                    )
-                    dq[:, t0:t1].copy_(gq)
-                    dk[:, k0:k0 + kv_len].add_(gk)
-                    dv[:, k0:k0 + kv_len].add_(gv)
                 return dq, dk, dv, None, None
 
 
@@ -462,6 +399,112 @@ if torch is not None:
             return gq, gk, gv, None, None
 
         window_attn_fwd.register_autograd(_window_attn_backward, setup_context=_window_attn_setup_context)
+
+        @torch.library.custom_op("tmt3::window_attn_bwd_chunked", mutates_args=())
+        def window_attn_bwd_chunked(
+            grad_out: torch.Tensor,
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            out: torch.Tensor,
+            lse: torch.Tensor,
+            seed: torch.Tensor,
+            offset: torch.Tensor,
+            window: int,
+            scale: float,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            """Block-chunked memory-efficient backward for the FP32 path.
+
+            Calls the aten kernel with keyword arguments matching its schema.
+            It is a custom op (with a fake implementation) so ``torch.compile``
+            never feeds this call through ``meta__efficient_attention_backward``,
+            whose signature is missing ``out`` in both torch 2.7 and 2.14 and
+            otherwise collides on ``scale`` (and rejects ``window_size``).
+            """
+            b, t, h, d = q.shape
+            grad_out = grad_out.contiguous()
+            dq = torch.empty_like(q)
+            dk = torch.zeros_like(k)
+            dv = torch.zeros_like(v)
+            chunk = 64
+
+            # Leading chunk: up to window + 64 query rows can share one call
+            # with top-left causality.  Every query block in it is visited at
+            # key_start == 0, so the kernel's direct store initialises all of
+            # dQ; the kernel also sums its own dK/dV internally, avoiding
+            # repeated cross-chunk accumulation.
+            first_end = min(t, int(window) + chunk)
+            gq, gk, gv, _ = torch.ops.aten._efficient_attention_backward(
+                grad_out_=grad_out[:, :first_end],
+                query=q[:, :first_end],
+                key=k[:, :first_end],
+                value=v[:, :first_end],
+                bias=None,
+                out=out[:, :first_end],
+                cu_seqlens_q=None,
+                cu_seqlens_k=None,
+                max_seqlen_q=first_end,
+                max_seqlen_k=first_end,
+                logsumexp=lse[:, :, :first_end],
+                dropout_p=0.0,
+                philox_seed=seed,
+                philox_offset=offset,
+                custom_mask_type=1,
+                bias_requires_grad=False,
+                scale=float(scale),
+                window_size=int(window),
+            )
+            dq[:, :first_end].copy_(gq)
+            dk[:, :first_end].add_(gk)
+            dv[:, :first_end].add_(gv)
+
+            # Remaining 64-row query blocks: shifted lower-right causality plus
+            # a tiny additive bias for the lower window edge.  Each call has
+            # one query block, so key_start == 0 again initialises all of dQ.
+            lower_bias = None
+            for t0 in range(first_end, t, chunk):
+                t1 = min(t, t0 + chunk)
+                q_len = t1 - t0
+                k0 = max(0, t0 - int(window))
+                kv_len = min(t, t1) - k0
+                if lower_bias is None:
+                    q_idx = torch.arange(q_len, device=q.device)[:, None]
+                    k_idx = torch.arange(kv_len, device=q.device)[None, :]
+                    mask = torch.zeros(
+                        q_len, kv_len, device=q.device, dtype=q.dtype
+                    ).masked_fill(k_idx <= q_idx, float("-inf"))
+                    lower_bias = mask.view(1, 1, q_len, kv_len).expand(
+                        b, h, q_len, kv_len
+                    )
+                gq, gk, gv, _ = torch.ops.aten._efficient_attention_backward(
+                    grad_out_=grad_out[:, t0:t1],
+                    query=q[:, t0:t1],
+                    key=k[:, k0:k0 + kv_len],
+                    value=v[:, k0:k0 + kv_len],
+                    bias=lower_bias,
+                    out=out[:, t0:t1],
+                    cu_seqlens_q=None,
+                    cu_seqlens_k=None,
+                    max_seqlen_q=q_len,
+                    max_seqlen_k=kv_len,
+                    logsumexp=lse[:, :, t0:t1],
+                    dropout_p=0.0,
+                    philox_seed=seed,
+                    philox_offset=offset,
+                    custom_mask_type=2,
+                    bias_requires_grad=False,
+                    scale=float(scale),
+                )
+                dq[:, t0:t1].copy_(gq)
+                dk[:, k0:k0 + kv_len].add_(gk)
+                dv[:, k0:k0 + kv_len].add_(gv)
+            return dq, dk, dv
+
+        @window_attn_bwd_chunked.register_fake
+        def _window_attn_bwd_chunked_fake(
+            grad_out, q, k, v, out, lse, seed, offset, window, scale
+        ):
+            return q.new_empty(q.shape), k.new_empty(k.shape), v.new_empty(v.shape)
 
     # Register the custom ops eagerly at import time. Doing this lazily from
     # inside the traced forward registers them while Dynamo is tracing, which

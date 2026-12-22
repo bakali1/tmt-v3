@@ -891,6 +891,48 @@ def _trust_tier_for_source(choice: int) -> str:
     return "T2" if int(choice) == 0 else "T1"
 
 
+def _assert_scaler_fp32_params(optimizer) -> None:
+    """GradScaler.unscale_ requires FP32 trainable grads; fail fast otherwise.
+
+    LoRA adapters and the router are created as FP32 parameters; under
+    autocast their GEMMs run in FP16 while backward writes FP32 grads.  If a
+    trainable parameter were ever cast to FP16, ``unscale_`` would raise
+    ``ValueError: Attempting to unscale FP16 gradients`` mid-step.
+    """
+    torch = pretrain.torch
+    bad = [
+        param
+        for group in optimizer.param_groups
+        for param in group["params"]
+        if param.requires_grad and param.dtype != torch.float32
+    ]
+    if bad:
+        dtypes = sorted({str(p.dtype) for p in bad})
+        raise Phase4bError(
+            "fp16-amp GradScaler requires FP32 trainable parameters so "
+            f"unscale_ cannot hit FP16 grads; found {len(bad)} non-FP32 "
+            f"parameter(s): {dtypes}"
+        )
+
+
+def _scaler_report(
+    scaler, overflow_skips: int, scale_start: float | None
+) -> dict[str, Any]:
+    if scaler is None:
+        return {
+            "enabled": False,
+            "overflow_skips": 0,
+            "scale_start": None,
+            "scale_end": None,
+        }
+    return {
+        "enabled": True,
+        "overflow_skips": int(overflow_skips),
+        "scale_start": None if scale_start is None else float(scale_start),
+        "scale_end": float(scaler.get_scale()),
+    }
+
+
 def _train_stage_moe(
     cfg: Phase4bConfig,
     model,
@@ -907,6 +949,10 @@ def _train_stage_moe(
     stack = state.stack
     hp = cfg.hyperparams
     use_amp = bool(cfg.precision == "fp16-amp" and device.type == "cuda")
+    scaler = state.scaler if use_amp else None
+    if scaler is not None:
+        _assert_scaler_fp32_params(state.optimizer)
+    scale_start = float(scaler.get_scale()) if scaler is not None else None
     stream = cl_data.StageStream(
         corpus,
         stage_index=stage_index,
@@ -936,6 +982,7 @@ def _train_stage_moe(
             "elapsed_s": 0.0,
             "skipped_steps": 0,
             "tokens": 0,
+            "scaler": _scaler_report(scaler, 0, scale_start),
         }
     optimizer = state.optimizer
     params = state.params
@@ -944,6 +991,7 @@ def _train_stage_moe(
     micro_batch = int(cfg.batch_size)
     grad_accum = int(cfg.grad_accum)
     skipped_steps = 0
+    overflow_skips = 0
     losses: list[float] = []
     aux_values: list[float] = []
     tokens_this_stage = 0
@@ -972,6 +1020,7 @@ def _train_stage_moe(
         doc_bytes: list[bytes] = []
         selected_union: set[int] = set()
         finite = True
+        unscaled = False
         for micro in range(grad_accum):
             lo = micro * micro_batch
             hi = lo + micro_batch
@@ -983,7 +1032,11 @@ def _train_stage_moe(
             if not bool(torch.isfinite(loss).item()):
                 finite = False
                 break
-            (loss + aux).backward()
+            total_loss = loss + aux
+            if scaler is not None:
+                scaler.scale(total_loss).backward()
+            else:
+                total_loss.backward()
             step_loss += float(loss.detach().cpu().item())
             aux_total += float(aux.detach().cpu().item())
             doc_losses.extend(float(v) for v in per_doc.detach().cpu().tolist())
@@ -1026,15 +1079,28 @@ def _train_stage_moe(
                     trust_tier=_trust_tier_for_source(choice),
                     payload_sha256=hashlib.sha256(doc_bytes[doc_index]).hexdigest(),
                 )
+        if finite and scaler is not None:
+            scaler.unscale_(optimizer)
+            unscaled = True
         if finite and not phase4a._grads_finite(params):
             finite = False
         if not finite:
             skipped_steps += 1
+            if scaler is not None:
+                overflow_skips += 1
             optimizer.zero_grad(set_to_none=True)
+            if scaler is not None and unscaled:
+                # unscale_ recorded the non-finite grads; update() resets the
+                # per-optimizer scaler state and backs off the scale.
+                scaler.update()
             continue
         stack.protect_unselected(optimizer, selected=selected_union)
         torch.nn.utils.clip_grad_norm_(params, grad_clip)
-        optimizer.step()
+        if scaler is not None:
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            optimizer.step()
         stack.restore_unselected(optimizer)
         losses.append(step_loss / float(grad_accum))
         aux_values.append(aux_total / float(grad_accum))
@@ -1088,6 +1154,7 @@ def _train_stage_moe(
         "elapsed_s": float(elapsed),
         "skipped_steps": int(skipped_steps),
         "tokens": int(tokens_this_stage),
+        "scaler": _scaler_report(scaler, overflow_skips, scale_start),
     }
 
 
@@ -1250,6 +1317,7 @@ def run_phase4b(cfg: Phase4bConfig) -> dict[str, Any]:
         "fresh_optimizer": False, "state_entries_before_step": 0,
         "moments_zero": True, "param_count": 0, "param_elements": 0,
         "lr": None, "weight_decay": None, "grad_clip": None, "betas": None,
+        "fused": False,
     }
     params: list[Any] = []
     scaler = None
@@ -1257,12 +1325,18 @@ def run_phase4b(cfg: Phase4bConfig) -> dict[str, Any]:
         optimizer, optimizer_report = moe_arms.build_moe_optimizer(stack, arm)
         optimizer_report["adamw_state_no_phase3_moments"] = True
         optimizer_report["base_optimizer_state_loaded"] = False
-        params = list(optimizer.param_groups[0]["params"])
+        params = [
+            param
+            for group in optimizer.param_groups
+            for param in group["params"]
+        ]
         if cfg.precision == "fp16-amp" and device.type == "cuda":
             try:
                 scaler = phase4a.torch_amp_grad_scaler()
             except Exception:  # noqa: BLE001
                 scaler = None
+            if scaler is not None:
+                _assert_scaler_fp32_params(optimizer)
 
     # -- optional adapter package for eval-only resume ---------------------
     loaded_package = None
@@ -1352,6 +1426,11 @@ def run_phase4b(cfg: Phase4bConfig) -> dict[str, Any]:
                 stage_index=stage_index, steps=int(stage_steps), device=device,
             )
         else:
+            cap_scaler = (
+                training_state.scaler
+                if (cfg.precision == "fp16-amp" and device.type == "cuda")
+                else None
+            )
             stage_metrics = {
                 "stage": stage_name, "stage_index": stage_index, "steps": 0,
                 "steps_completed": 0, "note": "max-steps cap reached; no update",
@@ -1365,6 +1444,11 @@ def run_phase4b(cfg: Phase4bConfig) -> dict[str, Any]:
                 ),
                 "source_counts": {name: 0 for name in cl_data.SOURCE_ORDER},
                 "loss_tail": [], "aux_loss_mean": 0.0,
+                "scaler": _scaler_report(
+                    cap_scaler,
+                    0,
+                    float(cap_scaler.get_scale()) if cap_scaler is not None else None,
+                ),
             }
         stages_done[stage_name] = stage_metrics
         skipped_steps_total += int(stage_metrics.get("skipped_steps", 0))
@@ -1534,6 +1618,34 @@ def _assemble_artifact(
         float(tokens_trained) / float(training_seconds) if training_seconds > 0 else 0.0
     )
     metadata = [stack.expert_metadata(e) for e in range(stack.n_experts)]
+    scaler_reports = [
+        stage.get("scaler")
+        for stage in stages_done.values()
+        if isinstance(stage, Mapping)
+        and isinstance(stage.get("scaler"), Mapping)
+    ]
+    scaler_summary = {
+        "enabled": any(bool(report.get("enabled")) for report in scaler_reports),
+        "overflow_skips": sum(
+            int(report.get("overflow_skips") or 0) for report in scaler_reports
+        ),
+        "scale_start": next(
+            (
+                report.get("scale_start")
+                for report in scaler_reports
+                if report.get("scale_start") is not None
+            ),
+            None,
+        ),
+        "scale_end": next(
+            (
+                report.get("scale_end")
+                for report in reversed(scaler_reports)
+                if report.get("scale_end") is not None
+            ),
+            None,
+        ),
+    }
     artifact = {
         "schema": ARTIFACT_SCHEMA,
         "status": status,
@@ -1618,6 +1730,7 @@ def _assemble_artifact(
             "phase3_optimizer_loaded": False,
             "stages": _jsonable(stages_done),
             "skipped_steps": int(skipped_steps_total),
+            "scaler": scaler_summary,
             "tokens_trained": int(tokens_trained),
             "tok_per_s": tok_per_s,
             "elapsed_s": float(training_seconds),
@@ -1634,7 +1747,9 @@ def _assemble_artifact(
 
 
 def _write_artifact(cfg: Phase4bConfig, artifact: Mapping[str, Any]) -> None:
-    if not cfg.write:
+    # ``--no-write`` suppresses repo/state writes (packages, checkpoints) but
+    # must still honour an explicitly requested ``--out`` JSON artifact.
+    if not (cfg.write or cfg.out is not None):
         return
     path = cfg.resolved_out
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1656,10 +1771,20 @@ def format_summary(artifact: Mapping[str, Any]) -> str:
         f"skipped_steps {training.get('skipped_steps', 0)} "
         f"tok/s {training.get('tok_per_s', 0.0):.1f} "
         f"elapsed_s {artifact.get('elapsed_seconds', 0.0):.2f}",
-        f"ACQUIRE {json.dumps(derived.get('ACQUIRE') or {}, sort_keys=True)}",
-        f"RETAIN {json.dumps(derived.get('RETAIN') or {}, sort_keys=True)}",
-        f"BWT {derived.get('BWT')}",
     ]
+    scaler = training.get("scaler") or {}
+    if scaler.get("enabled"):
+        lines.append(
+            f"scaler overflow_skips {scaler.get('overflow_skips', 0)} "
+            f"scale {scaler.get('scale_start')}->{scaler.get('scale_end')}"
+        )
+    lines.extend(
+        [
+            f"ACQUIRE {json.dumps(derived.get('ACQUIRE') or {}, sort_keys=True)}",
+            f"RETAIN {json.dumps(derived.get('RETAIN') or {}, sort_keys=True)}",
+            f"BWT {derived.get('BWT')}",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -1689,7 +1814,7 @@ def main(argv=None) -> int:
     print(format_summary(artifact))
     if args.json:
         print(json.dumps(_jsonable(artifact), indent=2, sort_keys=True))
-    if cfg.write:
+    if cfg.write or cfg.out is not None:
         print(f"\nwrote {cfg.resolved_out}")
     return 0 if artifact["status"] in ("COMPLETED", "EVAL_ONLY") else 2
 

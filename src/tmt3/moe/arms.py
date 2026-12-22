@@ -277,14 +277,32 @@ def build_moe_optimizer(
     wd_value = float(hp["weight_decay"] if weight_decay is None else weight_decay)
     betas_value = tuple(hp["betas"] if betas is None else betas)
     clip_value = float(hp["grad_clip"] if clip is None else clip)
-    optimizer = torch.optim.AdamW(
-        params, lr=lr_value, weight_decay=wd_value, betas=betas_value
-    )
+    # Single-kernel fused AdamW on CUDA; clean CPU/unsupported fallback.
+    fused = all(p.is_cuda for p in params)
+    if fused:
+        try:
+            optimizer = torch.optim.AdamW(
+                params,
+                lr=lr_value,
+                weight_decay=wd_value,
+                betas=betas_value,
+                fused=True,
+            )
+        except (RuntimeError, TypeError, ValueError):
+            fused = False
+            optimizer = torch.optim.AdamW(
+                params, lr=lr_value, weight_decay=wd_value, betas=betas_value
+            )
+    else:
+        optimizer = torch.optim.AdamW(
+            params, lr=lr_value, weight_decay=wd_value, betas=betas_value
+        )
     if optimizer.state:
         raise RuntimeError("fresh optimizer unexpectedly carries state")
     report = {
         "trainable": True,
         "optimizer": f"moe_adamw_{arm.lower()}",
+        "fused": bool(fused),
         "reset_optimizer": True,
         "fresh_optimizer": True,
         "phase3_optimizer_loaded": False,

@@ -471,13 +471,16 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             )
             self._slots.prepare(self._last_selected, output)
 
+    def _delta_from(self, x, a, b):
+        return gathered_delta(
+            x, a, b, self._top_idx, self._top_weights, self.config.scale
+        )
+
     def _delta(self, x, block_index: int, target: str):
         block = self.blocks[block_index]
         a = getattr(block, f"{target}_A")
         b = getattr(block, f"{target}_B")
-        return gathered_delta(
-            x, a, b, self._top_idx, self._top_weights, self.config.scale
-        )
+        return self._delta_from(x, a, b)
 
     def attach_hooks(self, model) -> None:
         torch = _torch()
@@ -491,40 +494,97 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
 
         hooks.append(model.frontend.embedding.register_forward_hook(embed_hook))
 
+        # Hooks close over their block's LoRA tensors directly instead of a
+        # per-block Python int default/argument.  Dynamo value-specializes
+        # int defaults (``__kwdefaults__['_index'] == 0``) and recompiled once
+        # per block after a graph break; tensors only get metadata guards, so
+        # one compiled graph covers all blocks.
+        def delta_hook(a, b):
+            def hook(module, inputs, output):
+                return output + gathered_delta(
+                    inputs[0],
+                    a,
+                    b,
+                    self._top_idx,
+                    self._top_weights,
+                    self.config.scale,
+                )
+
+            return hook
+
+        def qkv_delta_hook(qa, qb, ka, kb, va, vb):
+            def hook(module, inputs, output):
+                x = inputs[0]
+                d = module.out_features // 3
+                parts = []
+                for a, b, offset in ((qa, qb, 0), (ka, kb, 1), (va, vb, 2)):
+                    if a is None:
+                        parts.append(
+                            torch.zeros_like(
+                                output[..., offset * d : (offset + 1) * d]
+                            )
+                        )
+                    else:
+                        parts.append(
+                            gathered_delta(
+                                x,
+                                a,
+                                b,
+                                self._top_idx,
+                                self._top_weights,
+                                self.config.scale,
+                            )
+                        )
+                return output + torch.cat(parts, dim=-1)
+
+            return hook
+
         targets = set(self.config.targets)
         for index in range(len(model.blocks)):
             holder = model.blocks[index]
             block = holder.block
             mlp = model.mlps[index]
+            expert_block = self.blocks[index]
             if any(t in targets for t in ("qkv_q", "qkv_k", "qkv_v")):
-                def qkv_hook(module, inputs, output, *, _index=index):
-                    x = inputs[0]
-                    d = module.out_features // 3
-                    parts = []
-                    for offset, target in ((0, "qkv_q"), (1, "qkv_k"), (2, "qkv_v")):
-                        if target in targets:
-                            parts.append(
-                                self._delta(x, _index, target)
-                            )
-                        else:
-                            parts.append(
-                                torch.zeros_like(output[..., offset * d : (offset + 1) * d])
-                            )
-                    return output + torch.cat(parts, dim=-1)
-
-                hooks.append(block.qkv.register_forward_hook(qkv_hook))
+                pairs = {
+                    target: (
+                        (
+                            getattr(expert_block, f"{target}_A"),
+                            getattr(expert_block, f"{target}_B"),
+                        )
+                        if target in targets
+                        else (None, None)
+                    )
+                    for target in ("qkv_q", "qkv_k", "qkv_v")
+                }
+                qa, qb = pairs["qkv_q"]
+                ka, kb = pairs["qkv_k"]
+                va, vb = pairs["qkv_v"]
+                hooks.append(
+                    block.qkv.register_forward_hook(
+                        qkv_delta_hook(qa, qb, ka, kb, va, vb)
+                    )
+                )
             if "o" in targets:
-                def o_hook(module, inputs, output, *, _index=index):
-                    return output + self._delta(inputs[0], _index, "o")
-
-                hooks.append(block.o.register_forward_hook(o_hook))
+                hooks.append(
+                    block.o.register_forward_hook(
+                        delta_hook(
+                            getattr(expert_block, "o_A"),
+                            getattr(expert_block, "o_B"),
+                        )
+                    )
+                )
             for name, module in (("gate", mlp.gate), ("up", mlp.up), ("down", mlp.down)):
                 if name not in targets:
                     continue
-                def linear_hook(module, inputs, output, *, _index=index, _name=name):
-                    return output + self._delta(inputs[0], _index, _name)
-
-                hooks.append(module.register_forward_hook(linear_hook))
+                hooks.append(
+                    module.register_forward_hook(
+                        delta_hook(
+                            getattr(expert_block, f"{name}_A"),
+                            getattr(expert_block, f"{name}_B"),
+                        )
+                    )
+                )
         self._hooks = hooks
         self._attached_model_id = id(model)
 
