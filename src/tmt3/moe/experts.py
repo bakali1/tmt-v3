@@ -501,7 +501,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         # one compiled graph covers all blocks.
         def delta_hook(a, b):
             def hook(module, inputs, output):
-                return output + gathered_delta(
+                delta = gathered_delta(
                     inputs[0],
                     a,
                     b,
@@ -509,6 +509,9 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                     self._top_weights,
                     self.config.scale,
                 )
+                if delta.dtype != output.dtype:
+                    delta = delta.to(output.dtype)
+                return output + delta
 
             return hook
 
@@ -519,11 +522,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 parts = []
                 for a, b, offset in ((qa, qb, 0), (ka, kb, 1), (va, vb, 2)):
                     if a is None:
-                        parts.append(
-                            torch.zeros_like(
-                                output[..., offset * d : (offset + 1) * d]
-                            )
-                        )
+                        parts.append(None)
                     else:
                         parts.append(
                             gathered_delta(
@@ -535,7 +534,26 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                                 self.config.scale,
                             )
                         )
-                return output + torch.cat(parts, dim=-1)
+                delta_dtype = None
+                for part in parts:
+                    if part is not None:
+                        delta_dtype = part.dtype
+                        break
+                delta = torch.cat(
+                    [
+                        part
+                        if part is not None
+                        else torch.zeros_like(
+                            output[..., offset * d : (offset + 1) * d],
+                            dtype=delta_dtype,
+                        )
+                        for part, offset in zip(parts, (0, 1, 2))
+                    ],
+                    dim=-1,
+                )
+                if delta.dtype != output.dtype:
+                    delta = delta.to(output.dtype)
+                return output + delta
 
             return hook
 
