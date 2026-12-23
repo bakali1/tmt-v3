@@ -1,6 +1,13 @@
 # Phase 4b adapter-MoE design draft (read-only)
 
-Status: DRAFT - design only; no Phase 4b training runs yet (0 CU spent in 4b), no 4b code, no commits. Phase 4a is complete and its audited numbers (max-eval-bytes 120,000 B) are folded in below; every Phase 4b compute figure is an estimate. Date 2026-12-20.
+Status: ACTIVE - Phase 4b is implemented and has completed free-tier seed-0 runs
+(0.00 paid CU spent). [AMENDED 2026-12-23: the original 2026-12-20 header
+described this note as design-only with no runs, code or commits; that is
+superseded - see the changelog at the end for provenance.] The harness lives on
+`wip/phase4b-moe` and the v2 fix pass on `wip/phase4b-v2` (`dd11303`); seed-0
+arms are recorded in `RESULTS.md`. Phase 4a is complete and its audited numbers
+(max-eval-bytes 120,000 B) are folded in below; unmeasured Phase 4b compute
+figures remain estimates. Date 2026-12-20 (amended 2026-12-23).
 Base: the Phase 4a LoRA hotswap contract (`src/tmt3/cl/lora.py`, worktree
 `wip/phase4-cl` @ `141d671`) on the immutable Phase 3 substrate
 `phase3-window-final-step061035` (sha `3003b015...`, 595,332,396 B).
@@ -105,7 +112,8 @@ Acquisition (ACQUIRE = bpb after task i - bpb at T0; negative = learned):
 
 Locked defaults (2026-12-20): top-1 first (top-2 ablation only); resident stack
 for training, slot hotswap for larger K / rima; K=4 = 1 shared + 3 domain;
-aux alpha 0.01; capacity factor 1.25; replay routing label-routed for B0, free
+aux alpha 0.01; capacity factor 1.25 (legacy `B2`/`B3` only - post-audit/v2 arms
+default to dropless `capacity_factor=None`); replay routing label-routed for B0, free
 for B2.
 
 ## 4. Training plan sketch
@@ -122,6 +130,11 @@ for B2.
   f_i * P_i` (f_i = routed token fraction, P_i = mean gate prob), **alpha = 0.01
   locked**, **capacity factor 1.25** with token dropping; dropless with a capped
   max is the ablation. Log dropped-token rate and per-expert f_i/P_i always.
+  **[SUPERSEDED / AMENDED 2026-12-23]** `capacity_factor=None` (dropless,
+  `capacity = batch size`, `dropped_frac == 0.0`) is now the default for every
+  post-audit/v2 arm - `B0_R64`, `B2_PROTO`, `B3_FIXED`, `B2_PROTO_V2`, `B3_V2`,
+  `B0_ASYM` - while legacy `B2`/`B3` retain `1.25` so their pre-registrations
+  reproduce byte-identically (`src/tmt3/moe/arms.py`).
 - **Replay routing**: a pinned switch, never silently changed - **label-routed**
   sends replay to the expert that owns its source task (default for B0 oracle),
   **free** lets the router decide (default for B2). Both are logged per arm.
@@ -133,6 +146,12 @@ mid-block, and only during sleep (section B); wake never changes the active
 expert set. All max_K slots are allocated at attach time and inactive experts
 are masked, so spawning flips a mask/gate, never a tensor shape - no
 `torch.compile` retrace.
+
+**[SUPERSEDED / AMENDED 2026-12-23]** Spawning happens during **wake training**,
+not sleep-only: `state.spawner.observe(...)` runs inside `_train_stage_moe`
+(`tools/run_phase4b_moe.py`) and a spawn calls `stack.activate_expert(...)`
+(`src/tmt3/moe/spawn.py`). Sleep then only gates, promotes, rolls back or
+quarantines what wake spawned.
 
 Birth rule, exact:
 1. Score block b teacher-forced under each active expert e (shared expert on,
@@ -210,7 +229,10 @@ Strict wake/sleep split:
   unverified free-form dreaming**: self-generated text is quarantined unless a
   deterministic verifier accepts it (then it is verified). Sleep is bounded
   (proposal: 300 steps per boundary, 900 total for B3) and runs on T4 or rima
-  CPU.
+  CPU. **[SUPERSEDED / AMENDED 2026-12-23]** `src/tmt3/moe/sleep.py` performs
+  **0 gradient steps** - it only gates, promotes, rolls back or quarantines.
+  The 300/900-step proposal above is historical and never described the
+  implemented sleep.
 
 Promotion gates (candidate vs incumbent, 120,000 B ruler, seed 0):
 
@@ -248,10 +270,10 @@ manifest and order as Phase 4a.
 B3 runs one sleep cycle per boundary with the section B gates; B0-B2 are fixed
 K=4 with no spawn and no sleep (so no merge/prune either).
 
-CU/time (estimates, not measurements - no 4b run exists):
+CU/time (estimates, not measurements - these pre-run figures were never remeasured):
 - Phase 4a anchor: ~26 min and ~0.57 CU per arm at 1.32 CU/h.
 - MoE gather + router overhead (the resident stack computes all K deltas), B1's
-  r64 (4x A3 adapter FLOPs, no router), B3's ~900 sleep steps -> ~30-40 min =
+  r64 (4x A3 adapter FLOPs, no router), B3's sleep gates (0 gradient steps) -> ~30-40 min =
   ~0.7-0.9 CU per arm.
 
 | Scope | Est. CU |
@@ -320,6 +342,11 @@ Open (no evidence yet - do not assume):
 - **Router collapse / shortcut**: label-routed replay can teach the router
   task identity instead of content. The locked switch (label for B0, free for
   B2) is the controlled comparison.
+- **Capacity factor**: **[SUPERSEDED / AMENDED 2026-12-23]** the `1.25` +
+  token-dropping default in section 4 no longer applies to new arms. Post-audit
+  and v2 arms (`B0_R64`, `B2_PROTO`, `B3_FIXED`, `B2_PROTO_V2`, `B3_V2`,
+  `B0_ASYM`) run dropless with `capacity_factor=None`; only legacy `B2`/`B3`
+  keep `1.25` for byte-identical pre-registration.
 - **Spawn on noise**: delta_bpb is calibrated to 2 x the largest audited SE,
   but per-task probe SEs are not all audited yet - re-lock delta_bpb after B0.
 - **Sleep leakage**: the verifier gate is only as good as the verifier; a
@@ -384,3 +411,17 @@ Locked by this audit (and by the frozen-base separability probe):
     gradients and true-tier episodic evidence (T2 task / T1 replay+synth).
   - **`B0_r64`** (`oracle_k4_r64`, K=4 x r=64): identical oracle task routing to
     B0 but r=64 per expert - 8,355,840 active params/task, 33,423,360 allocated.
+
+## 9. Changelog / provenance
+
+- **2026-12-20** - first draft (design only), then the pre-registration
+  expansion to 333 lines on `wip/phase4b-moe` (`916c150`). At that point no
+  Phase 4b run, code or commit existed and every compute figure was an
+  estimate.
+- **2026-12-22** - section 8 audit reconciliation after the free-tier seed-0
+  pilot (B0-B3); dropless capacity, cosine-centroid proto router and the
+  `B2_proto` / `B3_fixed` / `B0_r64` arms locked.
+- **2026-12-23** - status header amended and `[SUPERSEDED / AMENDED]` notes
+  added for the capacity-factor default, wake-time spawning and 0-gradient-step
+  sleep, all matching the live code on `wip/phase4b-v2` (`dd11303`). Paid CU
+  spent on Phase 4b remains 0.00.
