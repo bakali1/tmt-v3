@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +22,7 @@ for _entry in (REPO_ROOT / "src", TOOLS):
 
 import run_phase4b_moe as phase4b  # noqa: E402
 from tmt3 import checkpoint_hub as hub  # noqa: E402
+from tmt3.cl import data as cl_data  # noqa: E402
 from tmt3.cl import lora as cl_lora  # noqa: E402
 from tmt3.cl import train as cl_train  # noqa: E402
 from tmt3.cl import upload as cl_upload  # noqa: E402
@@ -1920,6 +1922,55 @@ def test_calibration_score_ignores_held_out_eval_and_short_probe_matches_runner(
     assert calibration._eval_windows(b"", 16).shape == (0, 16)
 
 
+class _ReplayCorpus(cl_data.Phase4aCorpus):
+    """Phase4aCorpus stand-in whose identity/summary is the recorded frozen one."""
+
+    def file_identity(self):
+        return {
+            "files": self._summary["files"],
+            "manifest_sha256": self._summary["manifest_sha256"],
+            "byte_counts": self._summary["byte_counts"],
+        }
+
+    def file_identity_sha256(self):
+        return hash_payload(self.file_identity())
+
+    def summary(self):
+        return self._summary
+
+
+def _replay_prereg_corpus(replay: dict) -> _ReplayCorpus:
+    corpus = object.__new__(_ReplayCorpus)
+    corpus._summary = replay["data_summary"]
+    corpus.file_info = replay["data_summary"]["files"]
+    corpus.manifest_sha256 = replay["data_summary"]["manifest_sha256"]
+    corpus.tasks = {
+        name: types.SimpleNamespace(
+            train_docs=[b""] * replay["domain_split"][name]["train_docs"],
+            eval_docs=[b""] * replay["domain_split"][name]["eval_docs"],
+        )
+        for name in ("T1", "T2", "T3")
+    }
+    return corpus
+
+
+def _prereg_config(arm: str, run_config: dict):
+    argv = [
+        "--arm", arm,
+        "--seed", str(run_config["seed"]),
+        "--device", run_config["device"],
+        "--precision", run_config["precision"],
+        "--batch-size", str(run_config["batch_size"]),
+        "--grad-accum", str(run_config["grad_accum"]),
+        "--steps-per-task", str(run_config["steps_per_task"]),
+        "--max-eval-bytes", str(run_config["max_eval_bytes"]),
+    ]
+    if run_config["compile"]:
+        argv.append("--compile")
+    parser = phase4b.build_parser()
+    return phase4b.config_from_args(parser.parse_args(argv), parser)
+
+
 def test_param_contract_exposes_adr0027_budget_without_touching_prereg():
     table = moe_arms.assert_param_contract()
     assert table["B0_R64"]["pct_of_core"] == 67.72
@@ -1941,7 +1992,11 @@ def test_param_contract_exposes_adr0027_budget_without_touching_prereg():
         assert "pct_of_core" not in counts
         assert "diagnostic_over_budget" not in counts
 
-    # Every locked prereg hash is bit-identical across two re-hash runs.
+    # Every locked prereg hash is bit-identical across two re-hash runs. The
+    # full payloads are gitignored under results/phase4b/ (ADR-0018) and the
+    # frozen reference copy is rima-local, so replay the inputs recorded in the
+    # tracked manifest instead of reading a host-local checkout. A missing
+    # manifest or replay field fails the test; it never skips.
     locked = {
         "B0": ("B0.json", "aa9d7455725434b63586cc1bb04671fb66dd5b3d074974d1a2d7310685f49967"),
         "B1": ("B1.json", "5007ee304efd8931d4e1965252006adad77dbbe64cb3da456f71230e8666877f"),
@@ -1954,12 +2009,23 @@ def test_param_contract_exposes_adr0027_budget_without_touching_prereg():
         "B3_V2": ("prereg_B3_v2.json", "eb970d2195b36f66e2e8d60735cc1131242460b069b9793840b525deafe1401a"),
         "B0_ASYM": ("prereg_B0_asym.json", "f5dd3ebfe380e1688afec40f9f6906c6469fae0fba671720efd3cd4032f7af18"),
     }
-    ref_dir = REPO_ROOT / "runs" / "phase4b_ref"
+    manifest_path = REPO_ROOT / "docs" / "notes" / "phase4b-results-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    recorded: dict[str, set[str]] = {}
+    for entry in manifest["artifacts"]:
+        if "prereg_hash" in entry:
+            recorded.setdefault(entry["arm"].upper(), set()).add(entry["prereg_hash"])
+    replay = manifest["prereg_replay"]
+    corpus = _replay_prereg_corpus(replay)
     for arm, (name, digest) in locked.items():
-        payload = json.loads((ref_dir / name).read_text(encoding="utf-8"))
-        assert payload["prereg_hash"] == digest, arm
-        assert hash_payload(payload["prereg"]) == digest, arm
-        assert hash_payload(payload["prereg"]) == digest, arm
+        # Every tracked artifact for the arm (run result and prereg file) agrees.
+        assert recorded.get(arm) == {digest}, f"{arm} ({name})"
+        payload = phase4b.prereg_payload(
+            _prereg_config(arm, replay["run_config"]), corpus, replay["probes"]
+        )
+        first = hash_payload(payload)
+        assert first == digest, arm
+        assert hash_payload(payload) == first, arm  # deterministic re-hash
 
 
 @requires_torch
