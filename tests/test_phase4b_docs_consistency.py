@@ -6,6 +6,7 @@ reconciled facts and do not regress to stale status claims.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,10 @@ STALE_CLAIMS = [
     "no 4b code",
     "nothing has been run on a t4 for phase 4b",
     "current scope: phase 0",
+    "is_smoke",
+    "no fp16-amp path",
+    "not yet written",
+    "~900 sleep steps",
 ]
 
 
@@ -56,6 +61,7 @@ def test_draft_documents_zero_gradient_step_sleep() -> None:
     text = _text(DRAFT)
     assert "0 gradient steps" in text
     assert "sleep.py" in text
+    assert "defers" in text
 
 
 def test_draft_documents_wake_time_spawn() -> None:
@@ -85,3 +91,27 @@ def test_readme_points_at_current_scope_sources() -> None:
     assert "Phase 4a" in text and "Phase 4b" in text
     assert "RESULTS.md" in text
     assert "docs/adr/" in text
+
+
+def test_arms_hyperparams_match_the_documented_defaults() -> None:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+    from tmt3.moe import arms as moe_arms  # noqa: PLC0415
+
+    dropless = ("B0_R64", "B2_PROTO", "B3_FIXED", "B2_PROTO_V2", "B3_V2", "B0_ASYM")
+    for arm in dropless:
+        assert moe_arms.ARM_HYPERPARAMS[arm]["capacity_factor"] is None, arm
+    for arm in ("B2", "B3"):
+        assert moe_arms.ARM_HYPERPARAMS[arm]["capacity_factor"] == 1.25, arm
+    assert moe_arms.ARM_HYPERPARAMS["B3"]["max_experts"] == 4
+    assert moe_arms.ARM_HYPERPARAMS["B3"]["spawn"]["delta_bpb"] == 0.25
+    assert moe_arms.ARM_HYPERPARAMS["B3"]["sleep"]["min_trust_tier"] == "T2"
+
+
+def test_runner_uses_is_tiny_for_smoke_steps() -> None:
+    sys.path.insert(0, str(REPO_ROOT / "tools"))
+    import run_phase4b_moe as phase4b  # noqa: PLC0415
+
+    smoke = phase4b.Phase4bConfig(batch_size=2, grad_accum=4, smoke_steps=1)
+    capped = phase4b.Phase4bConfig(batch_size=2, grad_accum=4, max_steps=1)
+    assert smoke.is_tiny is True
+    assert capped.is_tiny is False

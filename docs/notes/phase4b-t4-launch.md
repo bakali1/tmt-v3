@@ -121,13 +121,18 @@ stop if it is <=41.0 CU.
 ## 6. Runner constraints (amended 2026-12-23)
 
 - Short plumbing runs use **`--max-steps 1`**. Never use `--smoke-steps`:
-  `--smoke-steps` switches the config into smoke mode (`is_smoke`), changing the
-  run shape, whereas `--max-steps` only caps the normal training loop
-  (`tools/run_phase4b_moe.py`).
+  `--smoke-steps` flips `is_tiny=True` (`tools/run_phase4b_moe.py:261-266`),
+  which swaps `BASE_SUBSTRATE` for `TINY_SUBSTRATE` and overrides
+  `per_task_steps` (`:306-307`); `--max-steps` only caps the normal training
+  loop.
 - On rima's **MX150** (4,096 MiB, sm_61) run **`b2 x accum 4` in FP32 eager**:
-  `b4 x accum 2` is not safe (B1/B3 OOM; B0/B2 peak 3,958 of 4,034 MiB). FP32 is
-  required - there is no FP16-AMP path here and the sm_61 kernel gate is
-  FP32-only. T4 at 15 GB is unaffected (`b8 x 1024`).
+  `b4 x accum 2` is not safe (B1/B3 OOM; B0/B2 peak 3,848 MiB allocated /
+  3,958 MiB **reserved** of 4,034 usable). rima runs FP32 because GP108 has no
+  Tensor Cores and the sm_61 window fast path is FP32-only
+  (`src/tmt3/core/window_attn.py:530-565, 727-730`) - a hardware/kernel
+  constraint, not a missing `--precision fp16-amp` CUDA code path in
+  `tools/run_phase4b_moe.py`. T4 at 15 GB is unaffected
+  (`b8 x accum 1 x 1024`).
 
 ## 7. Local verification (done, no GPU)
 
