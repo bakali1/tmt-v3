@@ -176,9 +176,17 @@ def _load_key_cache(path: Path) -> dict[str, np.ndarray]:
         return {}
     try:
         with np.load(path, allow_pickle=False) as data:
-            digests = [str(v) for v in data["digests"].tolist()]
+            # _save_key_cache stores digests as fixed-width bytes (dtype="S32"),
+            # so .tolist() yields bytes: decode them back to the hex str keys
+            # instead of str(v), which would give the repr "b'...'".
+            digests = [
+                v.decode("ascii")
+                if isinstance(v, (bytes, bytearray, np.bytes_))
+                else str(v)
+                for v in np.atleast_1d(data["digests"]).tolist()
+            ]
             keys = np.asarray(data["keys"], dtype=np.float32)
-        if len(digests) != int(keys.shape[0]):
+        if keys.ndim != 2 or len(digests) != int(keys.shape[0]):
             return {}
         return {digest: keys[index] for index, digest in enumerate(digests)}
     except Exception:  # noqa: BLE001 - corrupt/partial cache is rebuilt
