@@ -1922,6 +1922,55 @@ def test_calibration_score_ignores_held_out_eval_and_short_probe_matches_runner(
     assert calibration._eval_windows(b"", 16).shape == (0, 16)
 
 
+def test_calibration_key_cache_roundtrip_decodes_bytes_digests(tmp_path):
+    import calibrate_phase4b_router as calibration
+
+    cache_path = tmp_path / "router_calibration_keys.npz"
+    digests = [
+        calibration._digest(8, b"window-0"),
+        calibration._digest(8, b"window-1"),
+    ]
+    assert all(isinstance(d, str) and len(d) == 32 for d in digests)
+    vectors = {
+        digests[0]: np.linspace(0.0, 1.0, 6, dtype=np.float32),
+        digests[1]: np.linspace(-1.0, 0.0, 6, dtype=np.float32),
+    }
+
+    # _save_key_cache stores digests as S32 bytes; loading must decode them
+    # back to the exact hex str keys (never the repr "b'...'").
+    calibration._save_key_cache(cache_path, vectors)
+    loaded = calibration._load_key_cache(cache_path)
+    assert set(loaded) == set(digests)
+    assert not any(key.startswith("b'") for key in loaded)
+    for digest in digests:
+        assert digest in loaded
+        assert np.allclose(loaded[digest], vectors[digest])
+
+    # Empty cache round-trips to an empty mapping.
+    empty_path = tmp_path / "empty.npz"
+    calibration._save_key_cache(empty_path, {})
+    assert calibration._load_key_cache(empty_path) == {}
+
+    # Missing file, malformed and length-mismatched caches rebuild to {}.
+    assert calibration._load_key_cache(tmp_path / "absent.npz") == {}
+
+    mismatched = tmp_path / "mismatched.npz"
+    np.savez(
+        mismatched,
+        digests=np.asarray(digests, dtype="S32"),
+        keys=np.zeros((1, 6), dtype=np.float32),
+    )
+    assert calibration._load_key_cache(mismatched) == {}
+
+    missing_keys = tmp_path / "missing_keys.npz"
+    np.savez(missing_keys, digests=np.asarray(digests, dtype="S32"))
+    assert calibration._load_key_cache(missing_keys) == {}
+
+    corrupt = tmp_path / "corrupt.npz"
+    corrupt.write_bytes(b"not an npz payload")
+    assert calibration._load_key_cache(corrupt) == {}
+
+
 class _ReplayCorpus(cl_data.Phase4aCorpus):
     """Phase4aCorpus stand-in whose identity/summary is the recorded frozen one."""
 
