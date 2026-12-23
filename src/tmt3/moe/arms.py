@@ -451,10 +451,58 @@ def expected_param_counts(
     }
 
 
-def assert_param_contract() -> dict[str, dict[str, int | None]]:
+#: ADR-0027 budget policy metadata.  This lives OUTSIDE every pre-registration
+#: payload (``ARM_HYPERPARAMS`` / ``expected_param_counts``) so the locked
+#: prereg hashes never change.
+ADR0027_CORE_PARAMS = 49_362_560
+ADR0027_DEPLOYABLE_CAP = 0.15
+#: Upper-bound diagnostic arms: they intentionally exceed the deployable cap.
+DIAGNOSTIC_UPPER_BOUND_ARMS = ("B0_R64", "B0_ASYM")
+
+
+def arm_budget_policy(
+    arm: str, substrate: Mapping[str, Any] = cl_train.BASE_SUBSTRATE
+) -> dict[str, Any]:
+    """ADR-0027 budget metadata for one arm (never hashed into prereg)."""
+    arm = str(arm).upper()
+    counts = expected_param_counts(arm, substrate)
+    adapter = int(counts["trainable_initial"])
+    pct = 100.0 * adapter / float(ADR0027_CORE_PARAMS)
+    diagnostic = arm in DIAGNOSTIC_UPPER_BOUND_ARMS
+    return {
+        "arm": arm,
+        "adapter_params": adapter,
+        "core_params": int(ADR0027_CORE_PARAMS),
+        "pct_of_core": round(pct, 2),
+        "within_adr0027_15pct": bool(pct <= 100.0 * ADR0027_DEPLOYABLE_CAP),
+        "diagnostic_over_budget": bool(diagnostic),
+        "cap_exempt": bool(diagnostic),
+        "basis": (
+            "upper-bound resident adapter + router (all allocated experts); "
+            "diagnostic arms are exempt from the deployable ADR-0027 cap"
+        ),
+    }
+
+
+ARM_BUDGET_POLICY: dict[str, dict[str, Any]] = {
+    arm: arm_budget_policy(arm) for arm in ALL_ARMS
+}
+
+
+def is_diagnostic_over_budget(arm: str) -> bool:
+    """True for the upper-bound diagnostic arms (B0_R64 / B0_ASYM)."""
+    return bool(
+        ARM_BUDGET_POLICY[str(arm).upper()]["diagnostic_over_budget"]
+    )
+
+
+def assert_param_contract() -> dict[str, dict[str, Any]]:
     """Assert the B0/B1/B2/B3 arithmetic, including B1 = 4 x A3 and K x r16.
 
-    Raises AssertionError on any drift.  Returns the table for the artefact.
+    Raises AssertionError on any drift.  Returns the table for the artefact,
+    enriched with ADR-0027 budget metadata (``pct_of_core`` /
+    ``within_adr0027_15pct`` / ``diagnostic_over_budget``) that is deliberately
+    kept OUT of the pre-registration payload.
     """
     table = {arm: expected_param_counts(arm) for arm in ARMS}
     r16 = table["B0"]["expert_per_unit"]
@@ -495,7 +543,15 @@ def assert_param_contract() -> dict[str, dict[str, int | None]]:
     assert extra["B0_ASYM"]["expert_allocated"] == 27_156_480
     assert extra["B0_ASYM"]["router"] == 2_564
     assert extra["B0_ASYM"]["trainable_initial"] == 27_159_044
-    return table
+    combined: dict[str, dict[str, Any]] = {**table, **extra}
+    for arm, row in combined.items():
+        policy = ARM_BUDGET_POLICY[arm]
+        row["pct_of_core"] = policy["pct_of_core"]
+        row["within_adr0027_15pct"] = policy["within_adr0027_15pct"]
+        row["diagnostic_over_budget"] = policy["diagnostic_over_budget"]
+    assert combined["B0_R64"]["diagnostic_over_budget"] is True
+    assert combined["B0_ASYM"]["diagnostic_over_budget"] is True
+    return combined
 
 
 def build_arm_stack(
@@ -623,10 +679,14 @@ def build_moe_optimizer(
 
 __all__ = [
     "A3_ADAPTER_PARAMS",
+    "ADR0027_CORE_PARAMS",
+    "ADR0027_DEPLOYABLE_CAP",
     "ALL_ARMS",
     "ARMS",
+    "ARM_BUDGET_POLICY",
     "ARM_DISPLAY",
     "ARM_HYPERPARAMS",
+    "DIAGNOSTIC_UPPER_BOUND_ARMS",
     "EXTRA_ARMS",
     "display_name",
     "B1_R64_PARAMS",
@@ -634,10 +694,12 @@ __all__ = [
     "MATCHED_STEPS",
     "MATCHED_TOKENS",
     "STEPS_PER_TASK",
+    "arm_budget_policy",
     "assert_param_contract",
     "build_arm_stack",
     "build_moe_optimizer",
     "expected_param_counts",
     "expert_param_count",
+    "is_diagnostic_over_budget",
     "router_param_count",
 ]

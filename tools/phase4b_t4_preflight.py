@@ -6,8 +6,8 @@ Run this FIRST on a T4 session, before ``tools/phase4b_t4_run.sh``:
     TMT_TORCH_SITE=/path/to/torch/site-packages \
         python tools/phase4b_t4_preflight.py --device cuda
 
-It builds the B0 K=4 resident-stack Adapter-MoE on the locked Phase 3
-substrate, verifies the unified window-attention fast-path API (CUDA/Triton
+It builds the selected (default B0) K=4 resident-stack Adapter-MoE on the locked
+Phase 3 substrate, verifies the unified window-attention fast-path API (CUDA/Triton
 availability, the bound Triton symbols and the dtype/capability selectors for
 this device) - FP32 uses the efficient-window path and FP16-AMP on sm_75+
 uses the fused/native path when Triton is available, while CPU runs the
@@ -52,6 +52,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="use the tiny CPU substrate (fast local plumbing check)",
     )
     p.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
+    p.add_argument(
+        "--arm", default="B0",
+        help=f"Phase 4b arm to build/compile (default B0; one of {', '.join(moe_arms.ALL_ARMS)})",
+    )
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--seq-len", type=int, default=None)
     p.add_argument(
@@ -155,7 +159,7 @@ def _build(torch, args, device):
     model = cl_train.build_model(cfg, device=device)
     if args.base_checkpoint:
         cl_train.load_base_weights(model, args.base_checkpoint, verify_sha=False)
-    stack = moe_arms.build_arm_stack(model, "B0", seed=0)
+    stack = moe_arms.build_arm_stack(model, args.arm, seed=0)
     model.train()
     return substrate, seq_len, precision, model, stack
 
@@ -166,13 +170,14 @@ def _param_counts(model, stack) -> dict[str, int]:
             sum(p.numel() for n, p in model.named_parameters() if not n.startswith("moe."))
         ),
         "expert_allocated": int(stack.expert_parameter_count()),
+        "expert_active": int(stack.active_expert_parameter_count()),
         "expert_per_unit": int(stack.expert_parameter_count() // max(1, stack.n_experts)),
         "router": int(stack.router.num_parameters()),
         "trainable": int(sum(p.numel() for p in stack.parameters() if p.requires_grad)),
     }
 
 
-def _compile_step(torch, model, stack, device, *, batch: int, seq_len: int, precision: str):
+def _compile_step(torch, model, stack, device, *, batch: int, seq_len: int, precision: str, arm: str = "B0"):
     """One compiled forward+backward (+ optimizer) step on the resident stack."""
     torch.manual_seed(0)
     ids = torch.randint(0, 256, (int(batch), int(seq_len)), device=device)
@@ -181,7 +186,7 @@ def _compile_step(torch, model, stack, device, *, batch: int, seq_len: int, prec
     stack.prepare_batch(int(batch))
     stack.set_labels(labels)
     stack.set_step(0)
-    optimizer, optimizer_report = moe_arms.build_moe_optimizer(stack, "B0")
+    optimizer, optimizer_report = moe_arms.build_moe_optimizer(stack, arm)
     amp = bool(precision == "fp16-amp" and device.type == "cuda")
 
     result: dict[str, Any] = {
@@ -268,11 +273,15 @@ def main(argv=None) -> int:
         verdict["precision"] = precision
         counts = _param_counts(model, stack)
         verdict["param_counts"] = counts
-        expected = moe_arms.expected_param_counts("B0", substrate)
+        expected = moe_arms.expected_param_counts(args.arm, substrate)
         verdict["param_contract_ok"] = bool(
             counts["expert_allocated"] == expected["expert_allocated"]
+            and counts["expert_active"] == expected["expert_active_initial"]
             and counts["router"] == expected["router"]
-            and counts["trainable"] == expected["trainable_initial"]
+            # Resident upper bound: every allocated expert tensor is
+            # trainable even before a spawn activates it.
+            and counts["trainable"]
+            == int(expected["expert_allocated"]) + int(expected["router"])
         )
         if not verdict["param_contract_ok"]:
             raise RuntimeError(
@@ -282,6 +291,7 @@ def main(argv=None) -> int:
         step = _compile_step(
             torch, model, stack, device,
             batch=int(args.batch_size), seq_len=seq_len, precision=precision,
+            arm=args.arm,
         )
         for key in (
             "compiled_ok", "graph_breaks", "loss", "loss_finite",

@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
@@ -90,6 +91,8 @@ class ExpertConfig:
     # -- optional per-expert geometry (mixed-rank arms, e.g. B0_AASYM) -----
     expert_ranks: tuple[int, ...] | None = None
     expert_alphas: tuple[float, ...] | None = None
+    #: Bound on the frozen-base key cache (one pooled key per unique window).
+    key_cache_max: int = 65_536
 
     def __post_init__(self) -> None:
         if isinstance(self.n_experts, bool) or not isinstance(self.n_experts, int) or self.n_experts < 1:
@@ -130,6 +133,10 @@ class ExpertConfig:
             if any(not math.isfinite(v) or v <= 0 for v in alphas):
                 raise ValueError(f"expert_alphas must be positive, got {alphas}")
             object.__setattr__(self, "expert_alphas", alphas)
+        if isinstance(self.key_cache_max, bool) or int(self.key_cache_max) < 1:
+            raise ValueError(
+                f"key_cache_max must be a positive int, got {self.key_cache_max!r}"
+            )
 
     @property
     def resolved_ranks(self) -> tuple[int, ...]:
@@ -386,6 +393,10 @@ class _MixedRankBlockExperts(
                 }
         raise IndexError(f"expert {expert} outside mixed-rank block")
 
+    def logical_scale(self, expert: int) -> float:
+        """LoRA scale ``alpha/rank`` of one expert (varies with its rank)."""
+        return float(self.scales[int(expert)])
+
     def export_expert(self, expert: int) -> dict[str, Any]:
         out = {}
         for name, (param, index) in self.logical_locations(expert).items():
@@ -517,9 +528,11 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         self._slots: SlotManager | None = None
         self._hooks: list[Any] = []
         self._attached_model_id: int | None = None
+        self._adapters_enabled = True
         self._backups: list[Any] = []
         self._last_selected: list[int] = [0]
         self._key_cache: dict[tuple[int, bytes], Any] = {}
+        self._key_cache_max = int(self.config.key_cache_max)
         self._key_cache_model_id: int | None = None
         self._key_cache_stats: dict[str, int] = {
             "rows": 0, "hits": 0, "misses": 0, "unique_computed": 0,
@@ -714,6 +727,118 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             for param, tensor in prepared:
                 param.data.copy_(tensor)
 
+    # -- in-place serving / reload contract --------------------------------
+    @staticmethod
+    def _inplace_buffer_copy_(
+        buffer, value, name: str, *, strict_device: bool = True
+    ) -> None:
+        """Copy ``value`` into ``buffer`` in place with strict validation.
+
+        Shape and dtype must match exactly (no silent casts); the device must
+        match unless the caller is restoring a portable package.  The buffer's
+        ``data_ptr`` is asserted unchanged: reload never reallocates a serving
+        tensor.
+        """
+        torch = _torch()
+        tensor = value.detach() if isinstance(value, torch.Tensor) else torch.as_tensor(value)
+        if tuple(tensor.shape) != tuple(buffer.shape):
+            raise ValueError(
+                f"{name}: shape {tuple(tensor.shape)} != expected {tuple(buffer.shape)}"
+            )
+        if tensor.dtype != buffer.dtype:
+            raise ValueError(
+                f"{name}: dtype {tensor.dtype} != expected {buffer.dtype}"
+            )
+        if strict_device and tensor.device != buffer.device:
+            raise ValueError(
+                f"{name}: device {tensor.device} != expected {buffer.device}"
+            )
+        tensor = tensor.to(device=buffer.device)
+        pointer = int(buffer.data_ptr())
+        with torch.no_grad():
+            buffer.copy_(tensor)
+        if int(buffer.data_ptr()) != pointer:
+            raise RuntimeError(f"{name}: in-place restore changed data_ptr")
+
+    def restore_active_mask_(
+        self, values, *, deactivate_missing: bool = False,
+        strict_device: bool = True,
+    ) -> dict[str, Any]:
+        """Restore ``active_mask`` (stack + router) in place.
+
+        With ``deactivate_missing`` every expert whose restored flag is 0 is
+        explicitly deactivated (metadata status becomes ``inactive``) instead
+        of leaving a stale active expert behind after loading a package.
+        """
+        torch = _torch()
+        tensor = values.detach() if isinstance(values, torch.Tensor) else torch.as_tensor(values)
+        tensor = tensor.reshape(-1)
+        if int(tensor.numel()) != int(self.n_experts):
+            raise ValueError(
+                f"active_mask: {int(tensor.numel())} entries != {self.n_experts}"
+            )
+        float_values = tensor.to(dtype=self.active_mask.dtype, device=self.active_mask.device)
+        bool_values = tensor.to(dtype=torch.bool, device=self.router.active_mask.device)
+        if deactivate_missing and bool_values.numel() and not bool(bool_values[0]):
+            raise ValueError("active_mask cannot deactivate the shared expert 0")
+        before = [float(v) for v in self.active_mask.detach().cpu().tolist()]
+        self._inplace_buffer_copy_(
+            self.active_mask, float_values, "active_mask", strict_device=strict_device
+        )
+        self._inplace_buffer_copy_(
+            self.router.active_mask, bool_values, "router.active_mask",
+            strict_device=strict_device,
+        )
+        if deactivate_missing:
+            for expert in range(self.n_experts):
+                if expert == 0 or bool(bool_values[expert]):
+                    continue
+                if self._metadata[expert].get("status") in (
+                    "active", "spawned", "deferred", "promoted",
+                ):
+                    self._metadata[expert]["status"] = "inactive"
+        return {
+            "before": before,
+            "after": [float(v) for v in self.active_mask.detach().cpu().tolist()],
+            "deactivated": [
+                expert for expert in range(1, self.n_experts)
+                if before[expert] > 0.0 and not bool(bool_values[expert])
+            ],
+        }
+
+    def restore_proto_state_(
+        self, state: Mapping[str, Any], *, strict_device: bool = True
+    ) -> list[str]:
+        """Restore every ``proto_*`` router buffer in place (data_ptr stable)."""
+        if not getattr(self.router, "is_proto", False):
+            if state:
+                raise ValueError("proto state given but the router is not proto")
+            return []
+        names = (
+            "proto_centroids", "proto_counts", "proto_filled",
+            "proto_locked", "proto_probation",
+        )
+        normalised: dict[str, Any] = {}
+        for raw_key, value in state.items():
+            key = str(raw_key)
+            for prefix in ("moe.", "router."):
+                if key.startswith(prefix):
+                    key = key[len(prefix):]
+            normalised.setdefault(key, value)
+        unknown = sorted(set(normalised) - set(names))
+        if unknown:
+            raise ValueError(f"unknown proto buffers {unknown}")
+        restored: list[str] = []
+        for name in names:
+            if name not in normalised:
+                continue
+            self._inplace_buffer_copy_(
+                getattr(self.router, name), normalised[name], name,
+                strict_device=strict_device,
+            )
+            restored.append(name)
+        return restored
+
     # -- routing inputs -----------------------------------------------------
     def prepare_batch(self, num_docs: int) -> None:
         """Pre-allocate the label buffer for a fixed document batch size."""
@@ -827,11 +952,14 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
     def extract_keys(self, model, ids, *, layer: int | None = None):
         """Pooled frozen-base hidden state at ``proto_layer`` (no adapters).
 
-        Temporarily removes every adapter hook so the base representation is
-        exactly the frozen model's (it never drifts across T1 -> T2 -> T3).
-        For the default layer 8 the forward exits after layer 7 (the input to
-        ``norms[8]``) after a one-shot parity assertion against the full-stack
-        pre-hook.  Keys are cached in RAM by blake2b of the window bytes and
+        Adapter hooks stay attached for the whole run: a scoped
+        ``_adapters_enabled`` toggle makes every hook a no-op (and skips
+        routing) so the base representation is exactly the frozen model's (it
+        never drifts across T1 -> T2 -> T3) with no per-microbatch
+        remove/re-register churn.  For the default layer 8 the forward exits
+        after layer 7 (the input to ``norms[8]``) after a one-shot parity
+        assertion against the full-stack pre-hook.  Keys are cached in RAM by
+        blake2b of the window bytes (bounded by ``config.key_cache_max``) and
         shared across training and evaluation (including repeated eval windows).
         """
         torch = _torch()
@@ -844,13 +972,9 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 "rows": 0, "hits": 0, "misses": 0, "unique_computed": 0,
             }
             self._key_cache_model_id = model_id
-        saved = list(self._hooks)
-        for handle in saved:
-            handle.remove()
-        self._hooks = []
-        self._attached_model_id = None
         was_training = bool(model.training)
         model.eval()
+        self._adapters_enabled = False
         try:
             with torch.no_grad():
                 rows = ids.detach()
@@ -867,6 +991,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 first_row: dict[bytes, int] = {}
                 for index, digest in enumerate(digests):
                     first_row.setdefault(digest, index)
+                fresh: dict[bytes, Any] = {}
                 if missing_unique:
                     self._check_early_exit_parity(model, rows[:1], layer)
                     # One batched early-exit forward for this call's misses.
@@ -877,12 +1002,21 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                     computed = self._early_exit_keys(
                         model, unique_rows, layer
                     ).to(device="cpu", dtype=torch.float32)
-                    for position, digest in enumerate(missing_unique):
-                        self._key_cache[(layer, digest)] = (
-                            computed[position].clone()
-                        )
+                    fresh = {
+                        digest: computed[position].clone()
+                        for position, digest in enumerate(missing_unique)
+                    }
+                out = [
+                    fresh[digest]
+                    if digest in fresh
+                    else self._key_cache[(layer, digest)]
+                    for digest in digests
+                ]
+                for digest, value in fresh.items():
+                    self._key_cache[(layer, digest)] = value
+                while len(self._key_cache) > self._key_cache_max:
+                    self._key_cache.pop(next(iter(self._key_cache)))
                 missing_set = set(missing_unique)
-                out = [self._key_cache[(layer, digest)] for digest in digests]
                 if out:
                     keys = torch.stack(out, dim=0).to(
                         device=rows.device, dtype=torch.float32
@@ -899,9 +1033,9 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 self._key_cache_stats["unique_computed"] += len(missing_unique)
                 return keys
         finally:
+            self._adapters_enabled = True
             if was_training:
                 model.train()
-            self.attach_hooks(model)
 
     def proto_assign(
         self, keys, *, update: bool = True,
@@ -971,6 +1105,8 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         hooks: list[Any] = []
 
         def embed_hook(module, inputs, output):
+            if not self._adapters_enabled:
+                return None
             pooled = output.mean(dim=1) if output.dim() == 3 else output
             self._route(pooled)
 
@@ -983,6 +1119,8 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         # one compiled graph covers all blocks.
         def delta_hook(a, b):
             def hook(module, inputs, output):
+                if not self._adapters_enabled:
+                    return None
                 delta = gathered_delta(
                     inputs[0],
                     a,
@@ -999,6 +1137,8 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
 
         def qkv_delta_hook(qa, qb, ka, kb, va, vb):
             def hook(module, inputs, output):
+                if not self._adapters_enabled:
+                    return None
                 x = inputs[0]
                 d = module.out_features // 3
                 parts = []
@@ -1041,6 +1181,8 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
 
         def mixed_delta_hook(expert_block, target):
             def hook(module, inputs, output):
+                if not self._adapters_enabled:
+                    return None
                 delta = expert_block.delta_for_target(
                     inputs[0], target, self._top_idx, self._top_weights
                 )
@@ -1052,6 +1194,8 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
 
         def mixed_qkv_hook(expert_block):
             def hook(module, inputs, output):
+                if not self._adapters_enabled:
+                    return None
                 x = inputs[0]
                 d = module.out_features // 3
                 parts = []
@@ -1294,14 +1438,67 @@ class SlotManager:
         )
         self.swaps = 0
         self.last_slots: list[int] = []
+        self._pinned: set[int] = set()
+
+    @contextmanager
+    def pinned(self, *expert_ids: int):
+        """Temporarily protect experts from eviction (serving a slot)."""
+        added: list[int] = []
+        for expert in expert_ids:
+            expert = int(expert)
+            if expert not in self._pinned:
+                self._pinned.add(expert)
+                added.append(expert)
+        try:
+            yield self
+        finally:
+            for expert in added:
+                self._pinned.discard(expert)
+
+    def snapshot_mapping(self) -> dict[str, Any]:
+        """JSON-safe physical-slot mapping for an adapter package."""
+        return {
+            "slots": int(self.slots),
+            "assignment": [
+                None if occupant is None else int(occupant)
+                for occupant in self.assignment
+            ],
+            "slot_of": [int(v) for v in self.slot_of.detach().cpu().tolist()],
+        }
+
+    def restore_mapping_(self, assignment, slot_of) -> None:
+        """Restore the ``assignment``/``slot_of`` mapping in place."""
+        values = list(assignment)
+        if len(values) != int(self.slots):
+            raise ValueError(
+                f"slot assignment has {len(values)} entries != {self.slots}"
+            )
+        for occupant in values:
+            if occupant is not None and not 0 <= int(occupant) < self.stack.n_experts:
+                raise ValueError(f"slot occupant {occupant!r} outside experts")
+        tensor = _torch().as_tensor(
+            list(slot_of), dtype=self.slot_of.dtype, device=self.slot_of.device
+        )
+        if tuple(tensor.shape) != tuple(self.slot_of.shape):
+            raise ValueError(
+                f"slot_of has {tuple(tensor.shape)} entries != {tuple(self.slot_of.shape)}"
+            )
+        pointer = int(self.slot_of.data_ptr())
+        with _torch().no_grad():
+            self.slot_of.copy_(tensor)
+        if int(self.slot_of.data_ptr()) != pointer:
+            raise RuntimeError("slot mapping restore changed slot_of data_ptr")
+        self.assignment = [
+            None if occupant is None else int(occupant) for occupant in values
+        ]
 
     def _free_or_evict(self, keep: set[int]) -> int:
-        """A free slot, else evict the lowest-slot expert not in ``keep``."""
+        """A free slot, else evict the lowest-slot expert not in ``keep``/pinned."""
         for slot, occupant in enumerate(self.assignment):
             if occupant is None:
                 return slot
         for slot, occupant in enumerate(self.assignment):
-            if occupant is not None and occupant not in keep:
+            if occupant is not None and occupant not in keep and occupant not in self._pinned:
                 self.host[occupant] = self.stack.export_expert_state(slot)
                 with _torch().no_grad():
                     self.slot_of[occupant] = -1
@@ -1309,7 +1506,7 @@ class SlotManager:
                 return slot
         raise SlotCapacityError(
             f"batch routes to {len(keep)} distinct experts but only {self.slots} "
-            "slots exist; raise --slot-count"
+            "slots exist (pinned occupants cannot be evicted); raise --slot-count"
         )
 
     def ensure(self, expert_ids: Sequence[int]) -> dict[int, int]:
@@ -1383,8 +1580,17 @@ def attach_adapter_moe(
             dtype = next(model.parameters()).dtype
         except StopIteration:  # pragma: no cover
             dtype = None
-    if device is not None or dtype is not None:
-        stack.to(device=device, dtype=dtype)
+    if device is not None:
+        stack.to(device=device)
+    # ADR-0005 precision guard: LoRA master weights and the proto centroid
+    # bank stay FP32 even when the surrounding model module is non-FP32.
+    with torch.no_grad():
+        for param in stack.parameters():
+            if param.dtype != torch.float32:
+                param.data = param.data.float()
+        for buffer in stack.buffers():
+            if buffer.is_floating_point() and buffer.dtype != torch.float32:
+                buffer.data = buffer.data.float()
     for name, param in model.named_parameters():
         if not name.startswith("moe."):
             param.requires_grad_(False)

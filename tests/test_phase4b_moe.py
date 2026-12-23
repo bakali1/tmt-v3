@@ -1322,7 +1322,10 @@ def test_proto_centroids_package_roundtrip_save_load(tmp_path):
         tag="phase4b-b2protov2-s0", arm="B2_PROTO_V2", seed=0,
     )
     proto_summary = summary["proto"]
-    assert proto_summary["centroids"] == report["centroids"]
+    # P2-7: centroids are NOT duplicated in the JSON summary; they travel as
+    # the moe.router.proto_centroids tensor.
+    assert "centroids" not in proto_summary
+    assert proto_summary["centroids_in_router_tensor"] is True
     assert proto_summary["counts"] == report["counts"]
     assert proto_summary["filled_mask"] == report["filled_mask"]
     assert proto_summary["locked_mask"] == report["locked_mask"]
@@ -1330,12 +1333,16 @@ def test_proto_centroids_package_roundtrip_save_load(tmp_path):
     assert proto_summary["claims"] == report["claims"]
 
     loaded = moe_package.load_adapter_package(path)
-    assert loaded.proto["centroids"] == proto_summary["centroids"]
+    assert "centroids" not in loaded.proto
     assert loaded.proto["counts"] == proto_summary["counts"]
     assert loaded.proto["filled_mask"] == proto_summary["filled_mask"]
     assert loaded.proto["locked_mask"] == proto_summary["locked_mask"]
     assert loaded.proto["lock_flags"] == proto_summary["lock_flags"]
     assert loaded.proto["claims"] == proto_summary["claims"]
+    assert np.array_equal(
+        loaded.router["router.proto_centroids"],
+        stack.router.proto_centroids.detach().cpu().numpy(),
+    )
     expected_buffers = {
         "router.proto_centroids": stack.router.proto_centroids,
         "router.proto_counts": stack.router.proto_counts,
@@ -1378,7 +1385,8 @@ def test_sleep_reevaluates_deferred_t1_candidate_at_t2_and_logs_statuses():
         payload_sha256=hashlib.sha256(b"t1-evidence").hexdigest(),
     )
 
-    # T1 boundary: the gate byte cap exhausts -> deferred, status stays spawned.
+    # T1 boundary: the gate byte cap exhausts -> deferred; the expert stays
+    # active and is explicitly marked status="deferred" for a later boundary.
     consolidator_t1 = moe_sleep.SleepConsolidator(
         stack, store,
         moe_sleep.SleepConfig(
@@ -1391,13 +1399,18 @@ def test_sleep_reevaluates_deferred_t1_candidate_at_t2_and_logs_statuses():
     assert [v["expert_id"] for v in report_t1.verdicts] == [1]
     assert report_t1.verdicts[0]["decision"] == "deferred"
     assert "gate byte cap" in report_t1.verdicts[0]["reason"]
-    assert report_t1.verdicts[0]["status"] == "spawned"
-    assert report_t1.candidate_statuses["1"]["status"] == "spawned"
+    assert report_t1.verdicts[0]["status"] == "deferred"
+    assert report_t1.candidate_statuses["1"]["status"] == "deferred"
     assert report_t1.candidate_statuses["1"]["created_stage"] == "T1"
     assert report_t1.status_counts() == {
-        "spawned": 1, "rolled_back": 1, "quarantined": 1,
+        "deferred": 1, "rolled_back": 1, "quarantined": 1,
     }
-    assert report_t1.to_dict()["status_counts"] == report_t1.status_counts()
+    as_dict = report_t1.to_dict()
+    assert as_dict["status_counts"] == report_t1.status_counts()
+    assert as_dict["deferred_count"] == 1
+    assert as_dict["promoted_count"] == 0
+    assert as_dict["quarantined_count"] == 1
+    assert "active_count" in as_dict
 
     # T2 boundary: the deferred T1 candidate is re-evaluated (not filtered
     # out by created_stage) and promotes on fresh T2 evidence.
@@ -1555,3 +1568,450 @@ def test_b0_asym_exact_param_counts_and_task_isolation():
     for expert in (0, 1, 3):
         assert _all_bit_equal(stack.export_expert_state(expert), snapshots[expert])
     assert not _all_bit_equal(stack.export_expert_state(2), snapshots[2])
+
+
+# ---------------------------------------------------------------------------
+# 13. v2 audit remediation regressions
+# ---------------------------------------------------------------------------
+@requires_torch
+@pytest.mark.parametrize("expert", [0, 1, 3])
+def test_merge_serving_b0_asym_mixed_rank_parity(expert):
+    model = pretrain.ArmModel(_tiny_cfg(seed=2))
+    stack = moe_arms.build_arm_stack(model, "B0_ASYM", seed=0)
+    stack.set_label_policy(expert)
+    ids = torch.randint(0, 256, (1, 23))
+    with torch.no_grad():
+        hooked = model(ids)
+    base_before = {
+        name: param.detach().clone()
+        for name, param in model.named_parameters()
+        if not name.startswith("moe.")
+    }
+    served = moe_serving.merge_adapter_for_serving(model, expert)
+    assert served.scale == stack.blocks[0].logical_scale(expert)
+    with torch.no_grad():
+        merged = served(ids)
+    assert torch.allclose(hooked, merged, atol=1e-4, rtol=1e-4), expert
+    for name, param in model.named_parameters():
+        if not name.startswith("moe."):
+            assert torch.equal(param.detach(), base_before[name]), name
+
+
+@requires_torch
+def test_serving_reload_proto_and_active_mask_preserves_data_ptr():
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B2_PROTO_V2", seed=0)
+    centroids = torch.nn.functional.normalize(torch.randn(4, 32), dim=-1)
+    proto_state = {
+        "proto_centroids": centroids,
+        "proto_counts": torch.tensor([3, 4, 0, 0], dtype=torch.long),
+        "proto_filled": torch.tensor([True, True, False, False]),
+        "proto_locked": torch.tensor([False, True, False, False]),
+        "proto_probation": torch.tensor([0, 7, 0, 0], dtype=torch.long),
+    }
+    pointers = {
+        "centroids": stack.router.proto_centroids.data_ptr(),
+        "counts": stack.router.proto_counts.data_ptr(),
+        "active_mask": stack.active_mask.data_ptr(),
+        "router_active_mask": stack.router.active_mask.data_ptr(),
+    }
+    report = moe_serving.restore_serving_state(
+        stack,
+        active_mask=[1.0, 1.0, 0.0, 0.0],
+        proto_state=proto_state,
+    )
+    assert report["proto_restored"] == [
+        "proto_centroids", "proto_counts", "proto_filled",
+        "proto_locked", "proto_probation",
+    ]
+    assert stack.router.proto_centroids.data_ptr() == pointers["centroids"]
+    assert stack.router.proto_counts.data_ptr() == pointers["counts"]
+    assert stack.active_mask.data_ptr() == pointers["active_mask"]
+    assert stack.router.active_mask.data_ptr() == pointers["router_active_mask"]
+    assert torch.equal(stack.router.proto_centroids, centroids)
+    assert stack.active_mask.tolist() == [1.0, 1.0, 0.0, 0.0]
+    assert stack.router.active_mask.tolist() == [True, True, False, False]
+    # Restoring an omitted expert deactivates it instead of leaving stale state.
+    assert stack.expert_metadata(2)["status"] == "inactive"
+
+    # Strict validation: shape / dtype / device mismatches are refused.
+    with pytest.raises(ValueError):
+        stack.restore_proto_state_({"proto_counts": torch.zeros(3, dtype=torch.long)})
+    with pytest.raises(ValueError):
+        stack.restore_proto_state_({"proto_counts": torch.zeros(4, dtype=torch.float64)})
+    with pytest.raises(ValueError):
+        stack.restore_active_mask_([1.0, 1.0, 0.0], deactivate_missing=True)
+    with pytest.raises(ValueError):
+        stack.restore_active_mask_(
+            [0.0, 1.0, 0.0, 0.0], deactivate_missing=True
+        )
+
+
+@requires_torch
+def test_slot_manager_flush_pin_and_slot_backed_serving_parity():
+    model = pretrain.ArmModel(_tiny_cfg(seed=1))
+    stack = moe_arms.build_arm_stack(model, "B0", seed=0, slot_count=2)
+    # Bring experts 1 and 2 into the two slots.
+    for expert in (1, 2):
+        stack.set_label_policy(expert)
+        with torch.no_grad():
+            model(torch.randint(0, 256, (1, 19)))
+    slots = stack.slots
+    slots.flush()
+    assert sorted(slots.assignment) == [1, 2]
+    with slots.pinned(1, 2):
+        assert slots._pinned == {1, 2}
+        with pytest.raises(moe_experts.SlotCapacityError):
+            slots.ensure([3])
+    # Unpinned, a third expert can evict one of them.
+    slots.ensure([3])
+    assert 3 in slots.assignment
+
+    # Serving a slot-backed expert reads its PHYSICAL slot and matches the
+    # hooked forward, while the resident tensors keep identity.
+    stack.set_label_policy(3)
+    ids = torch.randint(0, 256, (1, 21))
+    with torch.no_grad():
+        hooked = model(ids)
+    before = {
+        name: (id(param), param.data_ptr())
+        for name, param in stack.named_parameters()
+    }
+    served = moe_serving.merge_adapter_for_serving(model, 3)
+    assert served.served_slot is not None
+    assert slots.slot_of[3].item() == served.served_slot
+    with torch.no_grad():
+        merged = served(ids)
+    assert torch.allclose(hooked, merged, atol=1e-4, rtol=1e-4)
+    after = {
+        name: (id(param), param.data_ptr())
+        for name, param in stack.named_parameters()
+    }
+    assert before == after
+
+
+@requires_torch
+def test_package_active_mask_restore_and_router_config_mismatch(tmp_path):
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B3_FIXED", seed=0)
+    stack.activate_expert(1)
+    stack.set_expert_metadata(1, status="spawned", trust_tier="T2")
+    path = tmp_path / "b3.npz"
+    moe_package.save_adapter_package(
+        path, stack=stack,
+        base_checkpoint={"tag": "base", "sha256": "a" * 64},
+        lora_config={"rank": 16}, tag="phase4b-b3fix-s0", arm="B3_FIXED", seed=0,
+    )
+    fresh_model = pretrain.ArmModel(_tiny_cfg(seed=4))
+    fresh = moe_arms.build_arm_stack(fresh_model, "B3_FIXED", seed=1)
+    fresh.activate_expert(2)
+    fresh.set_expert_metadata(2, status="active")
+    loaded = moe_package.load_adapter_package(path)
+    assert loaded.active_mask == [1.0, 1.0, 0.0, 0.0]
+    moe_package.apply_adapter_package(fresh, loaded)
+    assert fresh.active_mask.tolist() == [1.0, 1.0, 0.0, 0.0]
+    assert fresh.router.active_mask.tolist() == [True, True, False, False]
+    assert fresh.expert_metadata(2)["status"] == "inactive"
+
+    # A proto package may not be applied to a different proto policy.
+    proto_model = pretrain.ArmModel(_tiny_cfg())
+    proto = moe_arms.build_arm_stack(proto_model, "B2_PROTO", seed=0)
+    proto_path = tmp_path / "proto.npz"
+    moe_package.save_adapter_package(
+        proto_path, stack=proto,
+        base_checkpoint={"tag": "base", "sha256": "b" * 64},
+        lora_config={"rank": 16}, tag="phase4b-b2proto-s0", arm="B2_PROTO", seed=0,
+    )
+    v2_model = pretrain.ArmModel(_tiny_cfg())
+    v2 = moe_arms.build_arm_stack(v2_model, "B2_PROTO_V2", seed=0)
+    with pytest.raises(moe_package.PackageError, match="router config"):
+        moe_package.apply_adapter_package(v2, moe_package.load_adapter_package(proto_path))
+
+
+@requires_torch
+def test_router_buffer_tamper_rejected_by_load_and_upload_guard(tmp_path):
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B2_PROTO_V2", seed=0)
+    path = tmp_path / "proto.npz"
+    moe_package.save_adapter_package(
+        path, stack=stack,
+        base_checkpoint={"tag": "base", "sha256": "c" * 64},
+        lora_config={"rank": 16}, tag="phase4b-b2protov2-s0",
+        arm="B2_PROTO_V2", seed=0,
+    )
+    payload = hub.load_checkpoint(path)
+    tampered = dict(payload.params)
+    centroid_key = "moe.router.proto_centroids"
+    tampered[centroid_key] = tampered[centroid_key] + 0.25
+    bad_path = tmp_path / "tampered_router.npz"
+    hub.save_checkpoint(
+        bad_path, params=tampered, optimizer=payload.optimizer,
+        rng=np.random.default_rng(0), stream_pos=payload.stream_pos,
+        step=payload.step, extra_state=payload.extra_state,
+    )
+    with pytest.raises(moe_package.PackageCorruptionError, match="router"):
+        moe_package.load_adapter_package(bad_path)
+    with pytest.raises(moe_upload.Phase4bUploadGuardError, match="router"):
+        moe_upload.guard_adapter_package_meta(bad_path)
+    remote = _FakeRemote()
+    with pytest.raises(moe_upload.Phase4bUploadGuardError, match="router"):
+        moe_upload.guarded_upload_phase4b(
+            remote, bad_path, tag="phase4b-b2protov2-s0",
+            arm="B2_PROTO_V2", seed=0, hub_dir=tmp_path / "hub",
+        )
+    assert remote.uploads == []
+
+
+@requires_torch
+@pytest.mark.parametrize(
+    "arm", ["B2_PROTO", "B3_FIXED", "B0_R64", "B2_PROTO_V2", "B3_V2", "B0_ASYM"]
+)
+def test_upload_roundtrip_for_all_new_arms(tmp_path, arm):
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, arm, seed=0)
+    tag = moe_upload.expected_phase4b_tag(arm, 0)
+    path = tmp_path / f"{arm.lower()}.npz"
+    moe_package.save_adapter_package(
+        path, stack=stack,
+        base_checkpoint={"tag": "base", "sha256": "d" * 64},
+        lora_config={"rank": 16}, tag=tag, arm=arm, seed=0,
+    )
+    remote = _FakeRemote()
+    result = moe_upload.guarded_upload_phase4b(
+        remote, path, tag=tag, arm=arm, seed=0, hub_dir=tmp_path / "hub"
+    )
+    assert result["uploaded"] is True
+    assert result["set_latest_called"] is False
+    assert result["adapter_only"] is True
+    assert remote.set_latest_calls == 0
+    assert len(remote.uploads) == 1
+
+
+@requires_torch
+def test_sleep_caps_mark_deferred_and_keep_experts_active(tmp_path):
+    import hashlib
+
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B3_FIXED", seed=0)
+    store = moe_sleep.EpisodicSlotStore()
+    for expert in (1, 2):
+        stack.activate_expert(expert)
+        stack.set_expert_metadata(
+            expert, parent_expert=0, created_stage="T1", status="spawned",
+            trust_tier="T1",
+        )
+        stack.record_parent_state(expert)
+        stack.hotswap_expert_(
+            expert, _random_expert_state(stack, expert, seed=expert)
+        )
+        store.add(
+            stage="T1", step=0, expert_id=expert, source="task", loss_bpb=1.0,
+            surprise_bpb=0.5, trust_tier="T2",
+            payload_sha256=hashlib.sha256(str(expert).encode()).hexdigest(),
+        )
+    consolidator = moe_sleep.SleepConsolidator(
+        stack, store,
+        moe_sleep.SleepConfig(
+            min_trust_tier="T2", promote_delta_bpb=0.01,
+            max_promotions=0, max_rollbacks=0, max_gate_bytes=10_000,
+        ),
+    )
+
+    def gate(expert, stage):
+        if expert == 1:
+            return {"delta_bpb": -0.05, "prior_delta_bpb": {}, "gate_bytes": 1}
+        return {"delta_bpb": -0.05, "prior_delta_bpb": {"T0": 0.2}, "gate_bytes": 1}
+
+    report = consolidator.run("T1", gate)
+    verdicts = {v["expert_id"]: v for v in report.verdicts}
+    assert verdicts[1]["decision"] == "deferred"
+    assert "promotion cap" in verdicts[1]["reason"]
+    assert verdicts[2]["decision"] == "deferred"
+    assert "rollback cap" in verdicts[2]["reason"]
+    assert stack.expert_metadata(1)["status"] == "deferred"
+    assert stack.expert_metadata(2)["status"] == "deferred"
+    assert float(stack.active_mask[1]) == 1.0
+    assert float(stack.active_mask[2]) == 1.0
+    assert report.to_dict()["deferred_count"] == 2
+    assert report.to_dict()["active_count"] == stack.active_expert_count()
+
+
+@requires_torch
+def test_extract_keys_keeps_hook_identity_and_bounds_cache():
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B2_PROTO", seed=0)
+    stack._key_cache_max = 2
+    hook_ids = [id(handle) for handle in stack._hooks]
+    attached = stack._attached_model_id
+    for index in range(4):
+        ids = torch.full((1, 32), index, dtype=torch.long)
+        stack.extract_keys(model, ids, layer=1)
+        assert [id(handle) for handle in stack._hooks] == hook_ids
+        assert stack._attached_model_id == attached
+        assert stack._adapters_enabled is True
+        assert len(stack._key_cache) <= 2
+
+
+@requires_torch
+def test_attach_adapter_moe_keeps_master_weights_fp32():
+    model = pretrain.ArmModel(_tiny_cfg())
+    config = moe_experts.ExpertConfig(
+        n_experts=4, max_experts=4, rank=16, alpha=32.0, routing="proto", seed=0
+    )
+    stack = moe_experts.attach_adapter_moe(model, config, dtype=torch.float64)
+    assert all(p.dtype == torch.float32 for p in stack.parameters())
+    assert stack.router.proto_centroids.dtype == torch.float32
+    assert stack.active_mask.dtype == torch.float32
+
+
+@requires_torch
+@pytest.mark.parametrize("arm", ["B0", "B2_PROTO_V2", "B3_V2", "B0_ASYM"])
+def test_t4_preflight_tiny_model_compiles_every_v2_arm(arm, capsys):
+    import phase4b_t4_preflight as preflight
+
+    assert preflight.main(["--tiny-model", "--device", "cpu", "--arm", arm]) == 0
+    verdict = json.loads(capsys.readouterr().out)
+    assert verdict["ok"] is True
+    assert verdict["compiled_ok"] is True
+    assert verdict["graph_breaks"] == 0
+    assert verdict["param_contract_ok"] is True
+
+
+def test_calibration_score_ignores_held_out_eval_and_short_probe_matches_runner():
+    import calibrate_phase4b_router as calibration
+
+    result = {
+        "t1_not_exhausted": True,
+        "t1_validation_stable_through_T3": True,
+        "task_dominant_distinct": 3,
+        "task_purity_mean": 0.875,
+        "slots_filled_after_T1": 2,
+        # Held-out eval diagnostics: must never affect the score.
+        "t1_eval_stable_through_T3": False,
+        "t1_eval_windows_stable_through_T3": False,
+        "t1_eval_slot": {"after_T1": 0, "after_T2": 3, "after_T3": 1},
+    }
+    baseline = calibration._score_policy(result)
+    result.update(
+        {
+            "t1_eval_stable_through_T3": True,
+            "t1_eval_windows_stable_through_T3": True,
+            "t1_eval_slot": {"after_T1": 2, "after_T2": 2, "after_T3": 2},
+        }
+    )
+    assert calibration._score_policy(result) == baseline
+
+    # Short probes are ONE un-tiled sequence, matching _proto_eval_policy.
+    short = calibration._eval_windows(b"abcde", 16)
+    assert short.shape == (1, 5)
+    assert short[0].tolist() == list(b"abcde")
+    long = calibration._eval_windows(bytes(range(32)), 16)
+    assert long.shape == (2, 16)
+
+
+def test_param_contract_exposes_adr0027_budget_without_touching_prereg():
+    table = moe_arms.assert_param_contract()
+    assert table["B0_R64"]["pct_of_core"] == 67.72
+    assert table["B0_ASYM"]["pct_of_core"] == 55.02
+    assert table["B0_R64"]["diagnostic_over_budget"] is True
+    assert table["B0_ASYM"]["diagnostic_over_budget"] is True
+    assert table["B0"]["diagnostic_over_budget"] is False
+    assert table["B0_R64"]["within_adr0027_15pct"] is False
+    assert moe_arms.is_diagnostic_over_budget("B0_ASYM") is True
+    assert moe_arms.is_diagnostic_over_budget("B0") is False
+    # Budget metadata must never leak into the hashed parameter arithmetic.
+    for arm in moe_arms.ALL_ARMS:
+        counts = moe_arms.expected_param_counts(arm)
+        assert "pct_of_core" not in counts
+        assert "diagnostic_over_budget" not in counts
+
+    # Every locked prereg hash is bit-identical across two re-hash runs.
+    locked = {
+        "B0": ("B0.json", "aa9d7455725434b63586cc1bb04671fb66dd5b3d074974d1a2d7310685f49967"),
+        "B1": ("B1.json", "5007ee304efd8931d4e1965252006adad77dbbe64cb3da456f71230e8666877f"),
+        "B2": ("B2.json", "40e29201bfd28be38ab81b7a5c53f4859b83c1d33226f95eb341bd116b6bc722"),
+        "B3": ("B3.json", "1e4b3ddca050345388cd1d99695d210bb6e1bf46926bbb263e2f77b273c4cc7f"),
+        "B0_R64": ("B0_r64.json", "f64aa7f10d9b879d8a02334f87a09fc87707133c6d2483791dbf543e245b9e72"),
+        "B2_PROTO": ("B2_proto.json", "8108f29c3c9e27bc4c8af271a81a9fab93491b1713597032cf80432485fc41b5"),
+        "B3_FIXED": ("B3_fixed.json", "aeef7fdaddadd91494776739bc8830a62fb50f4774eb6b0d26dfd69cffa45485"),
+        "B2_PROTO_V2": ("prereg_B2_proto_v2.json", "2f1560dd3d67641accfa2d536c4a92261e68e23c048d831bdd03cd308ae1a2ed"),
+        "B3_V2": ("prereg_B3_v2.json", "eb970d2195b36f66e2e8d60735cc1131242460b069b9793840b525deafe1401a"),
+        "B0_ASYM": ("prereg_B0_asym.json", "f5dd3ebfe380e1688afec40f9f6906c6469fae0fba671720efd3cd4032f7af18"),
+    }
+    ref_dir = REPO_ROOT / "runs" / "phase4b_ref"
+    for arm, (name, digest) in locked.items():
+        payload = json.loads((ref_dir / name).read_text(encoding="utf-8"))
+        assert payload["prereg_hash"] == digest, arm
+        assert hash_payload(payload["prereg"]) == digest, arm
+        assert hash_payload(payload["prereg"]) == digest, arm
+
+
+@requires_torch
+def test_sleep_gate_defers_a_cross_stage_candidate():
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B3_FIXED", seed=0)
+    stack.activate_expert(1)
+    stack.set_expert_metadata(1, status="spawned", created_stage="T1")
+    cfg = phase4b.Phase4bConfig(
+        arm="B3_v2", device="cpu", precision="fp32", data_dir="unused",
+        eval_dir="unused", eval_shift_dir="unused",
+    )
+    gate = phase4b._make_sleep_gate(
+        cfg, {}, stage_index=1, previous_label="after_T1", stack=stack
+    )
+    metrics = gate(1, "T2")
+    assert metrics["stage_mismatch"] is True
+    assert metrics["candidate_stage"] == "T1"
+    assert metrics["gate_stage"] == "T2"
+
+
+@requires_torch
+def test_max_steps_one_skips_zero_step_sleep_consolidation(
+    fixture_corpus, fixture_probes, tmp_path, capsys
+):
+    eval_dir, shift_dir = fixture_probes
+    out = tmp_path / "b3_v2.json"
+    argv = [
+        "--arm", "B3_v2", "--smoke-steps", "1", "--max-steps", "1",
+        "--data-dir", str(fixture_corpus),
+        "--eval-dir", str(eval_dir), "--eval-shift-dir", str(shift_dir),
+        "--run-dir", str(tmp_path / "run"), "--out", str(out),
+    ]
+    assert phase4b.main(argv) == 0
+    artifact = json.loads(out.read_text(encoding="utf-8"))
+    # T1 ran (one step); T2/T3 are 0-step stages and must not run the
+    # consolidator on a delta_bpb of exactly 0.0.
+    assert list(artifact["moe"]["sleep"]) == ["T1"]
+
+
+@requires_torch
+def test_package_slot_mapping_roundtrip(tmp_path):
+    model = pretrain.ArmModel(_tiny_cfg(seed=1))
+    stack = moe_arms.build_arm_stack(model, "B2", seed=0, slot_count=2)
+    for expert in (1, 3):
+        stack.set_label_policy(expert)
+        with torch.no_grad():
+            model(torch.randint(0, 256, (1, 17)))
+    stack.slots.flush()
+    mapping = stack.slots.snapshot_mapping()
+    path = tmp_path / "slot_package.npz"
+    moe_package.save_adapter_package(
+        path, stack=stack,
+        base_checkpoint={"tag": "base", "sha256": "e" * 64},
+        lora_config={"rank": 16}, tag="phase4b-b2-s0", arm="B2", seed=0,
+    )
+    loaded = moe_package.load_adapter_package(path)
+    assert loaded.slot_state["slots"] == 2
+    assert loaded.slot_state["assignment"] == mapping["assignment"]
+    assert loaded.slot_state["slot_of"] == mapping["slot_of"]
+
+    fresh_model = pretrain.ArmModel(_tiny_cfg(seed=2))
+    fresh = moe_arms.build_arm_stack(fresh_model, "B2", seed=1, slot_count=2)
+    pointer = fresh.slots.slot_of.data_ptr()
+    moe_package.apply_adapter_package(fresh, loaded)
+    assert fresh.slots.assignment == mapping["assignment"]
+    assert fresh.slots.slot_of.tolist() == mapping["slot_of"]
+    assert fresh.slots.slot_of.data_ptr() == pointer
+    for slot, expert in enumerate(mapping["assignment"]):
+        if expert is not None:
+            assert fresh.slots.assignment[slot] == expert
