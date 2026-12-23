@@ -1156,13 +1156,14 @@
         "sleep_enabled": true,
         "slot_count": null,
         "slot_swaps": 0,
-        "spawn_count": 0,
-        "spawn_enabled": false,
+        "spawn_count": 7,
+        "spawn_enabled": true,
         "spawn_events": {
           "T1": 3,
           "T2": 2,
           "T3": 2
-        }
+        },
+        "spawn_refusals": 36
       },
       "path": "results/phase4b/B3.json",
       "peak_vram_mib": null,
@@ -1368,13 +1369,14 @@
         "sleep_enabled": true,
         "slot_count": null,
         "slot_swaps": 0,
-        "spawn_count": 0,
-        "spawn_enabled": false,
+        "spawn_count": 3,
+        "spawn_enabled": true,
         "spawn_events": {
           "T1": 3,
           "T2": 0,
           "T3": 0
-        }
+        },
+        "spawn_refusals": 3
       },
       "path": "results/phase4b/B3_fixed.json",
       "peak_vram_mib": null,
@@ -1476,6 +1478,7 @@
         "candidate_count": 108,
         "layer": 8,
         "parity_max_abs": 0.0,
+        "ranking_caveat": "At dd11303, tools/calibrate_phase4b_router.py::_score_policy ranked all 108 candidate policies using held-out T1_eval (t1_eval_stable_through_T3 as the #2 lexicographic key), so policy selection reflects held-out eval split leakage until re-calibrated on train/val-only splits.",
         "ranking_head": {
           "name": "block_claim_lockstage_K4_consecutive_thr0.85",
           "score": [
@@ -1749,7 +1752,7 @@
       "steps_per_task": 600
     }
   },
-  "retention": "Full Phase 4b JSON artifacts remain gitignored under results/phase4b/ per ADR-0015; this manifest is the compact tracked provenance record.",
+  "retention": "Full Phase 4b JSON artifacts remain gitignored under results/phase4b/ per ADR-0018 (JSON artefacts under gitignored results/) and ADR-0016 (no corpora/weights/secrets in git); this manifest is the compact tracked provenance record.",
   "schema": "tmt3.phase4b.results_manifest.v1",
   "source_artifacts": "runs/phase4b_ref (frozen read-only copy of results/phase4b/)",
   "source_git_head": "dd113036859af0d327479dea0ec51c84ab9a5bc0",

@@ -2,8 +2,10 @@
 
 The manifest (``docs/notes/phase4b-results-manifest.json``) is the compact,
 tracked record of the frozen ``results/phase4b/`` artifacts that stay
-gitignored per ADR-0015.  These tests check its shape, its ADR-0013 CE+SE
-discipline, and that every recorded pre-registration hash still reproduces
+gitignored per ADR-0018 (JSON artefacts under gitignored ``results/``) and
+ADR-0016 (no corpora/weights/secrets in git).  These tests check its shape,
+its ADR-0013 CE+SE discipline, and that every recorded pre-registration hash
+still reproduces
 from the current repo code (``tools/run_phase4b_moe.py`` + ``moe_arms``).
 
 The real Phase 4a corpus is gitignored and usually absent, so the shared
@@ -204,6 +206,11 @@ def test_run_results_carry_se_alongside_every_ce(manifest):
         assert run["tok_per_s"] > 0
         assert run["wall_seconds"] > 0
         assert "active_experts" in run["moe"]
+        assert run["moe"]["spawn_count"] == sum(run["moe"]["spawn_events"].values())
+        if run["moe"]["spawn_count"] > 0:
+            assert run["moe"]["spawn_enabled"] is True
+        else:
+            assert run["moe"]["spawn_enabled"] is False
         assert set(run["dropped_frac"]) == {"T1", "T2", "T3"}
         assert run["peak_vram_mib"] is None  # never recorded -> never fabricated
 
@@ -228,10 +235,16 @@ def test_recorded_prereg_hashes_match_live_repo_dry_run(manifest):
 
 
 def test_artifact_bytes_and_sha256_match_frozen_files(manifest):
-    if not REFERENCE_DIR.is_dir():
-        pytest.skip("frozen runs/phase4b_ref artifacts are not present in this checkout")
+    # rima's primary checkout keeps the artifacts under results/phase4b; a
+    # worktree gets a frozen read-only copy under runs/phase4b_ref.  Verify
+    # against whichever exists, and skip cleanly when neither does (CI).
+    candidates = (REPO_ROOT / manifest["artifact_root"], REFERENCE_DIR)
+    first_name = Path(manifest["artifacts"][0]["path"]).name
+    root = next((candidate for candidate in candidates if (candidate / first_name).is_file()), None)
+    if root is None:
+        pytest.skip("frozen Phase 4b artifacts are not present in this checkout")
     for entry in manifest["artifacts"]:
-        path = REFERENCE_DIR / Path(entry["path"]).name
+        path = root / Path(entry["path"]).name
         raw = path.read_bytes()
         assert len(raw) == entry["bytes"], entry["path"]
         assert hashlib.sha256(raw).hexdigest() == entry["sha256"], entry["path"]
