@@ -81,12 +81,7 @@ def router_sha256(params: Mapping[str, Any]) -> str:
 
 def router_config_snapshot(router) -> dict[str, Any]:
     """The router config fields a package must match on reload."""
-    config = router.config
-    return {
-        key: value
-        for key, value in dict(config.__dict__).items()
-        if key not in ("capacity_factor",) or value is not None
-    }
+    return dict(router.config.__dict__)
 
 
 def _proto_summary(stack) -> dict[str, Any]:
@@ -104,6 +99,35 @@ def _proto_summary(stack) -> dict[str, Any]:
     summary["centroids_in_router_tensor"] = True
     summary["router_config"] = router_config_snapshot(stack.router)
     return summary
+
+
+def _sanitize_slot_state(
+    slot_state: Mapping[str, Any] | None, expert_ids
+) -> dict[str, Any] | None:
+    """Drop slot occupants whose expert weights are not in the package.
+
+    ``collect_package_state`` omits inactive/quarantined/rolled-back experts;
+    the slot mapping must not keep claiming their stale physical slots.
+    """
+    if slot_state is None:
+        return None
+    keep = {int(v) for v in expert_ids}
+    slots = int(slot_state.get("slots") or len(slot_state.get("assignment") or []))
+    assignment: list[int | None] = []
+    for occupant in list(slot_state.get("assignment") or [None] * slots):
+        if occupant is None or int(occupant) not in keep:
+            assignment.append(None)
+        else:
+            assignment.append(int(occupant))
+    slot_of = [-1] * max(
+        slots,
+        len(slot_state.get("slot_of") or []),
+        (max(keep) + 1) if keep else 0,
+    )
+    for slot, occupant in enumerate(assignment):
+        if occupant is not None:
+            slot_of[occupant] = slot
+    return {"slots": slots, "assignment": assignment, "slot_of": slot_of}
 
 
 @dataclass(frozen=True)
@@ -175,6 +199,7 @@ class AdapterPackage:
     active_mask: list[float] | None = None
     slot_state: dict[str, Any] | None = None
     router_sha256: str | None = None
+    router_config: dict[str, Any] | None = None
 
     def expert_ids(self) -> list[int]:
         return sorted(self.experts)
@@ -269,7 +294,10 @@ def save_adapter_package(
         else None
     )
     slots = getattr(stack, "slots", None)
-    slot_state = slots.snapshot_mapping() if slots is not None else None
+    slot_state = (
+        _sanitize_slot_state(slots.snapshot_mapping(), metadata)
+        if slots is not None else None
+    )
     extra: dict[str, Any] = dict(extra_state or {})
     extra.update(
         {
@@ -287,6 +315,9 @@ def save_adapter_package(
                 float(v) for v in stack.active_mask.detach().cpu().tolist()
             ],
             "slot_state": slot_state,
+            # Router policy snapshot (all modes, incl. learned/oracle), so a
+            # package can never be applied to an incompatible router.
+            "router_config": router_config_snapshot(stack.router),
             # Router tensors (proj and/or proto buffers) are integrity-covered:
             # a tampered centroid bank or projection cannot pass load/upload.
             "router_sha256": router_sha256(params),
@@ -395,11 +426,17 @@ def load_adapter_package(path: str | Any) -> AdapterPackage:
             else dict(extra["slot_state"])
         ),
         router_sha256=None if recorded_router is None else str(recorded_router),
+        router_config=(
+            None if extra.get("router_config") is None
+            else dict(extra["router_config"])
+        ),
     )
 
 
 def _validate_router_config(stack: ExpertStack, package: AdapterPackage) -> None:
-    snapshot = (package.proto or {}).get("router_config")
+    # New packages carry a top-level snapshot for EVERY router mode; older v2
+    # proto packages only have it nested in the proto summary.
+    snapshot = package.router_config or (package.proto or {}).get("router_config")
     if not snapshot:
         return
     actual = router_config_snapshot(stack.router)
@@ -430,14 +467,19 @@ def apply_adapter_package(stack: ExpertStack, package: AdapterPackage) -> None:
         }
         for expert, state in state_tensors.items():
             slots.host[int(expert)] = state
-        assignment = list(package.slot_state.get("assignment") or [])
-        for slot, occupant in enumerate(assignment):
-            if occupant is not None and int(occupant) in state_tensors:
-                stack.hotswap_slot_(slot, state_tensors[int(occupant)])
-        slots.restore_mapping_(
-            assignment or [None] * slots.slots,
-            package.slot_state.get("slot_of") or [-1] * stack.n_experts,
+        cleaned = _sanitize_slot_state(
+            {
+                "slots": package.slot_state.get("slots", slots.slots),
+                "assignment": package.slot_state.get("assignment") or [],
+                "slot_of": package.slot_state.get("slot_of") or [],
+            },
+            state_tensors,
         )
+        assignment = cleaned["assignment"]
+        for slot, occupant in enumerate(assignment):
+            if occupant is not None:
+                stack.hotswap_slot_(slot, state_tensors[int(occupant)])
+        slots.restore_mapping_(assignment, cleaned["slot_of"])
     else:
         for expert, state in sorted(package.experts.items()):
             stack.hotswap_expert_(expert, state)

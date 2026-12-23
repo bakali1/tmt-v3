@@ -1645,6 +1645,15 @@ def test_serving_reload_proto_and_active_mask_preserves_data_ptr():
         stack.restore_active_mask_(
             [0.0, 1.0, 0.0, 0.0], deactivate_missing=True
         )
+    # Raw dtype is validated BEFORE any cast: a float64 mask is refused.
+    with pytest.raises(ValueError, match="dtype"):
+        stack.restore_active_mask_(
+            torch.tensor([1.0, 1.0, 0.0, 0.0], dtype=torch.float64)
+        )
+    with pytest.raises(ValueError, match="dtype"):
+        stack.restore_active_mask_(
+            torch.tensor([1, 1, 0, 0], dtype=torch.int64)
+        )
 
 
 @requires_torch
@@ -1907,6 +1916,8 @@ def test_calibration_score_ignores_held_out_eval_and_short_probe_matches_runner(
     assert short[0].tolist() == list(b"abcde")
     long = calibration._eval_windows(bytes(range(32)), 16)
     assert long.shape == (2, 16)
+    # Empty probe: no rows (matching _proto_eval_policy's skip).
+    assert calibration._eval_windows(b"", 16).shape == (0, 16)
 
 
 def test_param_contract_exposes_adr0027_budget_without_touching_prereg():
@@ -1917,6 +1928,11 @@ def test_param_contract_exposes_adr0027_budget_without_touching_prereg():
     assert table["B0_ASYM"]["diagnostic_over_budget"] is True
     assert table["B0"]["diagnostic_over_budget"] is False
     assert table["B0_R64"]["within_adr0027_15pct"] is False
+    # Upper-bound resident basis: allocated + router, not trainable_initial.
+    assert table["B3_V2"]["pct_of_core"] == 16.93
+    assert table["B3_V2"]["allocated_pct_of_core"] == 16.93
+    assert table["B3_V2"]["initial_pct_of_core"] == 4.23
+    assert table["B3_V2"]["within_adr0027_15pct"] is False
     assert moe_arms.is_diagnostic_over_budget("B0_ASYM") is True
     assert moe_arms.is_diagnostic_over_budget("B0") is False
     # Budget metadata must never leak into the hashed parameter arithmetic.
@@ -2015,3 +2031,79 @@ def test_package_slot_mapping_roundtrip(tmp_path):
     for slot, expert in enumerate(mapping["assignment"]):
         if expert is not None:
             assert fresh.slots.assignment[slot] == expert
+
+
+@requires_torch
+def test_package_slot_state_drops_inactive_occupant(tmp_path):
+    model = pretrain.ArmModel(_tiny_cfg(seed=1))
+    stack = moe_arms.build_arm_stack(model, "B0", seed=0, slot_count=2)
+    stack.set_label_policy(1)
+    with torch.no_grad():
+        model(torch.randint(0, 256, (1, 17)))
+    stack.slots.flush()
+    assert stack.slots.assignment[0] == 1
+    stack.deactivate_expert(1)
+    path = tmp_path / "inactive_slot.npz"
+    moe_package.save_adapter_package(
+        path, stack=stack,
+        base_checkpoint={"tag": "base", "sha256": "f" * 64},
+        lora_config={"rank": 16}, tag="phase4b-b0-s0", arm="B0", seed=0,
+    )
+    loaded = moe_package.load_adapter_package(path)
+    assert 1 not in loaded.expert_ids()
+    assert loaded.slot_state["assignment"][0] is None
+    assert loaded.slot_state["slot_of"][1] == -1
+
+    fresh_model = pretrain.ArmModel(_tiny_cfg(seed=2))
+    fresh = moe_arms.build_arm_stack(fresh_model, "B0", seed=1, slot_count=2)
+    moe_package.apply_adapter_package(fresh, loaded)
+    assert fresh.slots.assignment[0] is None
+    assert fresh.slots.slot_of[1].item() == -1
+    assert 1 not in fresh.slots.assignment
+
+
+@requires_torch
+def test_package_router_mode_mismatch_rejected_for_non_proto_arms(tmp_path):
+    b0_model = pretrain.ArmModel(_tiny_cfg())
+    b0 = moe_arms.build_arm_stack(b0_model, "B0", seed=0)
+    path = tmp_path / "b0.npz"
+    moe_package.save_adapter_package(
+        path, stack=b0,
+        base_checkpoint={"tag": "base", "sha256": "a" * 64},
+        lora_config={"rank": 16}, tag="phase4b-b0-s0", arm="B0", seed=0,
+    )
+    loaded = moe_package.load_adapter_package(path)
+    assert loaded.router_config["mode"] == "oracle"
+    b2_model = pretrain.ArmModel(_tiny_cfg())
+    b2 = moe_arms.build_arm_stack(b2_model, "B2", seed=0)
+    with pytest.raises(moe_package.PackageError, match="router config"):
+        moe_package.apply_adapter_package(b2, loaded)
+
+
+@requires_torch
+def test_non_resident_slot_serving_parity():
+    model = pretrain.ArmModel(_tiny_cfg(seed=1))
+    stack = moe_arms.build_arm_stack(model, "B0", seed=0, slot_count=2)
+    for expert in (1, 2):
+        stack.set_label_policy(expert)
+        with torch.no_grad():
+            model(torch.randint(0, 256, (1, 19)))
+    slots = stack.slots
+    assert slots.slot_of[3].item() == -1  # expert 3 is NOT resident yet
+    stack.set_label_policy(3)
+    ids = torch.randint(0, 256, (1, 21))
+    with torch.no_grad():
+        hooked = model(ids)
+    served = moe_serving.merge_adapter_for_serving(model, 3)
+    assert served.served_slot >= 0
+    assert slots.assignment[served.served_slot] == 3
+    with torch.no_grad():
+        merged = served(ids)
+    assert torch.allclose(hooked, merged, atol=1e-4, rtol=1e-4)
+
+
+@requires_torch
+def test_mixed_rank_rejects_slot_count_below_k():
+    model = pretrain.ArmModel(_tiny_cfg())
+    with pytest.raises(ValueError, match="mixed-rank"):
+        moe_arms.build_arm_stack(model, "B0_ASYM", seed=0, slot_count=2)

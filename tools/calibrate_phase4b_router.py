@@ -160,6 +160,9 @@ def _probe_blobs(path: Path, max_eval_bytes: int) -> dict[str, bytes]:
 
 def _eval_windows(data: bytes, seq_len: int) -> np.ndarray:
     raw = np.frombuffer(bytes(data), dtype=np.uint8)
+    if raw.size == 0:
+        # Empty probe: _proto_eval_policy skips it, so produce no rows.
+        return np.zeros((0, int(seq_len)), dtype=np.uint8)
     if raw.size >= seq_len:
         n = min(8, max(1, int(raw.size) // seq_len))
         return raw[: n * seq_len].reshape(n, seq_len).copy()
@@ -590,6 +593,10 @@ def _simulate_policy(
     )
     return {
         "policy": dict(policy),
+        "calibration_validation_source": (
+            "T1 task windows from the train stream (no held-out eval split)"
+        ),
+        "held_out_eval_is_diagnostic_only": True,
         "slots_consumed_T1": int(slots_consumed_t1),
         "slots_filled_after_T1": int(stage_reports["T1"]["bank"]["filled_slots"]),
         "slots_filled_after_T2": int(stage_reports["T2"]["bank"]["filled_slots"]),
@@ -965,7 +972,8 @@ def main(argv=None) -> int:
     winner_name, winner = ranked[0]
     print(
         f"[calib] winner {winner_name}: slots_T1={winner['slots_consumed_T1']} "
-        f"t1_stable={winner['t1_eval_stable_through_T3']} "
+        f"t1_validation_stable={winner['t1_validation_stable_through_T3']} "
+        f"t1_eval_stable={winner['t1_eval_stable_through_T3']} "
         f"distinct={winner['task_dominant_distinct']} "
         f"purity={winner['task_purity_mean']:.4f}",
         flush=True,
@@ -992,6 +1000,10 @@ def main(argv=None) -> int:
             "mix": {"task": 0.65, "fw_replay": 0.25, "synth": 0.10},
             "sources": list(STREAM_SOURCES),
             "eval_sets": list(EVAL_SETS),
+            "calibration_validation": (
+                "T1 task windows from the train stream; held-out T*_eval / "
+                "probes sets are post-hoc diagnostics only"
+            ),
             "unique_windows": len(keys),
         },
         "candidates": results,
@@ -1001,6 +1013,9 @@ def main(argv=None) -> int:
                 "score": list(_score_policy(result)),
                 "slots_consumed_T1": result["slots_consumed_T1"],
                 "t1_eval_stable_through_T3": result["t1_eval_stable_through_T3"],
+                "t1_validation_stable_through_T3": result[
+                    "t1_validation_stable_through_T3"
+                ],
                 "task_dominant_distinct": result["task_dominant_distinct"],
                 "task_purity_mean": result["task_purity_mean"],
             }

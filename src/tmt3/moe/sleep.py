@@ -12,12 +12,12 @@ spawned during that task:
   regression (every prior delta <= ``regression_tol_bpb``) promotes.
 * **rollback** - any prior-task regression rolls the expert back to its
   recorded parent snapshot and deactivates it.
-* **deferred** - a cap (promotion/rollback) or the gate byte budget exhausted
-  leaves the expert's weights and activation untouched and records
+* **deferred** - a cap (promotion/rollback), the gate byte budget, or a stage
+  mismatch leaves the expert's weights and activation untouched and records
   ``status="deferred"``; deferred candidates stay eligible for re-evaluation at
   a later boundary (never a silent promote or quarantine).
-* **quarantine** - no evidence, an inconclusive delta, or a stage mismatch
-  keeps the expert out of the active set and never silently promotes it.
+* **quarantine** - no evidence or an inconclusive delta keeps the expert out
+  of the active set and never silently promotes it.
 
 The store is append-only: records are never rewritten, and the only status
 change is ``quarantine`` (which can only remove retrievability).  Caps

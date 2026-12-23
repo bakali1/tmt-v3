@@ -777,8 +777,29 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             raise ValueError(
                 f"active_mask: {int(tensor.numel())} entries != {self.n_experts}"
             )
-        float_values = tensor.to(dtype=self.active_mask.dtype, device=self.active_mask.device)
-        bool_values = tensor.to(dtype=torch.bool, device=self.router.active_mask.device)
+        # Validate the RAW dtype/device before any conversion: a float64 or
+        # int64 mask must be rejected, not silently cast into the buffer.
+        allowed = (self.active_mask.dtype, self.router.active_mask.dtype)
+        if tensor.dtype not in allowed:
+            raise ValueError(
+                f"active_mask: dtype {tensor.dtype} not in {allowed}"
+            )
+        if strict_device:
+            for name, buffer in (
+                ("active_mask", self.active_mask),
+                ("router.active_mask", self.router.active_mask),
+            ):
+                if tensor.device != buffer.device:
+                    raise ValueError(
+                        f"active_mask: device {tensor.device} != {name} "
+                        f"device {buffer.device}"
+                    )
+        float_values = tensor.to(
+            dtype=self.active_mask.dtype, device=self.active_mask.device
+        )
+        bool_values = tensor.to(
+            dtype=torch.bool, device=self.router.active_mask.device
+        )
         if deactivate_missing and bool_values.numel() and not bool(bool_values[0]):
             raise ValueError("active_mask cannot deactivate the shared expert 0")
         before = [float(v) for v in self.active_mask.detach().cpu().tolist()]
@@ -974,6 +995,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             self._key_cache_model_id = model_id
         was_training = bool(model.training)
         model.eval()
+        previous_adapters = self._adapters_enabled
         self._adapters_enabled = False
         try:
             with torch.no_grad():
@@ -1033,7 +1055,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 self._key_cache_stats["unique_computed"] += len(missing_unique)
                 return keys
         finally:
-            self._adapters_enabled = True
+            self._adapters_enabled = previous_adapters
             if was_training:
                 model.train()
 
@@ -1396,6 +1418,15 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
 
     # -- slot hot-swap ------------------------------------------------------
     def enable_slot_mode(self, slots: int) -> "SlotManager":
+        if (
+            self.blocks
+            and isinstance(self.blocks[0], _MixedRankBlockExperts)
+            and int(slots) < self.n_experts
+        ):
+            raise ValueError(
+                "slot_count < K is not supported for mixed-rank expert stacks "
+                f"(slots={slots}, K={self.n_experts})"
+            )
         self._slots = SlotManager(self, slots)
         return self._slots
 

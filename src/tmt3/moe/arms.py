@@ -466,14 +466,19 @@ def arm_budget_policy(
     """ADR-0027 budget metadata for one arm (never hashed into prereg)."""
     arm = str(arm).upper()
     counts = expected_param_counts(arm, substrate)
-    adapter = int(counts["trainable_initial"])
-    pct = 100.0 * adapter / float(ADR0027_CORE_PARAMS)
+    allocated = int(counts["expert_allocated"]) + int(counts["router"])
+    initial = int(counts["trainable_initial"])
+    pct = 100.0 * allocated / float(ADR0027_CORE_PARAMS)
+    initial_pct = 100.0 * initial / float(ADR0027_CORE_PARAMS)
     diagnostic = arm in DIAGNOSTIC_UPPER_BOUND_ARMS
     return {
         "arm": arm,
-        "adapter_params": adapter,
+        "allocated_adapter_params": allocated,
+        "initial_adapter_params": initial,
         "core_params": int(ADR0027_CORE_PARAMS),
         "pct_of_core": round(pct, 2),
+        "allocated_pct_of_core": round(pct, 2),
+        "initial_pct_of_core": round(initial_pct, 2),
         "within_adr0027_15pct": bool(pct <= 100.0 * ADR0027_DEPLOYABLE_CAP),
         "diagnostic_over_budget": bool(diagnostic),
         "cap_exempt": bool(diagnostic),
@@ -547,6 +552,8 @@ def assert_param_contract() -> dict[str, dict[str, Any]]:
     for arm, row in combined.items():
         policy = ARM_BUDGET_POLICY[arm]
         row["pct_of_core"] = policy["pct_of_core"]
+        row["allocated_pct_of_core"] = policy["allocated_pct_of_core"]
+        row["initial_pct_of_core"] = policy["initial_pct_of_core"]
         row["within_adr0027_15pct"] = policy["within_adr0027_15pct"]
         row["diagnostic_over_budget"] = policy["diagnostic_over_budget"]
     assert combined["B0_R64"]["diagnostic_over_budget"] is True

@@ -68,16 +68,15 @@ def _block_scale(block, expert: int, stack) -> float:
     return float(stack.config.scale)
 
 
-def _resolve_serving_index(stack, expert: int) -> tuple[int, Any]:
+def _resolve_serving_index(stack, expert: int) -> int:
     """Map a logical expert to the tensor index actually holding its weights.
 
     Resident mode uses the logical id directly.  Slot mode flushes the host
-    snapshots, makes the expert resident, and returns its physical slot while
-    the caller holds the pin.
+    snapshots and makes the expert resident; the caller holds the pin.
     """
     slots = getattr(stack, "slots", None)
     if slots is None:
-        return int(expert), None
+        return int(expert)
     slots.flush()
     slots.ensure([int(expert)])
     slot = int(slots.slot_of[int(expert)].item())
@@ -85,7 +84,7 @@ def _resolve_serving_index(stack, expert: int) -> tuple[int, Any]:
         raise RuntimeError(
             f"slot manager did not make expert {expert} resident (slot {slot})"
         )
-    return slot, slots
+    return slot
 
 
 class MergedServingModel:
@@ -123,51 +122,51 @@ class MergedServingModel:
         self._fold(stack)
 
     def _fold(self, stack) -> None:
+        expert = self.expert_index
+        slots = getattr(stack, "slots", None)
+        if slots is None:
+            self._fold_at(stack, expert)
+            return
+        # Pin BEFORE ensure() so the slot we are about to serve cannot be
+        # evicted by the residency decision itself.
+        with slots.pinned(expert):
+            index = _resolve_serving_index(stack, expert)
+            self.served_slot = int(index)
+            self._fold_at(stack, index)
+
+    def _fold_at(self, stack, index: int) -> None:
         torch = _torch()
         expert = self.expert_index
-        index, slots = _resolve_serving_index(stack, expert)
-        context = slots.pinned(expert) if slots is not None else _null_context()
-        with context:
-            if slots is not None:
-                self.served_slot = int(index)
-            with torch.no_grad():
-                for block_index in range(len(self.model.blocks)):
-                    holder = self.model.blocks[block_index]
-                    block = holder.block
-                    mlp = self.model.mlps[block_index]
-                    params = stack.blocks[block_index]
-                    scale = _block_scale(params, expert, stack)
-                    locations = params.logical_locations(int(index))
-                    d = int(block.qkv.out_features) // 3
-                    for offset, target in ((0, "qkv_q"), (1, "qkv_k"), (2, "qkv_v")):
-                        a_param, a_index = locations[f"{target}_A"]
-                        b_param, b_index = locations[f"{target}_B"]
-                        delta = (b_param[b_index] @ a_param[a_index]) * scale
-                        block.qkv.weight.data[offset * d : (offset + 1) * d] += delta
-                    for target, module in (
-                        ("o", block.o),
-                        ("gate", mlp.gate),
-                        ("up", mlp.up),
-                        ("down", mlp.down),
-                    ):
-                        a_param, a_index = locations[f"{target}_A"]
-                        b_param, b_index = locations[f"{target}_B"]
-                        module.weight.data += (
-                            b_param[b_index] @ a_param[a_index]
-                        ) * scale
+        with torch.no_grad():
+            for block_index in range(len(self.model.blocks)):
+                holder = self.model.blocks[block_index]
+                block = holder.block
+                mlp = self.model.mlps[block_index]
+                params = stack.blocks[block_index]
+                scale = _block_scale(params, expert, stack)
+                locations = params.logical_locations(int(index))
+                d = int(block.qkv.out_features) // 3
+                for offset, target in ((0, "qkv_q"), (1, "qkv_k"), (2, "qkv_v")):
+                    a_param, a_index = locations[f"{target}_A"]
+                    b_param, b_index = locations[f"{target}_B"]
+                    delta = (b_param[b_index] @ a_param[a_index]) * scale
+                    block.qkv.weight.data[offset * d : (offset + 1) * d] += delta
+                for target, module in (
+                    ("o", block.o),
+                    ("gate", mlp.gate),
+                    ("up", mlp.up),
+                    ("down", mlp.down),
+                ):
+                    a_param, a_index = locations[f"{target}_A"]
+                    b_param, b_index = locations[f"{target}_B"]
+                    module.weight.data += (
+                        b_param[b_index] @ a_param[a_index]
+                    ) * scale
 
     def forward(self, ids):
         return self.model(ids)
 
     __call__ = forward
-
-
-class _null_context:
-    def __enter__(self):
-        return None
-
-    def __exit__(self, *exc) -> bool:
-        return False
 
 
 def merge_adapter_for_serving(model, expert_index: int) -> MergedServingModel:
