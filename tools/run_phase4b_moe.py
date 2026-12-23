@@ -1618,10 +1618,11 @@ def run_phase4b(cfg: Phase4bConfig) -> dict[str, Any]:
         if cfg.precision == "fp16-amp" and device.type == "cuda":
             try:
                 scaler = phase4a.torch_amp_grad_scaler()
-            except Exception:  # noqa: BLE001
-                scaler = None
-            if scaler is not None:
-                _assert_scaler_fp32_params(optimizer)
+            except Exception as exc:  # noqa: BLE001 - fail fast, never silent FP32
+                raise Phase4bError(
+                    f"GradScaler initialization failed under fp16-amp: {exc}"
+                ) from exc
+            _assert_scaler_fp32_params(optimizer)
 
     # -- optional adapter package for eval-only resume ---------------------
     loaded_package = None
@@ -1761,8 +1762,13 @@ def run_phase4b(cfg: Phase4bConfig) -> dict[str, Any]:
         )
 
         # -- sleep consolidation at the task boundary (B3) ----------------
-        if consolidator is not None:
-            gate = _make_sleep_gate(cfg, eval_points, stage_index, previous_point_label)
+        # A 0-step stage (e.g. T2/T3 under --max-steps 1) has no new evidence;
+        # running the consolidator would spuriously quarantine deferred
+        # candidates on a delta_bpb of exactly 0.0.
+        if consolidator is not None and stage_steps > 0:
+            gate = _make_sleep_gate(
+                cfg, eval_points, stage_index, previous_point_label, stack
+            )
             report = consolidator.run(stage_name, gate)
             sleep_reports[stage_name] = report.to_dict()
 
@@ -1811,11 +1817,27 @@ def run_phase4b(cfg: Phase4bConfig) -> dict[str, Any]:
     return artifact
 
 
-def _make_sleep_gate(cfg: Phase4bConfig, eval_points: Mapping[str, Any], stage_index: int, previous_label: str):
+def _make_sleep_gate(cfg: Phase4bConfig, eval_points: Mapping[str, Any], stage_index: int, previous_label: str, stack=None):
     stage_label = f"after_{TASK_ORDER[stage_index]}"
     task = TASK_ORDER[stage_index]
 
     def gate(expert_id: int, stage: str) -> dict[str, Any] | None:
+        # A candidate spawned at an earlier stage is re-evaluated at later
+        # boundaries (SleepConsolidator keeps "deferred" candidates).  Its
+        # delta from THIS stage's eval would mix two tasks, so require the
+        # candidate's own stage: a mismatch is an explicit deferral, never a
+        # silent promote/quarantine.
+        if stack is not None:
+            created_stage = stack.expert_metadata(int(expert_id)).get("created_stage")
+            if created_stage is not None and str(created_stage) != task:
+                return {
+                    "stage_mismatch": True,
+                    "candidate_stage": str(created_stage),
+                    "gate_stage": task,
+                    "delta_bpb": 0.0,
+                    "prior_delta_bpb": {},
+                    "gate_bytes": 0,
+                }
         now = phase4a_eval_bpb(eval_points, stage_label, f"{task}_eval")
         before = phase4a_eval_bpb(eval_points, previous_label, f"{task}_eval")
         if now is None or before is None:

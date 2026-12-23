@@ -45,7 +45,9 @@ from tmt3.train import pretrain  # noqa: E402
 
 SCHEMA = "tmt3.phase4b.router_calibration.v1"
 DEFAULT_OUT = REPO_ROOT / "results" / "phase4b" / "router_calibration.json"
-DEFAULT_CACHE = Path("/tmp/opencode/p4b_router_calibration_keys.npz")
+DEFAULT_CACHE = REPO_ROOT / "runs" / "phase4b_calibration" / "router_calibration_keys.npz"
+DEFAULT_BASE_DIR = REPO_ROOT / "runs" / "phase4b_calibration" / "base"
+DEFAULT_RUN_DIR = REPO_ROOT / "runs" / "phase4b_calibration" / "run"
 SOURCES = ("T1", "T2", "T3", "fw_replay", "synth")
 STREAM_SOURCES = ("task", "fw_replay", "synth")
 EVAL_SETS = (
@@ -158,13 +160,15 @@ def _probe_blobs(path: Path, max_eval_bytes: int) -> dict[str, bytes]:
 
 def _eval_windows(data: bytes, seq_len: int) -> np.ndarray:
     raw = np.frombuffer(bytes(data), dtype=np.uint8)
+    if raw.size == 0:
+        # Empty probe: _proto_eval_policy skips it, so produce no rows.
+        return np.zeros((0, int(seq_len)), dtype=np.uint8)
     if raw.size >= seq_len:
         n = min(8, max(1, int(raw.size) // seq_len))
         return raw[: n * seq_len].reshape(n, seq_len).copy()
-    # Short probe: periodic tiling to one sequence, matching read_window.
-    idx = np.arange(seq_len, dtype=np.int64) % max(1, raw.size)
-    row = np.zeros(seq_len, dtype=np.uint8) if raw.size == 0 else raw[idx]
-    return row.reshape(1, seq_len).copy()
+    # Short probe: ONE un-tiled sequence, exactly like _proto_eval_policy in
+    # tools/run_phase4b_moe.py (never periodically tile to seq_len).
+    return raw.reshape(1, -1).copy()
 
 
 def _load_key_cache(path: Path) -> dict[str, np.ndarray]:
@@ -500,6 +504,14 @@ def _simulate_policy(
     stage_totals: dict[str, dict[str, int]] = {}
     eval_placement: dict[str, dict[str, Any]] = {}
     stage_reports: dict[str, Any] = {}
+    # Calibration-validation set: T1 task windows from the TRAIN stream (never
+    # a held-out T*_eval / probes set).  Policy selection scores only this.
+    calibration_rows = [x for source, x in keys_by_stage[0] if source == "task"]
+    calibration_keys = (
+        np.stack(calibration_rows, axis=0)
+        if calibration_rows
+        else np.zeros((0, next(iter(eval_keys.values())).shape[-1]), dtype=np.float32)
+    )
     for stage_name, slots in zip(cl_data.TASK_NAMES, keys_by_stage):
         stage_counts[stage_name] = {s: [0, 0, 0, 0] for s in STREAM_SOURCES}
         stage_totals[stage_name] = {s: 0 for s in STREAM_SOURCES}
@@ -518,7 +530,14 @@ def _simulate_policy(
                 "slot": _eval_policy_slot(snapshot, eval_keys[name]),
                 "window_slots": per_key,
             }
+        # Diagnostic-only eval placement (never feeds _score_policy).
         eval_placement[f"after_{stage_name}"] = point
+        # Train-side calibration-validation placement (the scored signal).
+        calibration_placement = snapshot.route_readonly(calibration_keys)
+        point["calibration_validation"] = {
+            "slot": _eval_policy_slot(snapshot, calibration_keys),
+            "window_slots": calibration_placement,
+        }
         stage_reports[stage_name] = {
             "bank": bank.report(),
             "source_counts": stage_counts[stage_name],
@@ -534,6 +553,19 @@ def _simulate_policy(
     t1_windows_stable = bool(
         eval_placement["after_T2"]["T1_eval"]["window_slots"] == t1_window_slots
         and eval_placement["after_T3"]["T1_eval"]["window_slots"] == t1_window_slots
+    )
+    # Train-side calibration-validation stability through T3.
+    val_slots = [
+        eval_placement[f"after_{stage}"]["calibration_validation"]["slot"]
+        for stage in cl_data.TASK_NAMES
+    ]
+    val_windows = [
+        eval_placement[f"after_{stage}"]["calibration_validation"]["window_slots"]
+        for stage in cl_data.TASK_NAMES
+    ]
+    t1_validation_stable = bool(val_slots[0] == val_slots[1] == val_slots[2])
+    t1_validation_windows_stable = bool(
+        val_windows[0] == val_windows[1] == val_windows[2]
     )
     # Dominant task slot per stage and its purity.
     task_dominant: dict[str, int] = {}
@@ -561,6 +593,10 @@ def _simulate_policy(
     )
     return {
         "policy": dict(policy),
+        "calibration_validation_source": (
+            "T1 task windows from the train stream (no held-out eval split)"
+        ),
+        "held_out_eval_is_diagnostic_only": True,
         "slots_consumed_T1": int(slots_consumed_t1),
         "slots_filled_after_T1": int(stage_reports["T1"]["bank"]["filled_slots"]),
         "slots_filled_after_T2": int(stage_reports["T2"]["bank"]["filled_slots"]),
@@ -569,6 +605,13 @@ def _simulate_policy(
         "t1_eval_slot": {"after_T1": t1_slots, "after_T2": t2_slots, "after_T3": t3_slots},
         "t1_eval_stable_through_T3": t1_stable,
         "t1_eval_windows_stable_through_T3": t1_windows_stable,
+        # Scored train-side calibration-validation stability (never eval).
+        "t1_validation_slot": {
+            stage: slot for stage, slot in zip(cl_data.TASK_NAMES, val_slots)
+        },
+        "t1_validation_stable_through_T3": t1_validation_stable,
+        "t1_validation_windows_stable_through_T3": t1_validation_windows_stable,
+        "selection_uses_held_out_eval": False,
         "task_dominant_slots": task_dominant,
         "task_dominant_distinct": len(set(task_dominant.values())),
         "task_purity": task_purity,
@@ -699,7 +742,9 @@ def _score_policy(result: Mapping[str, Any]) -> tuple:
     feasible = bool(result["t1_not_exhausted"])
     return (
         1 if feasible else 0,
-        1 if result["t1_eval_stable_through_T3"] else 0,
+        # Train-side calibration-validation stability ONLY.  Held-out
+        # T*_eval / probes placement is diagnostic and never scored here.
+        1 if result["t1_validation_stable_through_T3"] else 0,
         int(result["task_dominant_distinct"]),
         round(float(result["task_purity_mean"]), 6),
         # Prefer keeping more free slots after T1 only after the above.
@@ -742,7 +787,7 @@ def main(argv=None) -> int:
     else:
         resolved = cl_upload.resolve_base_checkpoint(
             base_ref,
-            dest_dir=Path("/tmp/opencode/p4b/calibration_base"),
+            dest_dir=DEFAULT_BASE_DIR,
             expected_sha256=cl_upload.BASE_SHA256,
         )
         base_path = Path(resolved["path"])
@@ -756,7 +801,7 @@ def main(argv=None) -> int:
         batch_size=int(args.batch_size),
         precision="fp32",
         seed=int(args.seed),
-        out_dir="/tmp/opencode/p4b/calibration_run",
+        out_dir=str(DEFAULT_RUN_DIR),
     )
     model = cl_train.build_model(pretrain_cfg, device=device)
     cl_train.load_base_weights(
@@ -802,12 +847,20 @@ def main(argv=None) -> int:
     done = 0
     for start in range(0, len(to_compute), int(args.batch_size)):
         batch_digests = to_compute[start:start + int(args.batch_size)]
-        rows = np.stack(
-            [np.frombuffer(unique[d], dtype=np.uint8) for d in batch_digests], axis=0
-        )
-        keys = runner.keys_for_rows(rows, batch_size=int(args.batch_size))
-        for digest, key in zip(batch_digests, keys):
-            cache[digest] = key
+        # Rows may have different lengths (short probes are un-tiled), so
+        # batch only equal-length rows together before stacking.
+        by_length: dict[int, list[str]] = {}
+        for digest in batch_digests:
+            by_length.setdefault(len(unique[digest]), []).append(digest)
+        computed: dict[str, np.ndarray] = {}
+        for digests in by_length.values():
+            rows = np.stack(
+                [np.frombuffer(unique[d], dtype=np.uint8) for d in digests], axis=0
+            )
+            keys = runner.keys_for_rows(rows, batch_size=int(args.batch_size))
+            computed.update({d: key for d, key in zip(digests, keys)})
+        for digest in batch_digests:
+            cache[digest] = computed[digest]
             unique.pop(digest, None)
         done += len(batch_digests)
         if done % max(1, int(args.save_every)) < int(args.batch_size):
@@ -919,7 +972,8 @@ def main(argv=None) -> int:
     winner_name, winner = ranked[0]
     print(
         f"[calib] winner {winner_name}: slots_T1={winner['slots_consumed_T1']} "
-        f"t1_stable={winner['t1_eval_stable_through_T3']} "
+        f"t1_validation_stable={winner['t1_validation_stable_through_T3']} "
+        f"t1_eval_stable={winner['t1_eval_stable_through_T3']} "
         f"distinct={winner['task_dominant_distinct']} "
         f"purity={winner['task_purity_mean']:.4f}",
         flush=True,
@@ -946,6 +1000,10 @@ def main(argv=None) -> int:
             "mix": {"task": 0.65, "fw_replay": 0.25, "synth": 0.10},
             "sources": list(STREAM_SOURCES),
             "eval_sets": list(EVAL_SETS),
+            "calibration_validation": (
+                "T1 task windows from the train stream; held-out T*_eval / "
+                "probes sets are post-hoc diagnostics only"
+            ),
             "unique_windows": len(keys),
         },
         "candidates": results,
@@ -955,6 +1013,9 @@ def main(argv=None) -> int:
                 "score": list(_score_policy(result)),
                 "slots_consumed_T1": result["slots_consumed_T1"],
                 "t1_eval_stable_through_T3": result["t1_eval_stable_through_T3"],
+                "t1_validation_stable_through_T3": result[
+                    "t1_validation_stable_through_T3"
+                ],
                 "task_dominant_distinct": result["task_dominant_distinct"],
                 "task_purity_mean": result["task_purity_mean"],
             }

@@ -29,11 +29,21 @@ from tmt3.config import hash_payload
 from tmt3.formats.lifelog import TRUST_TIERS
 from tmt3.moe.experts import ExpertStack
 
-PACKAGE_SCHEMA = "tmt3.phase4b.adapter-package.v1"
+PACKAGE_SCHEMA = "tmt3.phase4b.adapter-package.v2"
+PACKAGE_SCHEMA_V1 = "tmt3.phase4b.adapter-package.v1"
+PACKAGE_SCHEMAS = (PACKAGE_SCHEMA, PACKAGE_SCHEMA_V1)
 PACKAGE_PHASE = "phase4b"
 PACKAGE_KIND = "adapter"
 #: Optimizer placeholder key: packages are not resumable training checkpoints.
 PLACEHOLDER_OPT = "package/not-for-resume"
+#: Router buffers persisted with the adapter (integrity-covered).
+PROTO_BUFFER_NAMES = (
+    "proto_centroids",
+    "proto_counts",
+    "proto_filled",
+    "proto_locked",
+    "proto_probation",
+)
 
 
 class PackageError(ValueError):
@@ -55,6 +65,69 @@ def weights_sha256(state: Mapping[str, Any]) -> str:
         str(name): tensor_sha256(value) for name, value in sorted(state.items())
     }
     return hash_payload(entries)
+
+
+def router_sha256(params: Mapping[str, Any]) -> str:
+    """Integrity digest of every ``moe.router.*`` tensor in a package."""
+    router = {
+        str(name): value
+        for name, value in params.items()
+        if str(name).startswith("moe.router.")
+    }
+    if not router:
+        raise PackageError("package carries no router tensors to digest")
+    return weights_sha256(router)
+
+
+def router_config_snapshot(router) -> dict[str, Any]:
+    """The router config fields a package must match on reload."""
+    return dict(router.config.__dict__)
+
+
+def _proto_summary(stack) -> dict[str, Any]:
+    """Proto report without the centroid float matrix (P2-7).
+
+    Centroids already travel as the ``moe.router.proto_centroids`` tensor; the
+    JSON summary keeps only scalars/masks/claims plus the router config.
+    """
+    report = stack.proto_report()
+    summary = {
+        key: value
+        for key, value in report.items()
+        if key not in ("centroids", "centroid_data_ptrs")
+    }
+    summary["centroids_in_router_tensor"] = True
+    summary["router_config"] = router_config_snapshot(stack.router)
+    return summary
+
+
+def _sanitize_slot_state(
+    slot_state: Mapping[str, Any] | None, expert_ids
+) -> dict[str, Any] | None:
+    """Drop slot occupants whose expert weights are not in the package.
+
+    ``collect_package_state`` omits inactive/quarantined/rolled-back experts;
+    the slot mapping must not keep claiming their stale physical slots.
+    """
+    if slot_state is None:
+        return None
+    keep = {int(v) for v in expert_ids}
+    slots = int(slot_state.get("slots") or len(slot_state.get("assignment") or []))
+    assignment: list[int | None] = []
+    for occupant in list(slot_state.get("assignment") or [None] * slots):
+        if occupant is None or int(occupant) not in keep:
+            assignment.append(None)
+        else:
+            assignment.append(int(occupant))
+    slot_of = [-1] * max(
+        slots,
+        len(slot_state.get("slot_of") or []),
+        (max(keep) + 1) if keep else 0,
+    )
+    for slot, occupant in enumerate(assignment):
+        if occupant is not None:
+            slot_of[occupant] = slot
+    return {"slots": slots, "assignment": assignment, "slot_of": slot_of}
 
 
 @dataclass(frozen=True)
@@ -123,6 +196,10 @@ class AdapterPackage:
     tag: str | None
     source_path: str | None = None
     proto: dict[str, Any] = field(default_factory=dict)
+    active_mask: list[float] | None = None
+    slot_state: dict[str, Any] | None = None
+    router_sha256: str | None = None
+    router_config: dict[str, Any] | None = None
 
     def expert_ids(self) -> list[int]:
         return sorted(self.experts)
@@ -136,6 +213,11 @@ def collect_package_state(stack: ExpertStack) -> tuple[dict[str, np.ndarray], di
     """Weights + metadata of every active expert (plus the router)."""
     params: dict[str, np.ndarray] = {}
     metadata: dict[int, ExpertPackageMeta] = {}
+    slots = getattr(stack, "slots", None)
+    if slots is not None:
+        # The resident tensors hold PHYSICAL slots; logical expert values live
+        # in the host snapshots.  Flush first so the host copy is current.
+        slots.flush()
     for expert in range(stack.n_experts):
         meta = stack.expert_metadata(expert)
         if float(stack.active_mask[expert].item()) == 0.0 and meta.get("status") in (
@@ -144,10 +226,16 @@ def collect_package_state(stack: ExpertStack) -> tuple[dict[str, np.ndarray], di
             "rolled_back",
         ):
             continue
-        state = {
-            name: tensor.detach().cpu().numpy().copy()
-            for name, tensor in stack.export_expert_state(expert).items()
-        }
+        if slots is not None:
+            state = {
+                name: tensor.detach().cpu().numpy().copy()
+                for name, tensor in slots.host[expert].items()
+            }
+        else:
+            state = {
+                name: tensor.detach().cpu().numpy().copy()
+                for name, tensor in stack.export_expert_state(expert).items()
+            }
         digest = weights_sha256(state)
         for name, array in state.items():
             params[f"{_expert_prefix(expert)}{name}"] = array
@@ -201,9 +289,14 @@ def save_adapter_package(
     if not lora_config or "rank" not in lora_config:
         raise PackageError("adapter package needs the LoRA geometry")
     proto_summary = (
-        stack.proto_report()
+        _proto_summary(stack)
         if getattr(stack.router, "is_proto", False)
         else None
+    )
+    slots = getattr(stack, "slots", None)
+    slot_state = (
+        _sanitize_slot_state(slots.snapshot_mapping(), metadata)
+        if slots is not None else None
     )
     extra: dict[str, Any] = dict(extra_state or {})
     extra.update(
@@ -216,16 +309,22 @@ def save_adapter_package(
             "lora": dict(lora_config),
             "experts": [metadata[e].to_dict() for e in sorted(metadata)],
             "expert_ids": sorted(metadata),
+            # Serving/reload contract: active set (omitted experts are
+            # explicitly deactivated on apply) and the physical slot mapping.
+            "active_mask": [
+                float(v) for v in stack.active_mask.detach().cpu().tolist()
+            ],
+            "slot_state": slot_state,
+            # Router policy snapshot (all modes, incl. learned/oracle), so a
+            # package can never be applied to an incompatible router.
+            "router_config": router_config_snapshot(stack.router),
+            # Router tensors (proj and/or proto buffers) are integrity-covered:
+            # a tampered centroid bank or projection cannot pass load/upload.
+            "router_sha256": router_sha256(params),
             "router_keys": sorted(
                 [f"moe.router.{n}" for n, _ in stack.router.named_parameters()]
                 + (
-                    [
-                        f"moe.router.{name}"
-                        for name in (
-                            "proto_centroids", "proto_counts", "proto_filled",
-                            "proto_locked", "proto_probation",
-                        )
-                    ]
+                    [f"moe.router.{name}" for name in PROTO_BUFFER_NAMES]
                     if proto_summary is not None else []
                 )
             ),
@@ -260,15 +359,14 @@ def save_adapter_package(
 
 
 def load_adapter_package(path: str | Any) -> AdapterPackage:
-    """Load a package and verify every expert's recorded sha256."""
+    """Load a package and verify expert + router integrity digests."""
     payload = hub.load_checkpoint(path)
     extra = payload.extra_state or {}
     if extra.get("phase") != PACKAGE_PHASE:
         raise PackageError(f"{path}: not a Phase 4b package")
-    if extra.get("package_schema") != PACKAGE_SCHEMA:
-        raise PackageError(
-            f"{path}: unsupported package schema {extra.get('package_schema')!r}"
-        )
+    schema = extra.get("package_schema")
+    if schema not in PACKAGE_SCHEMAS:
+        raise PackageError(f"{path}: unsupported package schema {schema!r}")
     metadata = {
         int(entry["expert_id"]): ExpertPackageMeta.from_dict(entry)
         for entry in extra.get("experts") or []
@@ -299,6 +397,17 @@ def load_adapter_package(path: str | Any) -> AdapterPackage:
     }
     if not router:
         raise PackageError(f"{path}: package carries no router tensors")
+    recorded_router = extra.get("router_sha256")
+    if recorded_router is None:
+        if schema == PACKAGE_SCHEMA:
+            raise PackageError(f"{path}: v2 package records no router integrity digest")
+    else:
+        digest = router_sha256(payload.params)
+        if digest != str(recorded_router):
+            raise PackageCorruptionError(
+                f"{path}: router hash {digest[:12]} != recorded "
+                f"{str(recorded_router)[:12]}"
+            )
     return AdapterPackage(
         experts=experts,
         router=router,
@@ -308,15 +417,87 @@ def load_adapter_package(path: str | Any) -> AdapterPackage:
         tag=extra.get("tag"),
         source_path=str(path),
         proto=dict(extra.get("proto") or {}),
+        active_mask=(
+            None if extra.get("active_mask") is None
+            else [float(v) for v in extra["active_mask"]]
+        ),
+        slot_state=(
+            None if extra.get("slot_state") is None
+            else dict(extra["slot_state"])
+        ),
+        router_sha256=None if recorded_router is None else str(recorded_router),
+        router_config=(
+            None if extra.get("router_config") is None
+            else dict(extra["router_config"])
+        ),
     )
+
+
+def _validate_router_config(stack: ExpertStack, package: AdapterPackage) -> None:
+    # New packages carry a top-level snapshot for EVERY router mode; older v2
+    # proto packages only have it nested in the proto summary.
+    snapshot = package.router_config or (package.proto or {}).get("router_config")
+    if not snapshot:
+        return
+    actual = router_config_snapshot(stack.router)
+    mismatched = {
+        key: {"package": value, "stack": actual.get(key)}
+        for key, value in snapshot.items()
+        if actual.get(key) != value
+    }
+    if mismatched:
+        raise PackageError(
+            "package router config is incompatible with the live router: "
+            f"{mismatched}"
+        )
 
 
 def apply_adapter_package(stack: ExpertStack, package: AdapterPackage) -> None:
     """Hot-swap a loaded package into a live stack (experts + router)."""
-    for expert, state in sorted(package.experts.items()):
-        stack.hotswap_expert_(expert, state)
-        stack.activate_expert(expert)
+    _validate_router_config(stack, package)
+    slots = getattr(stack, "slots", None)
+    if slots is not None and package.slot_state is not None:
+        slots.flush()
+        state_tensors = {
+            expert: {
+                name: _as_torch(value)
+                for name, value in state.items()
+            }
+            for expert, state in package.experts.items()
+        }
+        for expert, state in state_tensors.items():
+            slots.host[int(expert)] = state
+        cleaned = _sanitize_slot_state(
+            {
+                "slots": package.slot_state.get("slots", slots.slots),
+                "assignment": package.slot_state.get("assignment") or [],
+                "slot_of": package.slot_state.get("slot_of") or [],
+            },
+            state_tensors,
+        )
+        assignment = cleaned["assignment"]
+        for slot, occupant in enumerate(assignment):
+            if occupant is not None:
+                stack.hotswap_slot_(slot, state_tensors[int(occupant)])
+        slots.restore_mapping_(assignment, cleaned["slot_of"])
+    else:
+        for expert, state in sorted(package.experts.items()):
+            stack.hotswap_expert_(expert, state)
+            if slots is not None:
+                slots.host[int(expert)] = {
+                    name: _as_torch(value) for name, value in state.items()
+                }
+            else:
+                stack.activate_expert(expert)
     stack.hotswap_router_(package.router)
+    if package.active_mask is not None:
+        stack.restore_active_mask_(
+            package.active_mask, deactivate_missing=True, strict_device=False
+        )
+    else:
+        # Older (v1) packages carry no active set: activate what they include.
+        for expert in sorted(package.experts):
+            stack.activate_expert(expert)
     if package.proto and getattr(stack.router, "is_proto", False):
         stack.router.proto_claim_log = [
             dict(claim) for claim in (package.proto.get("claims") or [])
@@ -335,6 +516,22 @@ def apply_adapter_package(stack: ExpertStack, package: AdapterPackage) -> None:
             created_stage=meta.created_stage,
             created_step=meta.created_step,
         )
+
+
+def _as_torch(value):
+    torch = _torch_module()
+    if isinstance(value, torch.Tensor):
+        return value.detach().clone()
+    return torch.as_tensor(value)
+
+
+def _torch_module():
+    from tmt3.train import pretrain
+
+    torch = pretrain.torch
+    if torch is None:
+        raise RuntimeError("adapter packages need torch; set TMT_TORCH_SITE")
+    return torch
 
 
 __all__ = [

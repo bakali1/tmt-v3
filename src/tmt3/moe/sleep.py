@@ -12,8 +12,12 @@ spawned during that task:
   regression (every prior delta <= ``regression_tol_bpb``) promotes.
 * **rollback** - any prior-task regression rolls the expert back to its
   recorded parent snapshot and deactivates it.
-* **quarantine** - no evidence, an inconclusive delta, or an exhausted cap
-  keeps the expert out of the active set and never silently promotes it.
+* **deferred** - a cap (promotion/rollback), the gate byte budget, or a stage
+  mismatch leaves the expert's weights and activation untouched and records
+  ``status="deferred"``; deferred candidates stay eligible for re-evaluation at
+  a later boundary (never a silent promote or quarantine).
+* **quarantine** - no evidence or an inconclusive delta keeps the expert out
+  of the active set and never silently promotes it.
 
 The store is append-only: records are never rewritten, and the only status
 change is ``quarantine`` (which can only remove retrievability).  Caps
@@ -221,6 +225,7 @@ class SleepReport:
     stage: str
     verdicts: list[dict[str, Any]] = field(default_factory=list)
     candidate_statuses: dict[str, dict[str, Any]] = field(default_factory=dict)
+    active_count: int = 0
 
     def counts(self) -> dict[str, int]:
         out = {"promoted": 0, "rolled_back": 0, "quarantined": 0, "deferred": 0}
@@ -238,15 +243,22 @@ class SleepReport:
         return out
 
     def to_dict(self) -> dict[str, Any]:
+        counts = self.counts()
+        statuses = self.status_counts()
         return {
             "stage": self.stage,
-            "counts": self.counts(),
+            "counts": counts,
+            "active_count": int(self.active_count),
+            "promoted_count": int(statuses.get("promoted", 0)),
+            "deferred_count": int(statuses.get("deferred", 0)),
+            "quarantined_count": int(statuses.get("quarantined", 0)),
+            "rolled_back_count": int(statuses.get("rolled_back", 0)),
             "candidate_statuses": {
                 str(k): dict(v) for k, v in sorted(
                     self.candidate_statuses.items(), key=lambda item: int(item[0])
                 )
             },
-            "status_counts": self.status_counts(),
+            "status_counts": statuses,
             "verdicts": list(self.verdicts),
         }
 
@@ -265,7 +277,7 @@ class SleepConsolidator:
         out = []
         for expert in range(self.stack.n_experts):
             meta = self.stack.expert_metadata(expert)
-            if meta.get("status") == "spawned":
+            if meta.get("status") in ("spawned", "deferred"):
                 out.append(expert)
         return sorted(out)
 
@@ -306,13 +318,36 @@ class SleepConsolidator:
                     self._quarantine(expert, "no verifier evidence", evidence)
                 )
                 continue
-            cost = int(metrics.get("gate_bytes", 0))
-            if gate_bytes + cost > int(self.config.max_gate_bytes):
+            if metrics.get("stage_mismatch"):
+                reason = (
+                    "stage mismatch: candidate created at "
+                    f"{metrics.get('candidate_stage')!r}, gated at {stage!r}"
+                )
+                self.stack.set_expert_metadata(
+                    expert, status="deferred", sleep_reason=reason
+                )
                 report.verdicts.append(
                     {
                         "expert_id": int(expert),
                         "decision": "deferred",
-                        "reason": f"gate byte cap ({self.config.max_gate_bytes}) exhausted",
+                        "reason": reason,
+                        "candidate_stage": metrics.get("candidate_stage"),
+                        "gate_stage": stage,
+                        "evidence_slots": [r.slot_id for r in evidence],
+                    }
+                )
+                continue
+            cost = int(metrics.get("gate_bytes", 0))
+            if gate_bytes + cost > int(self.config.max_gate_bytes):
+                reason = f"gate byte cap ({self.config.max_gate_bytes}) exhausted"
+                self.stack.set_expert_metadata(
+                    expert, status="deferred", sleep_reason=reason
+                )
+                report.verdicts.append(
+                    {
+                        "expert_id": int(expert),
+                        "decision": "deferred",
+                        "reason": reason,
                         "evidence_slots": [r.slot_id for r in evidence],
                     }
                 )
@@ -335,6 +370,9 @@ class SleepConsolidator:
             }
             if regressed:
                 if rollbacks >= int(self.config.max_rollbacks):
+                    self.stack.set_expert_metadata(
+                        expert, status="deferred", sleep_reason="rollback cap reached"
+                    )
                     report.verdicts.append(
                         {**base, "decision": "deferred", "reason": "rollback cap reached"}
                     )
@@ -354,6 +392,9 @@ class SleepConsolidator:
                 continue
             if delta <= -float(self.config.promote_delta_bpb):
                 if promotions >= int(self.config.max_promotions):
+                    self.stack.set_expert_metadata(
+                        expert, status="deferred", sleep_reason="promotion cap reached"
+                    )
                     report.verdicts.append(
                         {**base, "decision": "deferred", "reason": "promotion cap reached"}
                     )
@@ -375,7 +416,7 @@ class SleepConsolidator:
                 verdict["status"] = str(
                     self.stack.expert_metadata(int(expert_id)).get("status")
                 )
-        tracked = ("spawned", "promoted", "rolled_back", "quarantined")
+        tracked = ("spawned", "deferred", "promoted", "rolled_back", "quarantined")
         for expert in range(self.stack.n_experts):
             meta = self.stack.expert_metadata(expert)
             status = str(meta.get("status"))
@@ -385,6 +426,7 @@ class SleepConsolidator:
                     "created_stage": meta.get("created_stage"),
                     "trust_tier": meta.get("trust_tier"),
                 }
+        report.active_count = int(self.stack.active_expert_count())
         return report
 
 

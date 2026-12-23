@@ -22,6 +22,7 @@ import numpy as np
 
 from tmt3 import checkpoint_hub as hub
 from tmt3.cl import upload as cl_upload
+from tmt3.moe import package as package_mod
 
 PHASE4B_PREFIX = "phase4b-"
 LATEST_REF = cl_upload.LATEST_REF
@@ -136,6 +137,11 @@ def guard_adapter_package_meta(path: str | Path) -> dict[str, Any]:
         raise Phase4bUploadGuardError(f"{path}: extra_state is not a mapping")
     if extra.get("phase") != "phase4b":
         raise Phase4bUploadGuardError(f"{path}: not a Phase 4b artifact")
+    schema = extra.get("package_schema")
+    if schema not in package_mod.PACKAGE_SCHEMAS:
+        raise Phase4bUploadGuardError(
+            f"{path}: unsupported package schema {schema!r}"
+        )
     if extra.get("checkpoint_kind") != "adapter":
         raise Phase4bUploadGuardError(
             f"{path}: Phase 4b uploads are adapter-only, got "
@@ -154,6 +160,12 @@ def guard_adapter_package_meta(path: str | Path) -> dict[str, Any]:
             for key in data.files
             if key.startswith(hub.PARAM_PREFIX)
         ]
+        router_arrays = {
+            key[len(hub.PARAM_PREFIX):]: np.array(data[key])
+            for key in data.files
+            if key.startswith(hub.PARAM_PREFIX)
+            and key[len(hub.PARAM_PREFIX):].startswith("moe.router.")
+        }
     if not param_keys:
         raise Phase4bUploadGuardError(f"{path}: package carries no parameter arrays")
     bad = [
@@ -164,6 +176,21 @@ def guard_adapter_package_meta(path: str | Path) -> dict[str, Any]:
         raise Phase4bUploadGuardError(
             f"{path}: adapter-only upload, refusing non-adapter tensors {bad[:5]}"
         )
+    recorded_router = extra.get("router_sha256")
+    if recorded_router is None:
+        if schema == package_mod.PACKAGE_SCHEMA:
+            raise Phase4bUploadGuardError(
+                f"{path}: v2 package records no router integrity digest"
+            )
+    else:
+        if not router_arrays:
+            raise Phase4bUploadGuardError(f"{path}: package carries no router tensors")
+        digest = package_mod.router_sha256(router_arrays)
+        if digest != str(recorded_router):
+            raise Phase4bUploadGuardError(
+                f"{path}: router integrity digest {digest[:12]} != recorded "
+                f"{str(recorded_router)[:12]}"
+            )
     return meta
 
 
