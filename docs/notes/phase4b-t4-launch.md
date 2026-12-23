@@ -1,8 +1,11 @@
 # Phase 4b T4 launch staging (B0-B3)
 
-Status: STAGED - nothing has been run on a T4 for Phase 4b (0 CU spent in 4b).
-Every time/CU figure below is an **estimate** derived from the Phase 4a anchor,
-not a measurement. Date 2026-12-20, branch `wip/phase4b-moe` @ `916c150`.
+Status: RUN - the free-tier seed-0 runs for Phase 4b are complete and recorded
+in `RESULTS.md` (0.00 paid CU). The staging notes below are kept for provenance;
+current arms on `wip/phase4b-v2` (`dd11303`) are `B2_PROTO_V2`, `B3_V2`,
+`B0_ASYM`. Wall/CU figures in section 4 are **estimates** from the Phase 4a
+anchor, not measurements. Date 2026-12-20 (amended 2026-12-23); originally
+staged on `wip/phase4b-moe` @ `916c150`.
 Spec: `docs/notes/phase4b-adapter-moe-draft.md` section C.
 
 Staged files:
@@ -75,7 +78,8 @@ byte-identical arguments; the payload hashes are reproducible.
 
 The only anchor is Phase 4a: **~26 min and ~0.57 CU per arm** at 1.32 CU/h
 (audited). The MoE resident stack adds gather/router work, B1 adds the 4x r64
-adapter FLOPs, and B3 adds ~900 sleep steps, so section C prices each 4b arm at
+adapter FLOPs, and B3 adds sleep gates (0 gradient steps - `src/tmt3/moe/sleep.py`
+only gates, promotes, rolls back or quarantines), so section C prices each 4b arm at
 **~30-40 min = ~0.7-0.9 CU**. Compile is included in the wall estimate; the
 Phase 4a r16 LoRA compiled in 60.7 s, and the K=4 resident graph is larger, so
 **~1-2 min per compiled graph is an assumption, not a measurement** (B3 may
@@ -86,7 +90,7 @@ compile extra graphs for its sleep gates).
 | B0 oracle_k4 | ~1-2 min | ~30-35 min | ~0.7-0.8 | K=4 gather, no router/aux loss |
 | B1 single_r64 | ~1-2 min | ~32-38 min | ~0.7-0.8 | 4x A3 adapter FLOPs, no router |
 | B2 learned_top1_k4 | ~1-2 min | ~30-35 min | ~0.7-0.8 | router + aux loss + capacity mask |
-| B3 spawn_sleep_moe | ~1-2 min (+ sleep graphs, unmeasured) | ~35-40 min | ~0.8-0.9 | ~900 sleep steps + gates |
+| B3 spawn_sleep_moe | ~1-2 min (+ sleep graphs, unmeasured) | ~35-40 min | ~0.8-0.9 | sleep gates (0 gradient steps) |
 
 Totals (est.):
 
@@ -114,7 +118,23 @@ Verdict: wait for the Dec 24 deposit and then run seed 0+1, unless a 2-arm
 B0+B2 pilot is worth 1.4-1.8 CU now. Before each arm, check the live balance and
 stop if it is <=41.0 CU.
 
-## 6. Local verification (done, no GPU)
+## 6. Runner constraints (amended 2026-12-23)
+
+- Short plumbing runs use **`--max-steps 1`**. Never use `--smoke-steps`:
+  `--smoke-steps` flips `is_tiny=True` (`tools/run_phase4b_moe.py:261-266`),
+  which swaps `BASE_SUBSTRATE` for `TINY_SUBSTRATE` and overrides
+  `per_task_steps` (`:306-307`); `--max-steps` only caps the normal training
+  loop.
+- On rima's **MX150** (4,096 MiB, sm_61) run **`b2 x accum 4` in FP32 eager**:
+  `b4 x accum 2` is not safe (B1/B3 OOM; B0/B2 peak 3,848 MiB allocated /
+  3,958 MiB **reserved** of 4,034 usable). rima runs FP32 because GP108 has no
+  Tensor Cores and the sm_61 window fast path is FP32-only
+  (`src/tmt3/core/window_attn.py:530-565, 727-730`) - a hardware/kernel
+  constraint, not a missing `--precision fp16-amp` CUDA code path in
+  `tools/run_phase4b_moe.py`. T4 at 15 GB is unaffected
+  (`b8 x accum 1 x 1024`).
+
+## 7. Local verification (done, no GPU)
 
 - `python tools/phase4b_t4_preflight.py --tiny-model` on CPU with
   `TMT_TORCH_SITE` -> PASS: compiled ok, 0 graph breaks, Pascal kernel gate off,

@@ -1,6 +1,18 @@
 # Phase 4b adapter-MoE design draft (read-only)
 
-Status: DRAFT - design only; no Phase 4b training runs yet (0 CU spent in 4b), no 4b code, no commits. Phase 4a is complete and its audited numbers (max-eval-bytes 120,000 B) are folded in below; every Phase 4b compute figure is an estimate. Date 2026-12-20.
+> **[SUPERSEDED / AMENDED 2026-12-23]** "(read-only)" described the original
+> draft. Phase 4b now has an implemented harness (`wip/phase4b-moe`,
+> `wip/phase4b-v2` `dd11303`) and free-tier seed-0 runs recorded in
+> `RESULTS.md`; the historical text below is kept with amendments.
+
+Status: ACTIVE - Phase 4b is implemented and has completed free-tier seed-0 runs
+(0.00 paid CU spent). [AMENDED 2026-12-23: the original 2026-12-20 header
+described this note as design-only with no runs, code or commits; that is
+superseded - see the changelog at the end for provenance.] The harness lives on
+`wip/phase4b-moe` and the v2 fix pass on `wip/phase4b-v2` (`dd11303`); seed-0
+arms are recorded in `RESULTS.md`. Phase 4a is complete and its audited numbers
+(max-eval-bytes 120,000 B) are folded in below; unmeasured Phase 4b compute
+figures remain estimates. Date 2026-12-20 (amended 2026-12-23).
 Base: the Phase 4a LoRA hotswap contract (`src/tmt3/cl/lora.py`, worktree
 `wip/phase4-cl` @ `141d671`) on the immutable Phase 3 substrate
 `phase3-window-final-step061035` (sha `3003b015...`, 595,332,396 B).
@@ -92,6 +104,8 @@ Acquisition (ACQUIRE = bpb after task i - bpb at T0; negative = learned):
   (slot hotswap, replay).
 - **K**: **locked K=4 = 1 shared expert + 3 domain experts** for B0-B3; spawn
   may grow the active count to max_K=8 (section A).
+  **[SUPERSEDED / AMENDED 2026-12-23]** live arms allocate
+  `max_experts = 4` (`src/tmt3/moe/arms.py`; section 8), not 8.
 - **Compile-safe combine**: **locked resident stack** - all K experts in fixed
   `(K, ...)` tensors per target; compute the K deltas, gather with tensor
   indexing, weight by gate probs. No Python branch on routing values inside the
@@ -105,7 +119,8 @@ Acquisition (ACQUIRE = bpb after task i - bpb at T0; negative = learned):
 
 Locked defaults (2026-12-20): top-1 first (top-2 ablation only); resident stack
 for training, slot hotswap for larger K / rima; K=4 = 1 shared + 3 domain;
-aux alpha 0.01; capacity factor 1.25; replay routing label-routed for B0, free
+aux alpha 0.01; capacity factor 1.25 (legacy `B2`/`B3` only - post-audit/v2 arms
+default to dropless `capacity_factor=None`); replay routing label-routed for B0, free
 for B2.
 
 ## 4. Training plan sketch
@@ -122,6 +137,11 @@ for B2.
   f_i * P_i` (f_i = routed token fraction, P_i = mean gate prob), **alpha = 0.01
   locked**, **capacity factor 1.25** with token dropping; dropless with a capped
   max is the ablation. Log dropped-token rate and per-expert f_i/P_i always.
+  **[SUPERSEDED / AMENDED 2026-12-23]** `capacity_factor=None` (dropless,
+  `capacity = batch size`, `dropped_frac == 0.0`) is now the default for every
+  post-audit/v2 arm - `B0_R64`, `B2_PROTO`, `B3_FIXED`, `B2_PROTO_V2`, `B3_V2`,
+  `B0_ASYM` - while legacy `B2`/`B3` retain `1.25` so their pre-registrations
+  reproduce byte-identically (`src/tmt3/moe/arms.py`).
 - **Replay routing**: a pinned switch, never silently changed - **label-routed**
   sends replay to the expert that owns its source task (default for B0 oracle),
   **free** lets the router decide (default for B2). Both are logged per arm.
@@ -133,6 +153,12 @@ mid-block, and only during sleep (section B); wake never changes the active
 expert set. All max_K slots are allocated at attach time and inactive experts
 are masked, so spawning flips a mask/gate, never a tensor shape - no
 `torch.compile` retrace.
+
+**[SUPERSEDED / AMENDED 2026-12-23]** Spawning happens during **wake training**,
+not sleep-only: `state.spawner.observe(...)` runs inside `_train_stage_moe`
+(`tools/run_phase4b_moe.py`) and a spawn calls `stack.activate_expert(...)`
+(`src/tmt3/moe/spawn.py`). Sleep then only gates, promotes, rolls back or
+quarantines what wake spawned.
 
 Birth rule, exact:
 1. Score block b teacher-forced under each active expert e (shared expert on,
@@ -155,6 +181,8 @@ Margin calibration (Phase 4a, 120,000 B):
   it spawns on noise (~1.2 x the largest SE); above 0.10 a new task at the
   T2->T3 A0 distance (0.091) would not trigger. The band is pre-registered;
   0.08 is the default.
+  **[SUPERSEDED / AMENDED 2026-12-23]** live arms use `delta_bpb = 0.25`
+  (`src/tmt3/moe/arms.py`; section 8), re-locked after the seed-0 pilot.
 
 Parent choice:
 - Primary: closest expert by block CE, `argmin_e bpb_e(b)`.
@@ -178,6 +206,9 @@ max_K:
 - max_K = 8 on this substrate (architecture table; memory in section 7). At
   K == max_K a spawn is suppressed and logged; only a merge/prune in the same
   sleep cycle can free a slot.
+  **[SUPERSEDED / AMENDED 2026-12-23]** the implemented arms use
+  `max_experts = 4` (`src/tmt3/moe/arms.py`; section 8); `max_K = 8` is
+  historical.
 
 Utility-based merge/prune (sleep only):
 - Per expert track usage f_i, mean gate prob P_i, and utility = CE improvement
@@ -198,19 +229,30 @@ Strict wake/sleep split:
   not. Each episode is appended as (tokens, task label, trust_tier, verifier
   record, expert routing, timestamp). Append-only means corrections are new
   records referencing the old id, never edits.
+  **[SUPERSEDED / AMENDED 2026-12-23]** wake is not read-only in the
+  implemented harness: `tools/run_phase4b_moe.py` trains during wake and the
+  spawner runs there (`spawner.observe(...)` -> `activate_expert(...)`).
 - **trust_tier** is assigned at write time by the verifier gate and frozen:
   - `verified`: a deterministic verifier accepted the episode - exact match on
     known gold, unit-test exit code, tool return code, schema check. No learned
     judge and no model self-grading.
   - `quarantined`: everything else, including unverified free-form generation
     and anything the verifier rejected. Kept for audit; never trained on.
+  **[SUPERSEDED / AMENDED 2026-12-23]** the implemented tiers are
+  `TRUST_TIERS = ("T0", "T1", "T2", "T3")` (`src/tmt3/formats/lifelog.py`,
+  validated in `src/tmt3/moe/sleep.py`), and arms gate on `min_trust_tier`
+  (default `"T2"`, `src/tmt3/moe/arms.py`); `verified` / `quarantined` above were
+  the early naming.
 - **Sleep** = candidate training at a boundary (after T1, T2, T3). Sleep
   trains candidate adapters ONLY on verified episodic replay + deterministic
   verifiable synthetic tasks (synth_train cards with gold answers). **No
   unverified free-form dreaming**: self-generated text is quarantined unless a
   deterministic verifier accepts it (then it is verified). Sleep is bounded
   (proposal: 300 steps per boundary, 900 total for B3) and runs on T4 or rima
-  CPU.
+  CPU. **[SUPERSEDED / AMENDED 2026-12-23]** `src/tmt3/moe/sleep.py` performs
+  **0 gradient steps** - it only gates, promotes, defers, rolls back or
+  quarantines. The 300/900-step proposal above is historical and never
+  described the implemented sleep.
 
 Promotion gates (candidate vs incumbent, 120,000 B ruler, seed 0):
 
@@ -248,10 +290,10 @@ manifest and order as Phase 4a.
 B3 runs one sleep cycle per boundary with the section B gates; B0-B2 are fixed
 K=4 with no spawn and no sleep (so no merge/prune either).
 
-CU/time (estimates, not measurements - no 4b run exists):
+CU/time (estimates, not measurements - these pre-run figures were never remeasured):
 - Phase 4a anchor: ~26 min and ~0.57 CU per arm at 1.32 CU/h.
 - MoE gather + router overhead (the resident stack computes all K deltas), B1's
-  r64 (4x A3 adapter FLOPs, no router), B3's ~900 sleep steps -> ~30-40 min =
+  r64 (4x A3 adapter FLOPs, no router), B3's sleep gates (0 gradient steps) -> ~30-40 min =
   ~0.7-0.9 CU per arm.
 
 | Scope | Est. CU |
@@ -293,8 +335,10 @@ Open (no evidence yet - do not assume):
   than one adapter. Slot hotswap is the documented fallback.
 - **Whether MoE beats a single A3 adapter** under the same ruler
   (ACQUIRE/RETAIN/BWT), same data order, seeds 0/1. B1 is the capacity control.
-- **Routing under torch.compile**: the locked formulation is the resident
-  `(K, ...)` stack with tensor-indexed gather (section 3); not yet written.
+- **Routing under torch.compile**: **[SUPERSEDED / AMENDED 2026-12-23]** the
+  resident `(K, ...)` stack with tensor-indexed gather (section 3) is now
+  implemented under `src/tmt3/moe/` and exercised by the seed-0 arms; this is
+  no longer an open item.
 - **Hotswap inside a compiled training loop**: not needed in the resident
   path; slot hotswap is per-document and only for K beyond resident memory
   (4a verified swap and compile separately on T4, not per-document swap during
@@ -311,6 +355,10 @@ Open (no evidence yet - do not assume):
 - No reuse of Phase 4a upload tags: `upload.py` accepts only `phase4a-*` today
   and never touches `refs/latest.json`; a 4b namespace and guard decision
   must come first.
+  **[SUPERSEDED / AMENDED 2026-12-23]** `src/tmt3/moe/upload.py` now implements
+  the Phase 4b namespace (`PHASE4B_PREFIX = "phase4b-"`,
+  `phase4b-{arm}-s{seed}` tags), refuses `phase4a-*` refs and never touches
+  `refs/latest.json`.
 
 ## 7. Risks and open decisions
 
@@ -320,6 +368,11 @@ Open (no evidence yet - do not assume):
 - **Router collapse / shortcut**: label-routed replay can teach the router
   task identity instead of content. The locked switch (label for B0, free for
   B2) is the controlled comparison.
+- **Capacity factor**: **[SUPERSEDED / AMENDED 2026-12-23]** the `1.25` +
+  token-dropping default in section 4 no longer applies to new arms. Post-audit
+  and v2 arms (`B0_R64`, `B2_PROTO`, `B3_FIXED`, `B2_PROTO_V2`, `B3_V2`,
+  `B0_ASYM`) run dropless with `capacity_factor=None`; only legacy `B2`/`B3`
+  keep `1.25` for byte-identical pre-registration.
 - **Spawn on noise**: delta_bpb is calibrated to 2 x the largest audited SE,
   but per-task probe SEs are not all audited yet - re-lock delta_bpb after B0.
 - **Sleep leakage**: the verifier gate is only as good as the verifier; a
@@ -331,6 +384,10 @@ Open (no evidence yet - do not assume):
   domain stream is chosen.
 - **Still open (not locked)**: max_K (8 proposed), warmup W, sleep step budget,
   and the 4b upload namespace - all pre-reg fields, to be pinned before any run.
+  **[SUPERSEDED / AMENDED 2026-12-23]** `max_experts = 4` is locked
+  (`src/tmt3/moe/arms.py`) and the 4b upload namespace is implemented
+  (`src/tmt3/moe/upload.py`, `phase4b-*`); warmup and sleep settings are pinned
+  per arm in `ARM_HYPERPARAMS`.
 
 ## 8. Seed-0 audit reconciliation (2026-12-22, branch `wip/phase4b-moe`)
 
@@ -384,3 +441,18 @@ Locked by this audit (and by the frozen-base separability probe):
     gradients and true-tier episodic evidence (T2 task / T1 replay+synth).
   - **`B0_r64`** (`oracle_k4_r64`, K=4 x r=64): identical oracle task routing to
     B0 but r=64 per expert - 8,355,840 active params/task, 33,423,360 allocated.
+
+## 9. Changelog / provenance
+
+- **2026-12-20** - initial design draft. The design-only description applies
+  to the draft *prior to* `916c150`; `916c150` on `wip/phase4b-moe` itself
+  landed the initial Phase 4b harness plus this note's expansion to 333 lines
+  (12 files / +5,382 lines) with no training runs yet, and every compute figure
+  then was an estimate.
+- **2026-12-22** - section 8 audit reconciliation after the free-tier seed-0
+  pilot (B0-B3); dropless capacity, cosine-centroid proto router and the
+  `B2_proto` / `B3_fixed` / `B0_r64` arms locked.
+- **2026-12-23** - status header amended and `[SUPERSEDED / AMENDED]` notes
+  added for the capacity-factor default, wake-time spawning and 0-gradient-step
+  sleep, all matching the live code on `wip/phase4b-v2` (`dd11303`). Paid CU
+  spent on Phase 4b remains 0.00.
