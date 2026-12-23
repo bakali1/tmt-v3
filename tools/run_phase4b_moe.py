@@ -38,6 +38,7 @@ schedule, LRs, replay ratios, ``reset_optimizer``, eval points, spawn
 from __future__ import annotations
 
 import argparse
+import collections.abc
 import copy
 import hashlib
 import json
@@ -102,6 +103,112 @@ def _assignment_entropy(counts: Sequence[int]) -> float:
 
 class Phase4bError(RuntimeError):
     """A Phase 4b run/configuration error."""
+
+
+def _counter_jsonable(value: Any) -> Any:
+    """Recursively convert torch._dynamo.utils.counters into JSON-safe data."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, collections.abc.Mapping):
+        return {
+            str(key): _counter_jsonable(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, (list, tuple, set)):
+        return [_counter_jsonable(item) for item in value]
+    try:
+        return int(value)
+    except Exception:  # noqa: BLE001 - unknown counter value type
+        return str(value)
+
+
+def _counter_lookup(counters: Any, paths: Sequence[tuple[str, ...]]) -> int | None:
+    for path in paths:
+        current = counters
+        found = True
+        for part in path:
+            if isinstance(current, collections.abc.Mapping) and part in current:
+                current = current[part]
+            else:
+                found = False
+                break
+        if found and isinstance(current, (int, float)) and not isinstance(current, bool):
+            return int(current)
+    return None
+
+
+def _counter_scan(counters: Any, needles: Sequence[str]) -> int:
+    total = 0
+    if isinstance(counters, collections.abc.Mapping):
+        for key, value in counters.items():
+            key_text = str(key).lower()
+            if (
+                any(needle in key_text for needle in needles)
+                and isinstance(value, (int, float))
+                and not isinstance(value, bool)
+            ):
+                total += int(value)
+            elif isinstance(
+                value, (collections.abc.Mapping, list, tuple, set)
+            ):
+                total += _counter_scan(value, needles)
+            elif hasattr(value, "items"):
+                total += _counter_scan(value, needles)
+    elif isinstance(counters, (list, tuple, set)):
+        for item in counters:
+            total += _counter_scan(item, needles)
+    elif hasattr(counters, "items"):
+        try:
+            total += _counter_scan(dict(counters.items()), needles)
+        except Exception:  # noqa: BLE001 - defensive on torch counter variants
+            return total
+    return total
+
+
+def _dynamo_counter_snapshot() -> dict[str, Any]:
+    """Raw Dynamo counters + defensive graph_break/recompile reads.
+
+    Safe on torch 2.7.1+cu126 (``defaultdict(Counter)`` keyed by category) and
+    on newer torch versions where the counters shape may differ.
+    """
+    raw_obj: Any = None
+    error: str | None = None
+    try:
+        from torch._dynamo import utils as dynamo_utils
+        raw_obj = getattr(dynamo_utils, "counters", None)
+    except Exception as exc:  # noqa: BLE001
+        error = f"{type(exc).__name__}: {exc}"
+    raw = _counter_jsonable(raw_obj) if raw_obj is not None else {}
+    graph_breaks = _counter_lookup(
+        raw_obj,
+        (
+            ("stats", "graph_break"),
+            ("stats", "graph_breaks"),
+            ("graph_break",),
+            ("graph_breaks",),
+        ),
+    )
+    if graph_breaks is None:
+        graph_breaks = _counter_scan(raw_obj, ("graph_break", "graph break"))
+    recompiles = _counter_lookup(
+        raw_obj,
+        (
+            ("stats", "recompiles"),
+            ("stats", "recompile"),
+            ("recompiles",),
+            ("recompile",),
+            ("frames", "recompiles"),
+        ),
+    )
+    if recompiles is None:
+        recompiles = _counter_scan(raw_obj, ("recompile", "recompilation"))
+    return {
+        "available": raw_obj is not None,
+        "error": error,
+        "raw": raw,
+        "graph_breaks": int(graph_breaks),
+        "recompiles": int(recompiles),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -574,11 +681,11 @@ def prereg_payload(
             "compile_safe": "static (K, ...) tensors, tensor-gather selection",
         },
         "spawn": {
-            "enabled": selected in ("B3", "B3_FIXED"),
+            "enabled": selected in ("B3", "B3_FIXED", "B3_V2"),
             **spawn_cfg,
         },
         "sleep": {
-            "enabled": selected in ("B3", "B3_FIXED"),
+            "enabled": selected in ("B3", "B3_FIXED", "B3_V2"),
             **sleep_cfg,
             "store": "append-only episodic slot store",
             "policy": (
@@ -625,6 +732,11 @@ def prereg_payload(
     # legacy B0-B3 payloads (and their hashes) stay byte-identical.
     if hp.get("proto") is not None:
         payload["routing"]["proto"] = dict(hp["proto"])
+    if hp.get("expert_ranks") is not None:
+        payload["experts"]["expert_ranks"] = [int(v) for v in hp["expert_ranks"]]
+        payload["experts"]["expert_alphas"] = [
+            float(v) for v in hp.get("expert_alphas") or ()
+        ]
     return payload
 
 
@@ -862,7 +974,7 @@ def document_labels(
         # A single expert has nothing to route between.
         labels[:] = 0
         return labels
-    oracle = cfg.arm_norm in ("B0", "B0_R64")
+    oracle = cfg.arm_norm in ("B0", "B0_R64", "B0_ASYM")
     label_replay = oracle or cfg.resolved_replay_routing == "label"
     if oracle:
         labels[choices == 0] = 1 + int(stage_index)  # task -> its domain expert
@@ -1007,6 +1119,11 @@ def _train_stage_moe(
             "elapsed_s": 0.0,
             "skipped_steps": 0,
             "tokens": 0,
+            "key_extract_ms": 0.0,
+            "key_extract_ms_per_step": 0.0,
+            "proto_assign_ms": 0.0,
+            "proto_assign_ms_per_step": 0.0,
+            "peak_vram_mib": 0.0,
             "scaler": _scaler_report(scaler, 0, scale_start),
         }
     optimizer = state.optimizer
@@ -1034,6 +1151,15 @@ def _train_stage_moe(
     proto = bool(getattr(stack.router, "is_proto", False))
     source_routing = {name: [0] * n_experts for name in cl_data.SOURCE_ORDER}
     source_totals = {name: 0 for name in cl_data.SOURCE_ORDER}
+    key_extract_s = 0.0
+    proto_assign_s = 0.0
+    key_extract_calls = 0
+    proto_assign_calls = 0
+    cuda_active = bool(
+        device.type == "cuda" and torch.cuda.is_available()
+    )
+    if cuda_active:
+        torch.cuda.reset_peak_memory_stats()
     for local_step in range(int(steps)):
         inputs, targets = stream.batch_for_step(local_step)
         labels = document_labels(
@@ -1059,8 +1185,23 @@ def _train_stage_moe(
                 ids = torch.from_numpy(
                     np.asarray(inputs[lo:hi]).astype(np.int64, copy=False)
                 ).to(device)
+                slot_base = local_step * micro_batch * grad_accum + lo
+                micro_sources = [
+                    cl_data.SOURCE_ORDER[int(choice)]
+                    for choice in stream.choices[slot_base : slot_base + micro_batch]
+                ]
+                t0 = time.perf_counter()
                 keys = stack.extract_keys(model, ids)
-                stack.proto_assign(keys)
+                t1 = time.perf_counter()
+                stack.proto_assign(
+                    keys, stage=stage_name, step=state.global_step,
+                    source=micro_sources,
+                )
+                t2 = time.perf_counter()
+                key_extract_s += t1 - t0
+                proto_assign_s += t2 - t1
+                key_extract_calls += 1
+                proto_assign_calls += 1
                 step_keys.append(keys.detach())
             stack.set_labels(torch.from_numpy(labels[lo:hi]))
             loss, per_doc = _forward_loss_moe(
@@ -1204,6 +1345,13 @@ def _train_stage_moe(
         },
         "proto": stack.proto_report() if proto else None,
     }
+    completed_steps = max(1, int(steps - skipped_steps))
+    key_extract_ms = key_extract_s * 1000.0
+    proto_assign_ms = proto_assign_s * 1000.0
+    peak_vram_mib = (
+        float(torch.cuda.max_memory_allocated()) / (1024.0 * 1024.0)
+        if cuda_active else 0.0
+    )
     return {
         "stage": stage_name,
         "stage_index": int(stage_index),
@@ -1220,6 +1368,13 @@ def _train_stage_moe(
         "elapsed_s": float(elapsed),
         "skipped_steps": int(skipped_steps),
         "tokens": int(tokens_this_stage),
+        "key_extract_ms": float(key_extract_ms),
+        "key_extract_ms_per_step": float(key_extract_ms / completed_steps),
+        "proto_assign_ms": float(proto_assign_ms),
+        "proto_assign_ms_per_step": float(proto_assign_ms / completed_steps),
+        "key_extract_calls": int(key_extract_calls),
+        "proto_assign_calls": int(proto_assign_calls),
+        "peak_vram_mib": float(peak_vram_mib),
         "scaler": _scaler_report(scaler, overflow_skips, scale_start),
     }
 
@@ -1227,7 +1382,10 @@ def _train_stage_moe(
 # ---------------------------------------------------------------------------
 # evaluation (reuses the Phase 4a helpers; oracle labels per eval set)
 # ---------------------------------------------------------------------------
-def _proto_eval_policy(cfg: Phase4bConfig, stack, model, data: bytes, device):
+def _proto_eval_policy(
+    cfg: Phase4bConfig, stack, model, data: bytes, device, *,
+    timing: dict[str, float] | None = None,
+):
     """Pin one proto expert for an eval set from its frozen-base keys.
 
     Eval runs one slice at a time (``B=1``), so a single-element ``proto_idx``
@@ -1245,8 +1403,14 @@ def _proto_eval_policy(cfg: Phase4bConfig, stack, model, data: bytes, device):
     else:
         chunk = raw[None, :]
     ids = torch.from_numpy(chunk.astype(np.int64, copy=False)).to(device)
+    t0 = time.perf_counter()
     keys = stack.extract_keys(model, ids)
+    t1 = time.perf_counter()
     idx = stack.proto_assign(keys, update=False).reshape(-1)
+    t2 = time.perf_counter()
+    if timing is not None:
+        timing["key_extract_ms"] = float(timing.get("key_extract_ms", 0.0)) + (t1 - t0) * 1000.0
+        timing["proto_assign_ms"] = float(timing.get("proto_assign_ms", 0.0)) + (t2 - t1) * 1000.0
     counts = torch.bincount(idx, minlength=int(stack.n_experts))
     slot = int(counts.argmax().item())
     stack.router._proto_idx = torch.tensor(
@@ -1280,8 +1444,11 @@ def evaluate_stage_moe(
     amp = bool(cfg.precision == "fp16-amp" and device.type == "cuda")
     eval_block = max(int(cfg.seq_len), 256)
     adapter = cl_eval.ArmLogprobs(model, block=eval_block, device=device, amp=amp)
-    oracle = cfg.arm_norm in ("B0", "B0_R64")
+    oracle = cfg.arm_norm in ("B0", "B0_R64", "B0_ASYM")
     point: dict[str, Any] = {}
+    eval_proto_timing: dict[str, float] = {
+        "key_extract_ms": 0.0, "proto_assign_ms": 0.0,
+    }
 
     def policy(expert: int) -> None:
         stack.set_label_policy(expert if oracle else -1)
@@ -1300,7 +1467,8 @@ def evaluate_stage_moe(
         policy(0)
         blobs = phase4a._load_probe_blobs(Path(path), cfg.max_eval_bytes)
         routed = _proto_eval_policy(
-            cfg, stack, model, b"".join(blobs.values()), device
+            cfg, stack, model, b"".join(blobs.values()), device,
+            timing=eval_proto_timing,
         )
         result = phase4a._eval_ce_for_set(
             adapter,
@@ -1317,7 +1485,8 @@ def evaluate_stage_moe(
     for index, task in enumerate(TASK_ORDER):
         policy(1 + index)
         routed = _proto_eval_policy(
-            cfg, stack, model, corpus.task_eval_bytes(task), device
+            cfg, stack, model, corpus.task_eval_bytes(task), device,
+            timing=eval_proto_timing,
         )
         result = phase4a._eval_ce_for_set(
             adapter,
@@ -1354,7 +1523,8 @@ def evaluate_stage_moe(
 
     policy(0)
     routed = _proto_eval_policy(
-        cfg, stack, model, corpus.fw_retain_bytes, device
+        cfg, stack, model, corpus.fw_retain_bytes, device,
+        timing=eval_proto_timing,
     )
     retention_result = phase4a._eval_ce_for_set(
         adapter,
@@ -1403,6 +1573,8 @@ def evaluate_stage_moe(
                 "status": "FAILED",
                 "reason": f"{type(exc).__name__}: {exc}",
             }
+    if getattr(stack.router, "is_proto", False):
+        point["proto_eval_timing_ms"] = dict(eval_proto_timing)
     stack.set_label_policy(-1)
     return point
 
@@ -1464,7 +1636,7 @@ def run_phase4b(cfg: Phase4bConfig) -> dict[str, Any]:
     spawner = None
     store = None
     consolidator = None
-    if arm in ("B3", "B3_FIXED") and not cfg.eval_only:
+    if arm in ("B3", "B3_FIXED", "B3_V2") and not cfg.eval_only:
         spawn_cfg = moe_spawn.SpawnConfig(**dict(cfg.hyperparams["spawn"]))
         spawner = moe_spawn.SurpriseSpawner(spawn_cfg, stack, seed=int(cfg.seed))
         store = moe_sleep.EpisodicSlotStore()
@@ -1492,6 +1664,9 @@ def run_phase4b(cfg: Phase4bConfig) -> dict[str, Any]:
     if cfg.compile:
         torch = pretrain.torch
         forward_model = torch.compile(model, mode="default")
+    torch = pretrain.torch
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
 
     eval_points: dict[str, Any] = {}
     stages_done: dict[str, Any] = {}
@@ -1557,6 +1732,11 @@ def run_phase4b(cfg: Phase4bConfig) -> dict[str, Any]:
                 ),
                 "source_counts": {name: 0 for name in cl_data.SOURCE_ORDER},
                 "loss_tail": [], "aux_loss_mean": 0.0,
+                "key_extract_ms": 0.0,
+                "key_extract_ms_per_step": 0.0,
+                "proto_assign_ms": 0.0,
+                "proto_assign_ms_per_step": 0.0,
+                "peak_vram_mib": 0.0,
                 "scaler": _scaler_report(
                     cap_scaler,
                     0,
@@ -1568,6 +1748,7 @@ def run_phase4b(cfg: Phase4bConfig) -> dict[str, Any]:
         training_seconds += float(stage_metrics.get("elapsed_s", 0.0))
         tokens_trained += int(stage_metrics.get("tokens", 0))
 
+        stack.end_proto_stage(stage_name)
         eval_points[stage_label] = (
             evaluate_stage_moe(
                 cfg, corpus, model, stack, device,
@@ -1693,6 +1874,17 @@ def _save_stage_package(cfg: Phase4bConfig, model_info, stack, *, stage: str, gl
             "allocated_experts": int(cfg.allocated_experts),
             "top_k": int(cfg.resolved_top_k),
             "routing": str(cfg.hyperparams["routing"]),
+            **(
+                {
+                    "expert_ranks": [
+                        int(v) for v in cfg.hyperparams["expert_ranks"]
+                    ],
+                    "expert_alphas": [
+                        float(v) for v in cfg.hyperparams["expert_alphas"]
+                    ],
+                }
+                if cfg.hyperparams.get("expert_ranks") is not None else {}
+            ),
         },
         tag=tag,
         arm=cfg.arm_norm,
@@ -1759,6 +1951,7 @@ def _assemble_artifact(
             None,
         ),
     }
+    dynamo = _dynamo_counter_snapshot()
     artifact = {
         "schema": ARTIFACT_SCHEMA,
         "status": status,
@@ -1815,6 +2008,11 @@ def _assemble_artifact(
                 "aux_alpha": float(cfg.hyperparams["aux_alpha"]),
                 "capacity_factor": cfg.hyperparams["capacity_factor"],
             },
+            "proto": (
+                stack.proto_report()
+                if getattr(stack.router, "is_proto", False)
+                else None
+            ),
             "spawn": (
                 spawner.report()
                 if spawner is not None
@@ -1848,6 +2046,9 @@ def _assemble_artifact(
             "tok_per_s": tok_per_s,
             "elapsed_s": float(training_seconds),
             "global_step": int(sum(int(v.get("steps_completed", 0)) for v in stages_done.values())),
+            "graph_breaks": int(dynamo["graph_breaks"]),
+            "recompiles": int(dynamo["recompiles"]),
+            "dynamo_counters": dynamo,
         },
         "eval": _jsonable(eval_points),
         "derived": _jsonable(derived),

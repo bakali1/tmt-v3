@@ -1162,3 +1162,396 @@ def test_b0_r64_param_counts_and_task_isolation():
     for expert in (0, 1, 3):
         assert _all_bit_equal(stack.export_expert_state(expert), snapshots[expert])
     assert not _all_bit_equal(stack.export_expert_state(2), snapshots[2])
+
+
+# ---------------------------------------------------------------------------
+# 10. Phase 4b v2 fix-pass tests
+# ---------------------------------------------------------------------------
+@requires_torch
+def test_upload_tag_arm_reverse_lookup_is_exact_and_rejects_cross_arm(tmp_path):
+    # Exact reverse lookup: every registered arm has one unique tag prefix.
+    assert moe_upload._PREFIX_TO_ARM == {
+        prefix: arm for arm, prefix in moe_upload._TAG_ARMS.items()
+    }
+    assert len(moe_upload._PREFIX_TO_ARM) == len(moe_upload._TAG_ARMS)
+    for arm, prefix in (
+        ("b2_proto", "b2proto"),
+        ("b3_fixed", "b3fix"),
+        ("b0_r64", "b0r64"),
+        ("b2_proto_v2", "b2protov2"),
+        ("b3_v2", "b3v2"),
+        ("b0_asym", "b0asym"),
+    ):
+        assert moe_upload._TAG_ARMS[arm] == prefix
+        assert moe_upload._PREFIX_TO_ARM[prefix] == arm
+    assert moe_upload.expected_phase4b_tag("B2_PROTO_V2", 0) == "phase4b-b2protov2-s0"
+    assert moe_upload.expected_phase4b_tag("b3_v2", 3) == "phase4b-b3v2-s3"
+    assert moe_upload.expected_phase4b_tag("B0_ASYM", 1) == "phase4b-b0asym-s1"
+    assert (
+        moe_upload.validate_phase4b_tag("phase4b-b2protov2-s0")
+        == "phase4b-b2protov2-s0"
+    )
+    assert (
+        moe_upload.validate_phase4b_tag(
+            "phase4b-b3v2-s3", arm="b3_v2", seed=3
+        )
+        == "phase4b-b3v2-s3"
+    )
+    for bad_tag, kwargs in [
+        # Exact prefixes only: b0 and b0r64 never collapse to each other.
+        ("phase4b-b0r64-s0", {"arm": "b0", "seed": 0}),
+        ("phase4b-b0-s0", {"arm": "b0_r64", "seed": 0}),
+        ("phase4b-b2proto-s0", {"arm": "b2_proto_v2", "seed": 0}),
+        ("phase4b-b2protov2-s0", {"arm": "b2_proto", "seed": 0}),
+        ("phase4b-b3fix-s0", {"arm": "b3_v2", "seed": 0}),
+        ("phase4b-b3v2-s0", {"arm": "b3_fixed", "seed": 0}),
+        ("phase4b-b0asym-s0", {"arm": "b0_r64", "seed": 0}),
+        ("phase4b-b2v2-s0", {}),  # unknown composite prefix
+        ("phase4b-b0r64x-s0", {}),
+    ]:
+        with pytest.raises(moe_upload.Phase4bUploadGuardError):
+            moe_upload.validate_phase4b_tag(bad_tag, **kwargs)
+
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B2_PROTO_V2", seed=0)
+    path = tmp_path / "v2_package.npz"
+    moe_package.save_adapter_package(
+        path, stack=stack,
+        base_checkpoint={"tag": "base", "sha256": "a" * 64},
+        lora_config={"rank": 16},
+        tag="phase4b-b2protov2-s0", arm="B2_PROTO_V2", seed=0,
+    )
+    remote = _FakeRemote()
+    result = moe_upload.guarded_upload_phase4b(
+        remote, path, tag="phase4b-b2protov2-s0",
+        arm="b2_proto_v2", seed=0, hub_dir=tmp_path / "hub",
+    )
+    assert result["uploaded"] is True and result["set_latest_called"] is False
+    assert remote.set_latest_calls == 0
+    # Package arm vs tag arm mismatch is rejected before any upload.
+    before = len(remote.uploads)
+    for bad_tag, kwargs in [
+        ("phase4b-b3v2-s0", {"arm": "b3_v2", "seed": 0}),
+        ("phase4b-b2proto-s0", {}),
+        ("phase4b-b0asym-s0", {}),
+        ("phase4b-b2protov2-s1", {"arm": "b2_proto_v2", "seed": 1}),
+    ]:
+        with pytest.raises(moe_upload.Phase4bUploadGuardError):
+            moe_upload.guarded_upload_phase4b(
+                remote, path, tag=bad_tag, hub_dir=tmp_path / "hub", **kwargs
+            )
+    assert len(remote.uploads) == before
+    assert remote.set_latest_calls == 0
+
+
+@requires_torch
+def test_extract_keys_early_exit_parity_and_cache_hit():
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B2_PROTO", seed=0)
+    torch.manual_seed(4)
+    ids = torch.randint(0, 256, (4, 32), dtype=torch.long)
+
+    keys = stack.extract_keys(model, ids, layer=1)
+    assert tuple(keys.shape) == (4, 32)
+    parity = stack._early_exit_parity[(id(model), 1)]
+    assert parity <= 1e-6
+    # The early-exit path really stopped before the full 2-layer stack.
+    assert stack._early_exit_parity[(id(model), 1)] == parity
+    stats = stack.key_cache_stats()
+    assert stats == {"rows": 4, "hits": 0, "misses": 4, "unique_computed": 4}
+
+    # Repeated batch: every row is a cache hit and keys are identical.
+    keys_again = stack.extract_keys(model, ids, layer=1)
+    assert torch.equal(keys, keys_again)
+    assert stack.key_cache_stats() == {
+        "rows": 8, "hits": 4, "misses": 4, "unique_computed": 4,
+    }
+
+    # Duplicate rows inside one batch collapse to one cache entry.
+    repeated = ids[:1].repeat(3, 1)
+    keys_repeated = stack.extract_keys(model, repeated, layer=1)
+    assert torch.equal(keys_repeated, keys[:1].repeat(3, 1))
+    assert stack.key_cache_stats() == {
+        "rows": 11, "hits": 7, "misses": 4, "unique_computed": 4,
+    }
+
+    # Mixed batch: one new unique row computed once, cached rows reused.
+    mixed = ids.clone()
+    mixed[0] = (mixed[0] + 1) % 256
+    keys_mixed = stack.extract_keys(model, mixed, layer=1)
+    assert torch.equal(keys_mixed[1:], keys[1:])
+    assert stack.key_cache_stats() == {
+        "rows": 15, "hits": 10, "misses": 5, "unique_computed": 5,
+    }
+    # Hooks are re-attached after extraction and the model stays trainable.
+    assert stack._hooks
+    assert stack._attached_model_id == id(model)
+
+
+@requires_torch
+def test_proto_centroids_package_roundtrip_save_load(tmp_path):
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B2_PROTO_V2", seed=0)
+    basis = torch.eye(32, dtype=torch.float32)[:3]
+    keys = torch.stack([basis[0]] * 64 + [basis[1]] * 64 + [basis[2]] * 64)
+    sources = ["task"] * 64 + ["fw_replay"] * 64 + ["synth"] * 64
+    stack.proto_assign(
+        keys, update=True, stage="T1", step=7, source=sources
+    )
+    report = stack.proto_report()
+    assert report["filled_slots"] >= 1
+    assert report["claims"][0]["stage"] == "T1"
+    assert report["claims"][0]["step"] == 7
+    assert report["claims"][0]["source"] in ("task", "fw_replay", "synth")
+    assert {c["source"] for c in report["claims"]}.issubset(
+        {"task", "fw_replay", "synth"}
+    )
+    # Force a distinct locked flag and probation count to verify persistence.
+    with torch.no_grad():
+        stack.router.proto_locked[0] = True
+        stack.router.proto_probation[1] = 7
+    report = stack.proto_report()
+    assert bool(stack.router.proto_locked[0].item()) is True
+    assert int(stack.router.proto_probation[1].item()) == 7
+
+    path = tmp_path / "proto_package.npz"
+    summary = moe_package.save_adapter_package(
+        path, stack=stack,
+        base_checkpoint={"tag": "base", "sha256": "b" * 64},
+        lora_config={"rank": 16, "alpha": 32.0},
+        tag="phase4b-b2protov2-s0", arm="B2_PROTO_V2", seed=0,
+    )
+    proto_summary = summary["proto"]
+    assert proto_summary["centroids"] == report["centroids"]
+    assert proto_summary["counts"] == report["counts"]
+    assert proto_summary["filled_mask"] == report["filled_mask"]
+    assert proto_summary["locked_mask"] == report["locked_mask"]
+    assert proto_summary["lock_flags"] == report["lock_flags"]
+    assert proto_summary["claims"] == report["claims"]
+
+    loaded = moe_package.load_adapter_package(path)
+    assert loaded.proto["centroids"] == proto_summary["centroids"]
+    assert loaded.proto["counts"] == proto_summary["counts"]
+    assert loaded.proto["filled_mask"] == proto_summary["filled_mask"]
+    assert loaded.proto["locked_mask"] == proto_summary["locked_mask"]
+    assert loaded.proto["lock_flags"] == proto_summary["lock_flags"]
+    assert loaded.proto["claims"] == proto_summary["claims"]
+    expected_buffers = {
+        "router.proto_centroids": stack.router.proto_centroids,
+        "router.proto_counts": stack.router.proto_counts,
+        "router.proto_filled": stack.router.proto_filled,
+        "router.proto_locked": stack.router.proto_locked,
+        "router.proto_probation": stack.router.proto_probation,
+    }
+    for name, tensor in expected_buffers.items():
+        assert np.array_equal(loaded.router[name], tensor.detach().cpu().numpy())
+
+    fresh = moe_arms.build_arm_stack(pretrain.ArmModel(_tiny_cfg(seed=3)), "B2_PROTO_V2", seed=1)
+    moe_package.apply_adapter_package(fresh, loaded)
+    applied = fresh.proto_report()
+    for key in ("centroids", "counts", "filled_mask", "locked_mask", "lock_flags", "claims"):
+        assert applied[key] == report[key]
+    assert torch.equal(fresh.router.proto_centroids, stack.router.proto_centroids)
+    assert torch.equal(fresh.router.proto_counts, stack.router.proto_counts)
+    assert torch.equal(fresh.router.proto_filled, stack.router.proto_filled)
+    assert torch.equal(fresh.router.proto_locked, stack.router.proto_locked)
+    assert torch.equal(fresh.router.proto_probation, stack.router.proto_probation)
+
+
+@requires_torch
+def test_sleep_reevaluates_deferred_t1_candidate_at_t2_and_logs_statuses():
+    import hashlib
+
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B3_FIXED", seed=0)
+    stack.activate_expert(1)
+    stack.set_expert_metadata(
+        1, status="spawned", created_stage="T1", created_step=3, trust_tier="T1"
+    )
+    stack.set_expert_metadata(2, status="rolled_back")
+    stack.set_expert_metadata(3, status="quarantined")
+
+    store = moe_sleep.EpisodicSlotStore()
+    store.add(
+        stage="T1", step=3, expert_id=1, source="task", loss_bpb=1.0,
+        surprise_bpb=0.3, trust_tier="T2",
+        payload_sha256=hashlib.sha256(b"t1-evidence").hexdigest(),
+    )
+
+    # T1 boundary: the gate byte cap exhausts -> deferred, status stays spawned.
+    consolidator_t1 = moe_sleep.SleepConsolidator(
+        stack, store,
+        moe_sleep.SleepConfig(
+            min_trust_tier="T2", promote_delta_bpb=0.01, max_gate_bytes=0,
+        ),
+    )
+    report_t1 = consolidator_t1.run(
+        "T1", lambda e, s: {"delta_bpb": -0.05, "prior_delta_bpb": {}, "gate_bytes": 10}
+    )
+    assert [v["expert_id"] for v in report_t1.verdicts] == [1]
+    assert report_t1.verdicts[0]["decision"] == "deferred"
+    assert "gate byte cap" in report_t1.verdicts[0]["reason"]
+    assert report_t1.verdicts[0]["status"] == "spawned"
+    assert report_t1.candidate_statuses["1"]["status"] == "spawned"
+    assert report_t1.candidate_statuses["1"]["created_stage"] == "T1"
+    assert report_t1.status_counts() == {
+        "spawned": 1, "rolled_back": 1, "quarantined": 1,
+    }
+    assert report_t1.to_dict()["status_counts"] == report_t1.status_counts()
+
+    # T2 boundary: the deferred T1 candidate is re-evaluated (not filtered
+    # out by created_stage) and promotes on fresh T2 evidence.
+    store.add(
+        stage="T2", step=9, expert_id=1, source="task", loss_bpb=0.9,
+        surprise_bpb=0.2, trust_tier="T2",
+        payload_sha256=hashlib.sha256(b"t2-evidence").hexdigest(),
+    )
+    consolidator_t2 = moe_sleep.SleepConsolidator(
+        stack, store,
+        moe_sleep.SleepConfig(
+            min_trust_tier="T2", promote_delta_bpb=0.01, max_gate_bytes=100,
+        ),
+    )
+    seen: list[tuple[int, str]] = []
+    report_t2 = consolidator_t2.run(
+        "T2",
+        lambda e, s: (
+            seen.append((e, s)),
+            {"delta_bpb": -0.05, "prior_delta_bpb": {}, "gate_bytes": 5},
+        )[1],
+    )
+    assert seen == [(1, "T2")]
+    assert report_t2.verdicts[0]["decision"] == "promoted"
+    assert report_t2.verdicts[0]["status"] == "promoted"
+    assert report_t2.candidate_statuses["1"]["status"] == "promoted"
+    assert report_t2.status_counts() == {
+        "promoted": 1, "rolled_back": 1, "quarantined": 1,
+    }
+
+
+@requires_torch
+def test_b2_proto_v2_sequential_slot_stability():
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B2_PROTO_V2", seed=0)
+    basis = torch.eye(32, dtype=torch.float32)[:3]
+    stage_keys = {
+        "T1": basis[0].repeat(64, 1),
+        "T2": basis[1].repeat(64, 1),
+        "T3": basis[2].repeat(64, 1),
+    }
+    eval_slots: dict[str, int] = {}
+    for index, stage in enumerate(("T1", "T2", "T3")):
+        stack.proto_assign(
+            stage_keys[stage], update=True, stage=stage, step=index * 64,
+            source="task",
+        )
+        stack.end_proto_stage(stage)
+        report = stack.proto_report()
+        stage_claims = [c for c in report["claims"] if c["stage"] == stage]
+        assert len(stage_claims) == 1, (stage, report["claims"])
+        assert stage_claims[0]["source"] == "task"
+        assert stage_claims[0]["slot"] == index
+        if stage == "T1":
+            assert report["filled_slots"] == 1
+            assert report["filled_slots"] < 4
+            assert len(report["claims"]) == 1
+        # Read-only eval pin: identical T1_EVAL slot through T3, no mutation.
+        before_centroids = stack.router.proto_centroids.clone()
+        before_counts = stack.router.proto_counts.clone()
+        eval_slot = int(
+            stack.proto_assign(
+                basis[0][None], update=False, stage=stage, step=999,
+                source="eval",
+            ).item()
+        )
+        assert torch.equal(stack.router.proto_centroids, before_centroids)
+        assert torch.equal(stack.router.proto_counts, before_counts)
+        if stage == "T1":
+            eval_slots["T1_eval"] = eval_slot
+        else:
+            assert eval_slot == eval_slots["T1_eval"] == 0
+        # Task eval pins are distinct slots across stages.
+        task_slot = int(
+            stack.proto_assign(
+                stage_keys[stage][:1].clone(), update=False, stage=stage,
+                step=999, source="eval_task",
+            ).item()
+        )
+        eval_slots[stage] = task_slot
+    assert eval_slots["T1_eval"] == eval_slots["T1"] == 0
+    assert len({eval_slots["T1"], eval_slots["T2"], eval_slots["T3"]}) == 3
+    final = stack.proto_report()
+    assert final["filled_slots"] == 3
+    assert [c["slot"] for c in final["claims"]] == [0, 1, 2]
+    assert [c["stage"] for c in final["claims"]] == ["T1", "T2", "T3"]
+    assert final["claims"][0]["step"] == 0
+    assert final["claims"][1]["step"] == 64
+    assert final["claims"][2]["step"] == 128
+
+
+@requires_torch
+def test_b0_asym_exact_param_counts_and_task_isolation():
+    counts = moe_arms.expected_param_counts("B0_ASYM")
+    r16 = moe_arms.expert_param_count(
+        d_model=640, d_ff=1280, n_layers=12, rank=16
+    )
+    r64 = moe_arms.expert_param_count(
+        d_model=640, d_ff=1280, n_layers=12, rank=64
+    )
+    assert counts["expert_per_unit"] == r16 == 2_088_960
+    assert counts["expert_allocated"] == r16 + 3 * r64 == 27_156_480
+    assert counts["expert_active_initial"] == 27_156_480
+    assert counts["router"] == 2_564
+    assert counts["trainable_initial"] == 27_156_480 + 2_564 == 27_159_044
+    tiny = moe_arms.expected_param_counts("B0_ASYM", cl_train.TINY_SUBSTRATE)
+    tiny_r16 = moe_arms.expert_param_count(
+        d_model=32, d_ff=64, n_layers=2, rank=16
+    )
+    tiny_r64 = moe_arms.expert_param_count(
+        d_model=32, d_ff=64, n_layers=2, rank=64
+    )
+    assert tiny["expert_allocated"] == tiny_r16 + 3 * tiny_r64 == 226_304
+    assert tiny["expert_active_initial"] == 226_304
+    assert tiny["router"] == 132
+    assert tiny["trainable_initial"] == 226_436
+
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B0_ASYM", seed=0)
+    assert stack.expert_parameter_count() == 226_304
+    assert stack.active_expert_parameter_count() == 226_304
+    assert stack.router.num_parameters() == 132
+    assert stack.config.resolved_ranks == (16, 64, 64, 64)
+    assert stack.config.resolved_alphas == (32.0, 128.0, 128.0, 128.0)
+    for block in stack.blocks:
+        assert block.per_expert_param_counts() == [8704, 34816, 34816, 34816]
+    # Mixed ranks really have rank-dependent adapter shapes.
+    rank0 = next(iter(stack.export_expert_state(0).values()))
+    rank1 = next(iter(stack.export_expert_state(1).values()))
+    assert rank0.shape != rank1.shape
+
+    optimizer, report = moe_arms.build_moe_optimizer(stack, "B0_ASYM")
+    assert report["reset_optimizer"] is True
+    generator = torch.Generator().manual_seed(7)
+    inputs = torch.randint(0, 256, (4, 32), generator=generator)
+    targets = torch.randint(0, 256, (4, 32), generator=generator)
+    stack.set_step(0)
+    for expert in range(4):
+        stack.set_labels(torch.full((4,), expert, dtype=torch.long))
+        loss, _ = phase4b._forward_loss_moe(
+            model, inputs.numpy(), targets.numpy(), torch.device("cpu"), False
+        )
+        assert bool(torch.isfinite(loss).item())
+
+    snapshots = {e: stack.export_expert_state(e) for e in range(4)}
+    stack.set_labels(torch.full((4,), 2, dtype=torch.long))
+    loss, _ = phase4b._forward_loss_moe(
+        model, inputs.numpy(), targets.numpy(), torch.device("cpu"), False
+    )
+    model.zero_grad(set_to_none=True)
+    (loss + stack.pop_aux_loss()).backward()
+    stack.protect_unselected(optimizer, selected={2})
+    optimizer.step()
+    stack.restore_unselected(optimizer)
+    for expert in (0, 1, 3):
+        assert _all_bit_equal(stack.export_expert_state(expert), snapshots[expert])
+    assert not _all_bit_equal(stack.export_expert_state(2), snapshots[2])

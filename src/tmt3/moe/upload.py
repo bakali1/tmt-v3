@@ -26,9 +26,12 @@ from tmt3.cl import upload as cl_upload
 PHASE4B_PREFIX = "phase4b-"
 LATEST_REF = cl_upload.LATEST_REF
 FORBIDDEN_TAGS = frozenset(cl_upload.FORBIDDEN_TAGS)
-_TAG_RE = re.compile(r"^phase4b-(b[0-3](?:r64|proto|fix)?)-s([0-9]+)$")
+_TAG_RE = re.compile(
+    r"^phase4b-(b[0-3](?:protov2|proto|r64|fix|v2|asym)?)-s([0-9]+)$"
+)
 #: Arm -> tag component.  Legacy B0-B3 keep their plain ``bN`` tags; the
-#: post-audit arms get guarded prefixes ``b0r64`` / ``b2proto`` / ``b3fix``.
+#: post-audit arms get guarded prefixes ``b0r64`` / ``b2proto`` / ``b3fix``
+#: and the v2 pass adds ``b2protov2`` / ``b3v2`` / ``b0asym``.
 _TAG_ARMS = {
     "b0": "b0",
     "b1": "b1",
@@ -37,7 +40,12 @@ _TAG_ARMS = {
     "b0_r64": "b0r64",
     "b2_proto": "b2proto",
     "b3_fixed": "b3fix",
+    "b2_proto_v2": "b2protov2",
+    "b3_v2": "b3v2",
+    "b0_asym": "b0asym",
 }
+#: Exact reverse lookup (never prefix matching: ``b0`` != ``b0r64``).
+_PREFIX_TO_ARM = {prefix: arm for arm, prefix in _TAG_ARMS.items()}
 #: Adapter tensor prefixes a Phase 4b package may carry (never base weights).
 ADAPTER_KEY_PREFIXES = ("moe.expert", "moe.router", "lora.")
 
@@ -85,6 +93,12 @@ def validate_phase4b_tag(tag: str, *, arm: str | None = None, seed: int | None =
     if match is None:
         raise Phase4bUploadGuardError(
             f"refusing Phase 4b tag {tag!r}: expected phase4b-{{arm}}-s{{seed}}"
+        )
+    # Exact reverse lookup of the tag arm component: reject any prefix that
+    # is not registered, and never allow a prefix match (b0 vs b0r64).
+    if match.group(1) not in _PREFIX_TO_ARM:
+        raise Phase4bUploadGuardError(
+            f"refusing Phase 4b tag {tag!r}: unknown arm prefix {match.group(1)!r}"
         )
     if arm is not None or seed is not None:
         if arm is None or seed is None:
@@ -184,7 +198,7 @@ def guarded_upload_phase4b(
     extra = meta.get("extra_state") or {}
     match = _TAG_RE.match(tag)
     if match is not None:
-        tag_arm = match.group(1).upper()
+        tag_arm = _PREFIX_TO_ARM[match.group(1)].upper()
         tag_seed = int(match.group(2))
         recorded_arm = str(extra.get("arm", "")).upper()
         if recorded_arm and recorded_arm != tag_arm:

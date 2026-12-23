@@ -186,7 +186,9 @@ class SurpriseSpawner:
             # Seed the new slot's centroid from the triggering document's
             # frozen-base key and open its probation window so the clone
             # actually receives gradients and stores episodic evidence.
-            stack.seed_proto_centroid(expert_id, key)
+            stack.seed_proto_centroid(
+                expert_id, key, stage=stage, step=int(step), source="spawn"
+            )
         self.spawns += 1
         self.cooldown = int(self.config.cooldown_docs)
         event = SpawnEvent(

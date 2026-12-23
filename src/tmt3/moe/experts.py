@@ -39,6 +39,7 @@ expert that was not routed in a step is bit-unchanged.
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
@@ -79,8 +80,16 @@ class ExpertConfig:
     sim_threshold: float = 0.8125
     ema_beta: float = 0.9
     centroid_update: str = "ema"
+    ema_mode: str = "new_weight"
     probation_docs: int = 0
     probation_margin: float = 0.0
+    claim_block: int = 1
+    claim_block_mode: str = "consecutive"
+    lock_after_updates: int = 0
+    lock_at_stage_end: bool = False
+    # -- optional per-expert geometry (mixed-rank arms, e.g. B0_AASYM) -----
+    expert_ranks: tuple[int, ...] | None = None
+    expert_alphas: tuple[float, ...] | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.n_experts, bool) or not isinstance(self.n_experts, int) or self.n_experts < 1:
@@ -103,6 +112,36 @@ class ExpertConfig:
                 raise ValueError(
                     f"slot_count must be in [1, {allocated}], got {self.slot_count}"
                 )
+        if self.expert_ranks is not None:
+            ranks = tuple(int(v) for v in self.expert_ranks)
+            if len(ranks) != allocated:
+                raise ValueError(
+                    f"expert_ranks must have {allocated} entries, got {len(ranks)}"
+                )
+            if any(v < 1 for v in ranks):
+                raise ValueError(f"expert_ranks must be positive, got {ranks}")
+            object.__setattr__(self, "expert_ranks", ranks)
+        if self.expert_alphas is not None:
+            alphas = tuple(float(v) for v in self.expert_alphas)
+            if len(alphas) != allocated:
+                raise ValueError(
+                    f"expert_alphas must have {allocated} entries, got {len(alphas)}"
+                )
+            if any(not math.isfinite(v) or v <= 0 for v in alphas):
+                raise ValueError(f"expert_alphas must be positive, got {alphas}")
+            object.__setattr__(self, "expert_alphas", alphas)
+
+    @property
+    def resolved_ranks(self) -> tuple[int, ...]:
+        if self.expert_ranks is not None:
+            return tuple(int(v) for v in self.expert_ranks)
+        return tuple(int(self.rank) for _ in range(self.allocated_experts))
+
+    @property
+    def resolved_alphas(self) -> tuple[float, ...]:
+        if self.expert_alphas is not None:
+            return tuple(float(v) for v in self.expert_alphas)
+        return tuple(float(self.alpha) for _ in range(self.allocated_experts))
 
     @property
     def allocated_experts(self) -> int:
@@ -124,8 +163,13 @@ class ExpertConfig:
             sim_threshold=float(self.sim_threshold),
             ema_beta=float(self.ema_beta),
             centroid_update=str(self.centroid_update),
+            ema_mode=str(self.ema_mode),
             probation_docs=int(self.probation_docs),
             probation_margin=float(self.probation_margin),
+            claim_block=int(self.claim_block),
+            claim_block_mode=str(self.claim_block_mode),
+            lock_after_updates=int(self.lock_after_updates),
+            lock_at_stage_end=bool(self.lock_at_stage_end),
         )
 
 
@@ -202,6 +246,205 @@ class _BlockExperts(pretrain.torch.nn.Module if pretrain.torch is not None else 
     def target_names(self) -> list[str]:
         return [target for target in lora_mod.LORA_TARGETS if target in self.targets]
 
+    def logical_locations(self, expert: int) -> dict[str, tuple[Any, int]]:
+        return {
+            name: (param, int(expert)) for name, param in self.named_parameters()
+        }
+
+    def export_expert(self, expert: int) -> dict[str, Any]:
+        out = {}
+        for name, (param, index) in self.logical_locations(expert).items():
+            out[name] = param.detach()[index].clone()
+        return out
+
+    def unselected_slices(self, selected: set[int]):
+        keep = [e for e in range(self.n_experts) if e not in selected]
+        if not keep:
+            return
+        for _, param in self.named_parameters():
+            yield param, keep
+
+    def per_expert_param_counts(self) -> list[int]:
+        total = sum(p.numel() for p in self.parameters())
+        if total % self.n_experts:
+            raise RuntimeError("resident expert parameter count is not divisible by K")
+        return [total // self.n_experts] * self.n_experts
+
+
+class _MixedRankBlockExperts(
+    pretrain.torch.nn.Module if pretrain.torch is not None else object
+):
+    """Resident adapter tensors with a per-expert rank (mixed-rank arms).
+
+    Experts are grouped by rank so each rank still gets contiguous tensors
+    shaped ``(group_size, ...)``; the gather is per group with a static mask.
+    Parameter accounting is exact: an r16 expert contributes r16 tensors and an
+    r64 expert contributes r64 tensors (no padding).
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        d_ff: int,
+        n_experts: int,
+        ranks: Sequence[int],
+        alphas: Sequence[float],
+        targets: Sequence[str],
+        *,
+        seed: int = 0,
+    ) -> None:
+        super().__init__()
+        torch = _torch()
+        self.d_model = int(d_model)
+        self.d_ff = int(d_ff)
+        self.n_experts = int(n_experts)
+        self.ranks = tuple(int(r) for r in ranks)
+        self.alphas = tuple(float(a) for a in alphas)
+        if len(self.ranks) != self.n_experts or len(self.alphas) != self.n_experts:
+            raise ValueError("mixed-rank geometry must match n_experts")
+        self.scales = tuple(
+            float(alpha) / float(rank)
+            for rank, alpha in zip(self.ranks, self.alphas)
+        )
+        self.rank = max(self.ranks)
+        self.targets = tuple(targets)
+        self._groups: list[dict[str, Any]] = []
+        seen: dict[int, list[int]] = {}
+        for expert, rank in enumerate(self.ranks):
+            seen.setdefault(rank, []).append(expert)
+        for rank, experts in seen.items():
+            shapes = lora_mod._shapes(self.d_model, self.d_ff, rank)
+            params: dict[str, Any] = {}
+            for target in lora_mod.LORA_TARGETS:
+                if target not in self.targets:
+                    continue
+                a_shape = shapes[f"{target}_A"]
+                b_shape = shapes[f"{target}_B"]
+                a_name = f"{target}_A_r{rank}"
+                b_name = f"{target}_B_r{rank}"
+                self.register_parameter(
+                    a_name,
+                    torch.nn.Parameter(
+                        torch.empty((len(experts),) + a_shape, dtype=torch.float32)
+                    ),
+                )
+                self.register_parameter(
+                    b_name,
+                    torch.nn.Parameter(
+                        torch.zeros((len(experts),) + b_shape, dtype=torch.float32)
+                    ),
+                )
+                params[f"{target}_A"] = getattr(self, a_name)
+                params[f"{target}_B"] = getattr(self, b_name)
+            lookup = torch.full((self.n_experts,), -1, dtype=torch.long)
+            scales = torch.zeros((len(experts),), dtype=torch.float32)
+            for pos, expert in enumerate(experts):
+                lookup[int(expert)] = pos
+                scales[pos] = float(self.scales[int(expert)])
+            lookup_name = f"_lookup_r{rank}"
+            scales_name = f"_scales_r{rank}"
+            self.register_buffer(lookup_name, lookup, persistent=False)
+            self.register_buffer(scales_name, scales, persistent=False)
+            self._groups.append(
+                {
+                    "rank": int(rank),
+                    "experts": tuple(experts),
+                    "params": params,
+                    "lookup_name": lookup_name,
+                    "scales_name": scales_name,
+                }
+            )
+        self.reset_parameters(seed=seed)
+
+    def reset_parameters(self, *, seed: int = 0) -> None:
+        torch = _torch()
+        with torch.no_grad():
+            for group in self._groups:
+                for target in self.targets:
+                    a = group["params"][f"{target}_A"]
+                    b = group["params"][f"{target}_B"]
+                    fan_in = int(a.shape[-1])
+                    bound = 1.0 / math.sqrt(float(fan_in))
+                    for pos, expert in enumerate(group["experts"]):
+                        generator = torch.Generator().manual_seed(
+                            int(seed) + 1009 * int(expert) + 7 * fan_in
+                        )
+                        a[pos].uniform_(-bound, bound, generator=generator)
+                    b.zero_()
+
+    def target_names(self) -> list[str]:
+        return [target for target in lora_mod.LORA_TARGETS if target in self.targets]
+
+    def logical_locations(self, expert: int) -> dict[str, tuple[Any, int]]:
+        for group in self._groups:
+            experts = group["experts"]
+            if int(expert) in experts:
+                pos = experts.index(int(expert))
+                return {
+                    name: (param, pos)
+                    for name, param in group["params"].items()
+                }
+        raise IndexError(f"expert {expert} outside mixed-rank block")
+
+    def export_expert(self, expert: int) -> dict[str, Any]:
+        out = {}
+        for name, (param, index) in self.logical_locations(expert).items():
+            out[name] = param.detach()[index].clone()
+        return out
+
+    def unselected_slices(self, selected: set[int]):
+        for group in self._groups:
+            experts = group["experts"]
+            keep = [
+                pos for pos, expert in enumerate(experts)
+                if int(expert) not in selected
+            ]
+            if not keep:
+                continue
+            for param in group["params"].values():
+                yield param, keep
+
+    def per_expert_param_counts(self) -> list[int]:
+        counts = [0] * self.n_experts
+        for group in self._groups:
+            per_unit = sum(
+                int(math.prod(int(d) for d in param.shape[1:]))
+                for param in group["params"].values()
+            )
+            for expert in group["experts"]:
+                counts[int(expert)] = per_unit
+        return counts
+
+    def delta_for_target(self, x, target: str, top_idx, top_weights):
+        torch = _torch()
+        out = None
+        for group in self._groups:
+            if target not in self.targets:
+                continue
+            a = group["params"][f"{target}_A"]
+            b = group["params"][f"{target}_B"]
+            lookup = getattr(self, group["lookup_name"])
+            scale_table = getattr(self, group["scales_name"]).to(
+                dtype=top_weights.dtype, device=top_weights.device
+            )
+            mapped = lookup[top_idx]
+            valid = mapped >= 0
+            safe = mapped.clamp_min(0)
+            a_sel = a[safe]
+            b_sel = b[safe]
+            xa = torch.einsum("bti,bkri->bktr", x, a_sel)
+            y = torch.einsum("bktr,bkor->bkto", xa, b_sel)
+            weights = (
+                top_weights
+                * valid.to(top_weights.dtype)
+                * scale_table[safe]
+            )
+            contrib = (y * weights[:, :, None, None]).sum(dim=1)
+            out = contrib if out is None else out + contrib
+        if out is None:
+            raise ValueError(f"mixed-rank block has no target {target!r}")
+        return out
+
 
 class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else object):
     """Resident Adapter-MoE: ``(K, ...)`` experts + pooled-context router."""
@@ -212,19 +455,34 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         self.config = config or ExpertConfig()
         self.d_model, self.d_ff = lora_mod._block_shapes(model)
         self.n_experts = int(self.config.allocated_experts)
-        self.blocks = torch.nn.ModuleList(
-            [
-                _BlockExperts(
-                    self.d_model,
-                    self.d_ff,
-                    self.n_experts,
-                    self.config.rank,
-                    self.config.targets,
-                    seed=int(self.config.seed) + index,
+        ranks = self.config.resolved_ranks
+        alphas = self.config.resolved_alphas
+        blocks = []
+        for index in range(len(model.blocks)):
+            if len(set(ranks)) == 1:
+                blocks.append(
+                    _BlockExperts(
+                        self.d_model,
+                        self.d_ff,
+                        self.n_experts,
+                        int(ranks[0]),
+                        self.config.targets,
+                        seed=int(self.config.seed) + index,
+                    )
                 )
-                for index in range(len(model.blocks))
-            ]
-        )
+            else:
+                blocks.append(
+                    _MixedRankBlockExperts(
+                        self.d_model,
+                        self.d_ff,
+                        self.n_experts,
+                        ranks,
+                        alphas,
+                        self.config.targets,
+                        seed=int(self.config.seed) + index,
+                    )
+                )
+        self.blocks = torch.nn.ModuleList(blocks)
         self.router = router_mod.MoERouter(self.d_model, self.config.router_config())
         self.router.active_mask.copy_(torch.arange(self.n_experts) < int(self.config.n_experts))
         # -- routing state (buffers so compiled runs see stable objects) ----
@@ -261,6 +519,12 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         self._attached_model_id: int | None = None
         self._backups: list[Any] = []
         self._last_selected: list[int] = [0]
+        self._key_cache: dict[tuple[int, bytes], Any] = {}
+        self._key_cache_model_id: int | None = None
+        self._key_cache_stats: dict[str, int] = {
+            "rows": 0, "hits": 0, "misses": 0, "unique_computed": 0,
+        }
+        self._early_exit_parity: dict[tuple[int, int], float] = {}
 
     # -- parameter accounting ----------------------------------------------
     def expert_parameter_names(self) -> list[str]:
@@ -280,8 +544,21 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         return int(sum(p.numel() for p in self.expert_parameters()))
 
     def active_expert_parameter_count(self) -> int:
-        per_expert = self.expert_parameter_count() // max(1, self.n_experts)
-        return per_expert * int(self.active_mask.sum().item())
+        totals = [0] * self.n_experts
+        try:
+            for block in self.blocks:
+                counts = block.per_expert_param_counts()
+                for expert in range(min(self.n_experts, len(counts))):
+                    totals[expert] += int(counts[expert])
+        except (AttributeError, TypeError):  # pragma: no cover - no blocks
+            return 0
+        return int(
+            sum(
+                totals[e]
+                for e in range(self.n_experts)
+                if float(self.active_mask[e].item()) > 0.0
+            )
+        )
 
     def num_parameters(self) -> int:
         return int(sum(p.numel() for p in self.parameters()))
@@ -340,14 +617,18 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         torch = _torch()
         index = int(expert_id)
         with torch.no_grad():
-            return {
-                name: param.detach()[index].clone()
-                for name, param in self._expert_named_parameters()
-            }
+            out: dict[str, Any] = {}
+            for block_index, block in enumerate(self.blocks):
+                for name, tensor in block.export_expert(index).items():
+                    out[f"blocks.{block_index}.{name}"] = tensor
+            return out
 
     def _hotswap_index_(self, index: int, state_dict: Mapping[str, Any]) -> None:
         torch = _torch()
-        named = dict(self._expert_named_parameters())
+        named: dict[str, tuple[Any, int]] = {}
+        for block_index, block in enumerate(self.blocks):
+            for name, (param, location) in block.logical_locations(int(index)).items():
+                named[f"blocks.{block_index}.{name}"] = (param, int(location))
         normalised: dict[str, Any] = {}
         for raw_key, value in state_dict.items():
             key = str(raw_key)
@@ -363,7 +644,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 f"missing {missing[:5]}, unknown {unknown[:5]}"
             )
         prepared = []
-        for name, param in named.items():
+        for name, (param, location) in named.items():
             value = normalised[name]
             tensor = value.detach() if isinstance(value, torch.Tensor) else torch.as_tensor(value)
             if tuple(tensor.shape) != tuple(param.shape[1:]):
@@ -371,10 +652,12 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                     f"expert tensor {name!r}: shape {tuple(tensor.shape)} != "
                     f"per-expert shape {tuple(param.shape[1:])}"
                 )
-            prepared.append((param, tensor.to(dtype=param.dtype, device=param.device)))
+            prepared.append(
+                (param, location, tensor.to(dtype=param.dtype, device=param.device))
+            )
         with torch.no_grad():
-            for param, tensor in prepared:
-                param.data[int(index)].copy_(tensor)
+            for param, location, tensor in prepared:
+                param.data[location].copy_(tensor)
 
     def hotswap_expert_(self, expert_id: int, state_dict: Mapping[str, Any]) -> "ExpertStack":
         """Copy one expert's values in place (all-or-nothing, data_ptr stable)."""
@@ -396,7 +679,18 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
 
     def hotswap_router_(self, state_dict: Mapping[str, Any]) -> None:
         torch = _torch()
-        named = {f"router.{name}": p for name, p in self.router.named_parameters()}
+        named = {
+            f"router.{name}": p for name, p in self.router.named_parameters()
+        }
+        if getattr(self.router, "is_proto", False):
+            for name in (
+                "proto_centroids",
+                "proto_counts",
+                "proto_filled",
+                "proto_locked",
+                "proto_probation",
+            ):
+                named[f"router.{name}"] = getattr(self.router, name)
         normalised = {}
         for raw_key, value in state_dict.items():
             key = str(raw_key)
@@ -463,46 +757,171 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         )
 
     # -- proto routing (frozen-base keys, host-side bank) -------------------
-    def extract_keys(self, model, ids, *, layer: int | None = None):
-        """Pooled frozen-base hidden state at ``proto_layer`` (no adapters).
+    def _window_digest(self, row, layer: int) -> bytes:
+        raw = (
+            row.detach()
+            .to(device="cpu", dtype=_torch().uint8)
+            .contiguous()
+            .numpy()
+            .tobytes()
+        )
+        digest = hashlib.blake2b(digest_size=16)
+        digest.update(int(layer).to_bytes(4, "little", signed=False))
+        digest.update(raw)
+        return digest.digest()
 
-        Temporarily removes every adapter hook so the base representation is
-        exactly the frozen model's (it never drifts across T1 -> T2 -> T3),
-        captures the residual stream entering ``norms[layer]``, mean-pools it
-        and restores the hooks.  Runs eagerly under ``no_grad`` in eval mode.
-        """
+    def _window_digests(self, rows, layer: int) -> list[bytes]:
+        cpu = rows.detach().to(device="cpu", dtype=_torch().uint8).contiguous().numpy()
+        prefix = int(layer).to_bytes(4, "little", signed=False)
+        out: list[bytes] = []
+        for index in range(int(cpu.shape[0])):
+            digest = hashlib.blake2b(digest_size=16)
+            digest.update(prefix)
+            digest.update(cpu[index].tobytes())
+            out.append(digest.digest())
+        return out
+
+    def _early_exit_keys(self, model, ids, layer: int):
         torch = _torch()
-        layer = int(self.config.proto_layer if layer is None else layer)
+        n_blocks = min(int(layer), len(model.blocks))
+        x = model.frontend.embed(ids)
+        for index in range(n_blocks):
+            x = x + model.blocks[index](model.norms[index](x))
+            x = x + model.mlps[index](model.mlp_norms[index](x))
+        return x.mean(dim=1).detach()
+
+    def _full_hook_keys(self, model, ids, layer: int):
+        torch = _torch()
         target = model.norms[layer] if layer < len(model.norms) else model.final_norm
         captured: dict[str, Any] = {}
 
         def hook(module, inputs):
             captured["hidden"] = inputs[0]
 
-        saved = list(self._hooks)
-        for handle in saved:
-            handle.remove()
-        self._hooks = []
-        self._attached_model_id = None
         handle = target.register_forward_pre_hook(hook)
-        was_training = bool(model.training)
-        model.eval()
         try:
             with torch.no_grad():
                 model(ids)
         finally:
             handle.remove()
+        return captured["hidden"].mean(dim=1).detach()
+
+    def _check_early_exit_parity(self, model, ids, layer: int) -> float:
+        key = (id(model), int(layer))
+        if key in self._early_exit_parity:
+            return self._early_exit_parity[key]
+        early = self._early_exit_keys(model, ids, layer)
+        full = self._full_hook_keys(model, ids, layer)
+        diff = float((early - full).abs().max().detach().cpu().item())
+        if not diff <= 1e-6:
+            raise RuntimeError(
+                f"extract_keys early-exit parity {diff:.3e} > 1e-6 "
+                f"(layer {layer})"
+            )
+        self._early_exit_parity[key] = diff
+        return diff
+
+    def key_cache_stats(self) -> dict[str, int]:
+        return dict(self._key_cache_stats)
+
+    def extract_keys(self, model, ids, *, layer: int | None = None):
+        """Pooled frozen-base hidden state at ``proto_layer`` (no adapters).
+
+        Temporarily removes every adapter hook so the base representation is
+        exactly the frozen model's (it never drifts across T1 -> T2 -> T3).
+        For the default layer 8 the forward exits after layer 7 (the input to
+        ``norms[8]``) after a one-shot parity assertion against the full-stack
+        pre-hook.  Keys are cached in RAM by blake2b of the window bytes and
+        shared across training and evaluation (including repeated eval windows).
+        """
+        torch = _torch()
+        layer = int(self.config.proto_layer if layer is None else layer)
+        model_id = id(model)
+        if self._key_cache_model_id != model_id:
+            self._key_cache.clear()
+            self._early_exit_parity.clear()
+            self._key_cache_stats = {
+                "rows": 0, "hits": 0, "misses": 0, "unique_computed": 0,
+            }
+            self._key_cache_model_id = model_id
+        saved = list(self._hooks)
+        for handle in saved:
+            handle.remove()
+        self._hooks = []
+        self._attached_model_id = None
+        was_training = bool(model.training)
+        model.eval()
+        try:
+            with torch.no_grad():
+                rows = ids.detach()
+                if rows.dim() == 1:
+                    rows = rows.unsqueeze(0)
+                row_count = int(rows.shape[0])
+                digests = self._window_digests(rows, layer)
+                missing_unique: list[bytes] = []
+                seen: set[bytes] = set()
+                for digest in digests:
+                    if (layer, digest) not in self._key_cache and digest not in seen:
+                        seen.add(digest)
+                        missing_unique.append(digest)
+                first_row: dict[bytes, int] = {}
+                for index, digest in enumerate(digests):
+                    first_row.setdefault(digest, index)
+                if missing_unique:
+                    self._check_early_exit_parity(model, rows[:1], layer)
+                    # One batched early-exit forward for this call's misses.
+                    unique_rows = torch.stack(
+                        [rows[first_row[digest]] for digest in missing_unique],
+                        dim=0,
+                    )
+                    computed = self._early_exit_keys(
+                        model, unique_rows, layer
+                    ).to(device="cpu", dtype=torch.float32)
+                    for position, digest in enumerate(missing_unique):
+                        self._key_cache[(layer, digest)] = (
+                            computed[position].clone()
+                        )
+                missing_set = set(missing_unique)
+                out = [self._key_cache[(layer, digest)] for digest in digests]
+                if out:
+                    keys = torch.stack(out, dim=0).to(
+                        device=rows.device, dtype=torch.float32
+                    )
+                else:
+                    keys = torch.zeros((0, 0), dtype=torch.float32, device=rows.device)
+                self._key_cache_stats["rows"] += row_count
+                self._key_cache_stats["hits"] += sum(
+                    1 for digest in digests if digest not in missing_set
+                )
+                self._key_cache_stats["misses"] += sum(
+                    1 for digest in digests if digest in missing_set
+                )
+                self._key_cache_stats["unique_computed"] += len(missing_unique)
+                return keys
+        finally:
             if was_training:
                 model.train()
             self.attach_hooks(model)
-        hidden = captured["hidden"]
-        return hidden.mean(dim=1).detach()
 
-    def proto_assign(self, keys, *, update: bool = True):
-        return self.router.proto_assign(keys, update=update)
+    def proto_assign(
+        self, keys, *, update: bool = True,
+        stage: Any = None, step: Any = None, source: Any = None,
+    ):
+        return self.router.proto_assign(
+            keys, update=update, stage=stage, step=step, source=source
+        )
 
-    def seed_proto_centroid(self, slot: int, key) -> None:
-        self.router.seed_centroid(slot, key)
+    def seed_proto_centroid(
+        self, slot: int, key, *, stage: Any = None, step: Any = None,
+        source: Any = "spawn_seed",
+    ) -> None:
+        self.router.seed_centroid(
+            slot, key, stage=stage, step=step, source=source
+        )
+
+    def end_proto_stage(self, stage: Any = None) -> None:
+        if getattr(self.router, "is_proto", False):
+            self.router.end_stage(stage)
 
     def proto_report(self) -> dict[str, Any]:
         return self.router.proto_report()
@@ -620,12 +1039,82 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
 
             return hook
 
+        def mixed_delta_hook(expert_block, target):
+            def hook(module, inputs, output):
+                delta = expert_block.delta_for_target(
+                    inputs[0], target, self._top_idx, self._top_weights
+                )
+                if delta.dtype != output.dtype:
+                    delta = delta.to(output.dtype)
+                return output + delta
+
+            return hook
+
+        def mixed_qkv_hook(expert_block):
+            def hook(module, inputs, output):
+                x = inputs[0]
+                d = module.out_features // 3
+                parts = []
+                for target, offset in (("qkv_q", 0), ("qkv_k", 1), ("qkv_v", 2)):
+                    if target in expert_block.targets:
+                        parts.append(
+                            expert_block.delta_for_target(
+                                x, target, self._top_idx, self._top_weights
+                            )
+                        )
+                    else:
+                        parts.append(None)
+                delta_dtype = None
+                for part in parts:
+                    if part is not None:
+                        delta_dtype = part.dtype
+                        break
+                delta = torch.cat(
+                    [
+                        part
+                        if part is not None
+                        else torch.zeros_like(
+                            output[..., offset * d : (offset + 1) * d],
+                            dtype=delta_dtype,
+                        )
+                        for part, offset in zip(parts, (0, 1, 2))
+                    ],
+                    dim=-1,
+                )
+                if delta.dtype != output.dtype:
+                    delta = delta.to(output.dtype)
+                return output + delta
+
+            return hook
+
         targets = set(self.config.targets)
         for index in range(len(model.blocks)):
             holder = model.blocks[index]
             block = holder.block
             mlp = model.mlps[index]
             expert_block = self.blocks[index]
+            if isinstance(expert_block, _MixedRankBlockExperts):
+                if any(t in targets for t in ("qkv_q", "qkv_k", "qkv_v")):
+                    hooks.append(
+                        block.qkv.register_forward_hook(mixed_qkv_hook(expert_block))
+                    )
+                if "o" in targets:
+                    hooks.append(
+                        block.o.register_forward_hook(
+                            mixed_delta_hook(expert_block, "o")
+                        )
+                    )
+                for name, module in (
+                    ("gate", mlp.gate), ("up", mlp.up), ("down", mlp.down)
+                ):
+                    if name not in targets:
+                        continue
+                    hooks.append(
+                        module.register_forward_hook(
+                            mixed_delta_hook(expert_block, name)
+                        )
+                    )
+                continue
             if any(t in targets for t in ("qkv_q", "qkv_k", "qkv_v")):
                 pairs = {
                     target: (
@@ -730,22 +1219,20 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 selected = set(self.selected_experts())
         selected = set(int(v) for v in selected)
         backups: list[tuple[Any, list[int], Any, Any, Any]] = []
-        for _, param in self._expert_named_parameters():
-            keep = [e for e in range(self.n_experts) if e not in selected]
-            if not keep:
-                continue
-            weight = param.detach()[keep].clone()
-            moments = (None, None)
-            if optimizer is not None:
-                state = optimizer.state.get(param)
-                if state:
-                    moments = (
-                        state.get("exp_avg"),
-                        state.get("exp_avg_sq"),
-                    )
-            m = None if moments[0] is None else moments[0].detach()[keep].clone()
-            v = None if moments[1] is None else moments[1].detach()[keep].clone()
-            backups.append((param, keep, weight, m, v))
+        for block in self.blocks:
+            for param, keep in block.unselected_slices(selected):
+                weight = param.detach()[keep].clone()
+                moments = (None, None)
+                if optimizer is not None:
+                    state = optimizer.state.get(param)
+                    if state:
+                        moments = (
+                            state.get("exp_avg"),
+                            state.get("exp_avg_sq"),
+                        )
+                m = None if moments[0] is None else moments[0].detach()[keep].clone()
+                v = None if moments[1] is None else moments[1].detach()[keep].clone()
+                backups.append((param, keep, weight, m, v))
         self._backups = backups
 
     def restore_unselected(self, optimizer=None) -> None:

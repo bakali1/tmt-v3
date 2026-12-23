@@ -19,7 +19,7 @@ trusted by name.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 import numpy as np
@@ -122,6 +122,7 @@ class AdapterPackage:
     lora_config: dict[str, Any]
     tag: str | None
     source_path: str | None = None
+    proto: dict[str, Any] = field(default_factory=dict)
 
     def expert_ids(self) -> list[int]:
         return sorted(self.experts)
@@ -165,6 +166,16 @@ def collect_package_state(stack: ExpertStack) -> tuple[dict[str, np.ndarray], di
         )
     for name, tensor in stack.router.named_parameters():
         params[f"moe.router.{name}"] = tensor.detach().cpu().numpy().copy()
+    if getattr(stack.router, "is_proto", False):
+        for name in (
+            "proto_centroids",
+            "proto_counts",
+            "proto_filled",
+            "proto_locked",
+            "proto_probation",
+        ):
+            buffer = getattr(stack.router, name)
+            params[f"moe.router.{name}"] = buffer.detach().cpu().numpy().copy()
     return params, metadata
 
 
@@ -189,6 +200,11 @@ def save_adapter_package(
         raise PackageError("adapter package needs base_checkpoint.sha256")
     if not lora_config or "rank" not in lora_config:
         raise PackageError("adapter package needs the LoRA geometry")
+    proto_summary = (
+        stack.proto_report()
+        if getattr(stack.router, "is_proto", False)
+        else None
+    )
     extra: dict[str, Any] = dict(extra_state or {})
     extra.update(
         {
@@ -200,7 +216,20 @@ def save_adapter_package(
             "lora": dict(lora_config),
             "experts": [metadata[e].to_dict() for e in sorted(metadata)],
             "expert_ids": sorted(metadata),
-            "router_keys": sorted(f"moe.router.{n}" for n, _ in stack.router.named_parameters()),
+            "router_keys": sorted(
+                [f"moe.router.{n}" for n, _ in stack.router.named_parameters()]
+                + (
+                    [
+                        f"moe.router.{name}"
+                        for name in (
+                            "proto_centroids", "proto_counts", "proto_filled",
+                            "proto_locked", "proto_probation",
+                        )
+                    ]
+                    if proto_summary is not None else []
+                )
+            ),
+            "proto": proto_summary,
             "tag": tag,
             "arm": arm,
             "seed": None if seed is None else int(seed),
@@ -226,6 +255,7 @@ def save_adapter_package(
         "tensors": len(params),
         "schema": PACKAGE_SCHEMA,
         "tag": tag,
+        "proto": proto_summary,
     }
 
 
@@ -277,6 +307,7 @@ def load_adapter_package(path: str | Any) -> AdapterPackage:
         lora_config=dict(extra.get("lora") or {}),
         tag=extra.get("tag"),
         source_path=str(path),
+        proto=dict(extra.get("proto") or {}),
     )
 
 
@@ -286,6 +317,13 @@ def apply_adapter_package(stack: ExpertStack, package: AdapterPackage) -> None:
         stack.hotswap_expert_(expert, state)
         stack.activate_expert(expert)
     stack.hotswap_router_(package.router)
+    if package.proto and getattr(stack.router, "is_proto", False):
+        stack.router.proto_claim_log = [
+            dict(claim) for claim in (package.proto.get("claims") or [])
+        ]
+        stack.router._proto_streak = 0
+        stack.router._proto_pending.clear()
+        stack.router._proto_recent.clear()
     for expert, meta in package.metadata.items():
         stack.set_expert_metadata(
             expert,

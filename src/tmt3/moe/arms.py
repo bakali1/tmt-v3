@@ -33,7 +33,10 @@ from tmt3.train import pretrain
 #: recorded B0-B3 prereg hashes.
 ARMS = ("B0", "B1", "B2", "B3")
 #: Follow-up arms fixed by the Phase 4b seed-0 audit (never overwrite B*).
-EXTRA_ARMS = ("B0_R64", "B2_PROTO", "B3_FIXED")
+EXTRA_ARMS = (
+    "B0_R64", "B2_PROTO", "B3_FIXED",
+    "B2_PROTO_V2", "B3_V2", "B0_ASYM",
+)
 ALL_ARMS = ARMS + EXTRA_ARMS
 
 #: Human/artifact names for the extra arms (``results/phase4b/<name>.json``).
@@ -41,6 +44,9 @@ ARM_DISPLAY = {
     "B0_R64": "B0_r64",
     "B2_PROTO": "B2_proto",
     "B3_FIXED": "B3_fixed",
+    "B2_PROTO_V2": "B2_proto_v2",
+    "B3_V2": "B3_v2",
+    "B0_ASYM": "B0_asym",
 }
 
 
@@ -251,6 +257,115 @@ ARM_HYPERPARAMS: dict[str, dict[str, Any]] = {
             "max_gate_bytes": 360_000,
         },
     },
+    # -- v2 fix pass: calibrated router policy + mixed-rank oracle ----------
+    # Step 1 calibration winner (results/phase4b/router_calibration.json):
+    # block_claim_lockstage_K4_consecutive_thr0.85 - cumulative running-mean
+    # centroids, 4-consecutive-below-threshold block claim, lock at stage end.
+    "B2_PROTO_V2": {
+        "kind": "learned_proto_k4_v2",
+        "n_experts": 4,
+        "max_experts": 4,
+        "rank": 16,
+        "alpha": 32.0,
+        "lora_scale": 2.0,
+        "routing": "proto",
+        "top_k": 1,
+        "router_warmup": 0,
+        "aux_alpha": 0.0,
+        "capacity_factor": None,
+        "replay_routing": "free",
+        "replay_ratio": 0.25,
+        "lr": 3e-4,
+        "weight_decay": 0.01,
+        "grad_clip": 1.0,
+        "betas": (0.9, 0.95),
+        "reset_optimizer": True,
+        "proto": {
+            "layer": 8,
+            "sim_threshold": 0.85,
+            "ema_beta": 0.9,
+            "centroid_update": "running_mean",
+            "ema_mode": "standard",
+            "probation_docs": 0,
+            "probation_margin": 0.0,
+            "claim_block": 4,
+            "claim_block_mode": "consecutive",
+            "lock_after_updates": 0,
+            "lock_at_stage_end": True,
+        },
+    },
+    "B3_V2": {
+        "kind": "spawn_sleep_moe_v2",
+        "n_experts": 1,
+        "max_experts": 4,
+        "rank": 16,
+        "alpha": 32.0,
+        "lora_scale": 2.0,
+        "routing": "proto",
+        "top_k": 1,
+        "router_warmup": 0,
+        "aux_alpha": 0.0,
+        "capacity_factor": None,
+        "replay_routing": "free",
+        "replay_ratio": 0.25,
+        "lr": 3e-4,
+        "weight_decay": 0.01,
+        "grad_clip": 1.0,
+        "betas": (0.9, 0.95),
+        "reset_optimizer": True,
+        "proto": {
+            "layer": 8,
+            "sim_threshold": 0.85,
+            "ema_beta": 0.9,
+            "centroid_update": "running_mean",
+            "ema_mode": "standard",
+            "probation_docs": 48,
+            "probation_margin": 0.78,
+            "claim_block": 4,
+            "claim_block_mode": "consecutive",
+            "lock_after_updates": 0,
+            "lock_at_stage_end": True,
+        },
+        "spawn": {
+            "delta_bpb": 0.25,
+            "min_consecutive": 4,
+            "max_experts": 4,
+            "symmetry_noise": 0.02,
+            "ema_beta": 0.9,
+            "cooldown_docs": 16,
+        },
+        "sleep": {
+            "min_trust_tier": "T2",
+            "promote_delta_bpb": 0.01,
+            "regression_tol_bpb": 0.0,
+            "max_promotions": 1,
+            "max_rollbacks": 1,
+            "max_candidates": 4,
+            "max_gate_bytes": 360_000,
+        },
+    },
+    "B0_ASYM": {
+        "kind": "oracle_k4_asym",
+        "n_experts": 4,
+        "max_experts": 4,
+        "rank": 16,
+        "alpha": 32.0,
+        "expert_ranks": (16, 64, 64, 64),
+        "expert_alphas": (32.0, 128.0, 128.0, 128.0),
+        "lora_scale": 2.0,
+        "routing": "oracle",
+        "top_k": 1,
+        "router_warmup": 0,
+        "aux_alpha": 0.0,
+        "capacity_factor": None,
+        "replay_routing": "label",
+        "replay_ratio": 0.25,
+        "lr": 3e-4,
+        "weight_decay": 0.01,
+        "grad_clip": 1.0,
+        "betas": (0.9, 0.95),
+        "reset_optimizer": True,
+    },
 }
 
 
@@ -288,20 +403,41 @@ def expected_param_counts(
     n_layers = int(substrate["n_layers"])
     allocated = int(hp["max_experts"])
     rank = int(hp["rank"])
-    expert_all = expert_param_count(
-        d_model=d_model, d_ff=d_ff, n_layers=n_layers, rank=rank,
-        n_experts=allocated,
-    )
+    if hp.get("expert_ranks") is not None:
+        ranks = tuple(int(v) for v in hp["expert_ranks"])
+        if len(ranks) != allocated:
+            raise ValueError(
+                f"arm {arm}: expert_ranks length {len(ranks)} != allocated {allocated}"
+            )
+        expert_all = sum(
+            expert_param_count(
+                d_model=d_model, d_ff=d_ff, n_layers=n_layers, rank=value,
+                n_experts=1,
+            )
+            for value in ranks
+        )
+        active_initial = sum(
+            expert_param_count(
+                d_model=d_model, d_ff=d_ff, n_layers=n_layers, rank=value,
+                n_experts=1,
+            )
+            for value in ranks[: int(hp["n_experts"])]
+        )
+    else:
+        expert_all = expert_param_count(
+            d_model=d_model, d_ff=d_ff, n_layers=n_layers, rank=rank,
+            n_experts=allocated,
+        )
+        active_initial = expert_param_count(
+            d_model=d_model, d_ff=d_ff, n_layers=n_layers, rank=rank,
+            n_experts=int(hp["n_experts"]),
+        )
     # The proto router is an untrainable centroid bank (buffers), not a
     # linear projection, so it contributes zero optimizer parameters.
     router = (
         0
         if str(hp["routing"]) == "proto"
         else router_param_count(d_model, allocated)
-    )
-    active_initial = expert_param_count(
-        d_model=d_model, d_ff=d_ff, n_layers=n_layers, rank=rank,
-        n_experts=int(hp["n_experts"]),
     )
     trainable = active_initial + (router if allocated > 1 else 0)
     return {
@@ -347,6 +483,18 @@ def assert_param_contract() -> dict[str, dict[str, int | None]]:
     assert extra["B3_FIXED"]["expert_active_initial"] == r16
     assert extra["B3_FIXED"]["expert_allocated"] == 4 * r16
     assert extra["B3_FIXED"]["router"] == 0
+    # -- v2 arms -----------------------------------------------------------
+    assert extra["B2_PROTO_V2"]["expert_allocated"] == 4 * r16 == 8_355_840
+    assert extra["B2_PROTO_V2"]["router"] == 0
+    assert extra["B2_PROTO_V2"]["trainable_initial"] == 8_355_840
+    assert extra["B3_V2"]["expert_active_initial"] == r16
+    assert extra["B3_V2"]["expert_allocated"] == 4 * r16
+    assert extra["B3_V2"]["router"] == 0
+    # B0_asym: shared r16 (2,088,960) + 3 domain r64 (25,067,520) = 27,156,480
+    assert extra["B0_ASYM"]["expert_active_initial"] == 27_156_480
+    assert extra["B0_ASYM"]["expert_allocated"] == 27_156_480
+    assert extra["B0_ASYM"]["router"] == 2_564
+    assert extra["B0_ASYM"]["trainable_initial"] == 27_159_044
     return table
 
 
@@ -386,8 +534,21 @@ def build_arm_stack(
         sim_threshold=float(proto.get("sim_threshold", 0.8125)),
         ema_beta=float(proto.get("ema_beta", 0.9)),
         centroid_update=str(proto.get("centroid_update", "ema")),
+        ema_mode=str(proto.get("ema_mode", "new_weight")),
         probation_docs=int(proto.get("probation_docs", 0)),
         probation_margin=float(proto.get("probation_margin", 0.0)),
+        claim_block=int(proto.get("claim_block", 1)),
+        claim_block_mode=str(proto.get("claim_block_mode", "consecutive")),
+        lock_after_updates=int(proto.get("lock_after_updates", 0)),
+        lock_at_stage_end=bool(proto.get("lock_at_stage_end", False)),
+        expert_ranks=(
+            tuple(int(v) for v in hp["expert_ranks"])
+            if hp.get("expert_ranks") is not None else None
+        ),
+        expert_alphas=(
+            tuple(float(v) for v in hp["expert_alphas"])
+            if hp.get("expert_alphas") is not None else None
+        ),
     )
     stack = experts_mod.attach_adapter_moe(model, config)
     if slot_count is not None and int(slot_count) < stack.n_experts:

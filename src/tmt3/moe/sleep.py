@@ -220,6 +220,7 @@ GateFn = Callable[[int, str], Mapping[str, Any] | None]
 class SleepReport:
     stage: str
     verdicts: list[dict[str, Any]] = field(default_factory=list)
+    candidate_statuses: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def counts(self) -> dict[str, int]:
         out = {"promoted": 0, "rolled_back": 0, "quarantined": 0, "deferred": 0}
@@ -229,10 +230,23 @@ class SleepReport:
                 out[decision] += 1
         return out
 
+    def status_counts(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for entry in self.candidate_statuses.values():
+            status = str(entry.get("status"))
+            out[status] = out.get(status, 0) + 1
+        return out
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "stage": self.stage,
             "counts": self.counts(),
+            "candidate_statuses": {
+                str(k): dict(v) for k, v in sorted(
+                    self.candidate_statuses.items(), key=lambda item: int(item[0])
+                )
+            },
+            "status_counts": self.status_counts(),
             "verdicts": list(self.verdicts),
         }
 
@@ -246,10 +260,12 @@ class SleepConsolidator:
         self.config = config or SleepConfig()
 
     def _candidates(self, stage: str) -> list[int]:
+        # Deferred spawned candidates from an earlier stage are re-evaluated
+        # at every later boundary: status alone decides candidacy.
         out = []
         for expert in range(self.stack.n_experts):
             meta = self.stack.expert_metadata(expert)
-            if meta.get("status") == "spawned" and meta.get("created_stage") == stage:
+            if meta.get("status") == "spawned":
                 out.append(expert)
         return sorted(out)
 
@@ -353,6 +369,22 @@ class SleepConsolidator:
             report.verdicts.append(
                 self._quarantine(expert, f"inconclusive delta {delta:+.4f} bpb", evidence)
             )
+        for verdict in report.verdicts:
+            expert_id = verdict.get("expert_id")
+            if expert_id is not None:
+                verdict["status"] = str(
+                    self.stack.expert_metadata(int(expert_id)).get("status")
+                )
+        tracked = ("spawned", "promoted", "rolled_back", "quarantined")
+        for expert in range(self.stack.n_experts):
+            meta = self.stack.expert_metadata(expert)
+            status = str(meta.get("status"))
+            if status in tracked:
+                report.candidate_statuses[str(expert)] = {
+                    "status": status,
+                    "created_stage": meta.get("created_stage"),
+                    "trust_tier": meta.get("trust_tier"),
+                }
         return report
 
 
