@@ -1150,3 +1150,210 @@ def test_arm_logprobs_matches_a_direct_forward():
                     model(ids)[0, -1].float(), dim=-1
                 ).numpy()
                 np.testing.assert_allclose(got[position], expected, atol=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# Path 3 backbone bake-off presets (tmt0-50m, hybrid-49m, stop/resume, hub prune)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "preset,expected_arm,expected_d,expected_ff,expected_hd,expected_kernel,expected_params",
+    [
+        ("window", "window", 640, 1280, 80, None, 49_362_560),
+        ("tmt0-50m", "tmt0", 768, 1536, 96, None, 49_788_672),
+        ("hybrid-49m", "hybrid", 640, 1280, 80, "reference", 49_431_824),
+    ],
+)
+@requires_torch
+def test_bakeoff_presets_exact_param_counts_and_isolated_paths(
+    preset,
+    expected_arm,
+    expected_d,
+    expected_ff,
+    expected_hd,
+    expected_kernel,
+    expected_params,
+    capsys,
+):
+    assert phase3.main(["--dry-run", "--preset", preset, "--compile", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    pt = payload["resolved"]["pretrain"]
+    assert pt["arm"] == expected_arm
+    assert pt["d_model"] == expected_d
+    assert pt["d_ff"] == expected_ff
+    assert pt["extras"]["n_heads"] == 8
+    assert pt["d_model"] // pt["extras"]["n_heads"] == expected_hd
+    assert pt["extras"].get("delta_kernel") == expected_kernel
+    cfg = pretrain.PretrainConfig(
+        arm=pt["arm"],
+        d_model=pt["d_model"],
+        n_layers=pt["n_layers"],
+        d_ff=pt["d_ff"],
+        window=pt["window"],
+        chunk=pt["chunk"],
+        vocab=pt["vocab"],
+        seq_len=pt["seq_len"],
+        extras=pt["extras"],
+    )
+    model = pretrain.ArmModel(cfg)
+    assert sum(p.numel() for p in model.parameters()) == expected_params
+    if preset != "window":
+        assert "path3_bakeoff" in pt["out_dir"]
+        assert preset in pt["out_dir"]
+        assert payload["prereg"]["run_name"] == f"phase3-{preset}"
+    else:
+        assert payload["prereg"]["run_name"] == "phase3-window-8x80"
+        assert "delta_kernel" not in payload["prereg"]["substrate"]
+
+
+def test_hybrid_preset_rejects_fla_and_window_prereg_unchanged(corpus):
+    _, prov = phase3.resolve_data([str(corpus)])
+    identity = phase3.corpus_identity(prov)
+    w_cfg = phase3.Phase3Config(data=(str(corpus),), torch_compile=True, eval_probes=True)
+    t_spec = phase3.PRESETS["tmt0-50m"]
+    t_cfg = phase3.Phase3Config(
+        preset="tmt0-50m",
+        **t_spec["substrate"],
+        delta_kernel=t_spec["delta_kernel"],
+        data=(str(corpus),),
+        torch_compile=True,
+        eval_probes=True,
+    )
+    h_spec = phase3.PRESETS["hybrid-49m"]
+    h_cfg = phase3.Phase3Config(
+        preset="hybrid-49m",
+        **h_spec["substrate"],
+        delta_kernel="reference",
+        data=(str(corpus),),
+        torch_compile=True,
+        eval_probes=True,
+    )
+    w_cfg.validate()
+    t_cfg.validate()
+    h_cfg.validate()
+    assert len({
+        phase3.config_hash(w_cfg, identity),
+        phase3.config_hash(t_cfg, identity),
+        phase3.config_hash(h_cfg, identity),
+    }) == 3
+    with pytest.raises(phase3.Phase3Error, match="delta_kernel"):
+        phase3.Phase3Config(
+            preset="hybrid-49m",
+            **h_spec["substrate"],
+            delta_kernel="fla",
+        ).validate()
+    # window refuses fp32 unless --max-steps smoke is explicitly set
+    with pytest.raises(phase3.Phase3Error, match="precision"):
+        phase3.Phase3Config(precision="fp32").validate()
+    phase3.Phase3Config(
+        preset="tmt0-50m",
+        **t_spec["substrate"],
+        precision="fp32",
+        batch_size=2,
+        grad_accum=4,
+        max_steps=1,
+    ).validate()
+
+
+def test_stop_at_step_and_resume_share_prereg_hash_and_prune_hub(
+    corpus, hub_dir, tmp_path, monkeypatch
+):
+    calls: list[dict] = []
+    monkeypatch.setattr(phase3.pretrain, "train_arm", _fake_train_arm(calls))
+    monkeypatch.setattr(
+        phase3,
+        "evaluate_promotion",
+        lambda cfg, seg, ckpt, probes, data_files=(): {"status": "MEASURED", "sets": {}},
+    )
+    run_dir = tmp_path / "run"
+    out = tmp_path / "phase3-tmt0-50m.json"
+    t_spec = phase3.PRESETS["tmt0-50m"]
+    # Step 1: stop cleanly at milestone step 2 (target remains 6)
+    cfg1 = phase3.Phase3Config(
+        preset="tmt0-50m",
+        **t_spec["substrate"],
+        tokens=6 * 8192,
+        promote_every=1,
+        early_step=0,
+        milestone_tokens=2 * 8192,
+        stop_at_step=2,
+        eval_probes=True,
+        prune_hub=True,
+        data=(str(corpus),),
+        run_dir=run_dir,
+        out=out,
+    )
+    art1 = phase3.run_phase3(cfg1)
+    assert art1["status"] == "STOPPED_AT_STEP"
+    assert art1["final"]["complete"] is False
+    assert art1["final"]["stopped_at_step"] == 2
+    assert [p["step"] for p in art1["promotions"]] == [1, 2]
+    assert art1["promotions"][1]["external_eval"]["status"] == "MEASURED"
+    # step 1 pruned from BOTH run_dir and hub; step 2 kept
+    assert not (run_dir / "checkpoints" / "window-final-step000001.npz").exists()
+    assert (run_dir / "checkpoints" / "window-final-step000002.npz").exists()
+    assert len(list((hub_dir / "blobs").glob("*"))) == 1
+
+    # Step 2: resume from exact step 2 checkpoint to target 6
+    ckpt2 = str(run_dir / "checkpoints" / "window-final-step000002.npz")
+    cfg2 = phase3.Phase3Config(
+        preset="tmt0-50m",
+        **t_spec["substrate"],
+        tokens=6 * 8192,
+        promote_every=1,
+        early_step=0,
+        milestone_tokens=2 * 8192,
+        resume_from=ckpt2,
+        eval_probes=True,
+        prune_hub=True,
+        data=(str(corpus),),
+        run_dir=run_dir,
+        out=out,
+    )
+    art2 = phase3.run_phase3(cfg2)
+    assert art2["status"] == "COMPLETED"
+    assert art2["final"]["complete"] is True
+    assert art2["prereg"]["config_hash"] == art1["prereg"]["config_hash"]
+    assert [p["step"] for p in art2["promotions"]] == [3, 4, 5, 6]
+    assert art2["promotions"][-1]["external_eval"]["status"] == "MEASURED"
+    # milestone (step 2) + final (step 6) survive; intermediates pruned from hub too
+    kept_files = sorted(p.name for p in (run_dir / "checkpoints").glob("*.npz"))
+    assert kept_files == [
+        "window-final-step000002.npz",
+        "window-final-step000006.npz",
+    ]
+    assert len(list((hub_dir / "blobs").glob("*"))) == 2
+
+
+@pytest.mark.parametrize("arm", ["tmt0", "hybrid"])
+@requires_torch
+def test_arm_logprobs_matches_direct_forward_for_tmt0_and_hybrid(arm):
+    cfg = pretrain.PretrainConfig(
+        arm=arm,
+        d_model=16,
+        n_layers=4 if arm == "hybrid" else 2,
+        d_ff=24,
+        window=4,
+        chunk=3,
+        seq_len=8,
+        batch_size=1,
+        steps=1,
+        precision="fp32",
+        extras={"n_heads": 2, "delta_kernel": "reference"},
+    )
+    model = pretrain.ArmModel(cfg)
+    model.eval()
+    data = bytes(range(12))
+    for block in (8, 4, 5):
+        adapter = phase3.ArmLogprobs(model, block=block, device=torch.device("cpu"))
+        got = adapter.logprobs(data)
+        assert got.shape == (12, 256)
+        assert np.isfinite(got[1:]).all()
+        with torch.no_grad():
+            for position in (1, 4, 5, 8, 9, 11):
+                ids = torch.frombuffer(
+                    bytearray(data[:position]), dtype=torch.uint8
+                ).long()[None]
+                expected = torch.log_softmax(
+                    model(ids)[0, -1].float(), dim=-1
+                ).numpy()
+                np.testing.assert_allclose(got[position], expected, atol=1e-4)

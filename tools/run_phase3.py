@@ -163,6 +163,63 @@ LOCKED_SUBSTRATE: dict[str, Any] = {
     "seq_len": 1024,
 }
 
+#: Explicit Path 3 backbone bake-off presets. Default remains ``window`` with
+#: 100% unchanged substrate, paths, CLI flags and prereg hash.
+PRESETS: dict[str, dict[str, Any]] = {
+    "window": {
+        "run_name": "phase3-window-8x80",
+        "substrate": dict(LOCKED_SUBSTRATE),
+        "delta_kernel": None,
+        "out": REPO_ROOT / "results" / "phase3-window.json",
+        "run_dir": REPO_ROOT / "runs" / "phase3-window",
+    },
+    "tmt0-50m": {
+        "run_name": "phase3-tmt0-50m",
+        "substrate": {
+            "arm": "tmt0",
+            "d_model": 768,
+            "n_layers": 12,
+            "d_ff": 1536,
+            "window": 512,
+            "chunk": 64,
+            "n_heads": 8,
+            "head_dim": 96,
+            "vocab": "byte",
+            "seq_len": 1024,
+        },
+        "delta_kernel": None,
+        "out": (
+            REPO_ROOT / "results" / "path3_bakeoff" / "tmt0-50m" / "phase3-tmt0-50m.json"
+        ),
+        "run_dir": REPO_ROOT / "runs" / "path3_bakeoff" / "tmt0-50m",
+    },
+    "hybrid-49m": {
+        "run_name": "phase3-hybrid-49m",
+        "substrate": {
+            "arm": "hybrid",
+            "d_model": 640,
+            "n_layers": 12,
+            "d_ff": 1280,
+            "window": 512,
+            "chunk": 64,
+            "n_heads": 8,
+            "head_dim": 80,
+            "vocab": "byte",
+            "seq_len": 1024,
+        },
+        "delta_kernel": "reference",
+        "out": (
+            REPO_ROOT
+            / "results"
+            / "path3_bakeoff"
+            / "hybrid-49m"
+            / "phase3-hybrid-49m.json"
+        ),
+        "run_dir": REPO_ROOT / "runs" / "path3_bakeoff" / "hybrid-49m",
+    },
+}
+PRESET_CHOICES = tuple(PRESETS)
+
 #: The T4 precision profile of the run (fp16-amp; the CPU profile is fp32 only).
 LOCKED_PRECISION = "fp16-amp"
 LOCKED_LR = 3e-4
@@ -276,7 +333,8 @@ _STEP_RE = re.compile(r"step(\d+)")
 class Phase3Config:
     """One Phase 3 run: locked substrate + budget + guards + IO switches."""
 
-    # -- locked substrate (only the locked values are accepted) -------------
+    # -- preset & locked substrate (only the preset's locked values are accepted)
+    preset: str = "window"
     arm: str = "window"
     d_model: int = 640
     n_layers: int = 12
@@ -287,6 +345,7 @@ class Phase3Config:
     head_dim: int = 80
     vocab: str = "byte"
     seq_len: int = 1024
+    delta_kernel: str | None = None
     precision: str = LOCKED_PRECISION
     lr: float = LOCKED_LR
     wd: float = LOCKED_WD
@@ -303,6 +362,10 @@ class Phase3Config:
     early_step: int = DEFAULT_EARLY_STEP
     #: Extra checkpoint/eval trigger at this many tokens (0 disables it).
     milestone_tokens: int = DEFAULT_MILESTONE_TOKENS
+    #: Optional early stopping boundary (keeps the 500M prereg recipe unchanged).
+    stop_at_step: int | None = None
+    #: Optional smoke-only cap (e.g. MX150 FP32 ``--max-steps 1``); never alters prereg.
+    max_steps: int | None = None
     val_fraction: float = DEFAULT_VAL_FRACTION
     #: Internal-val eval batch and the deterministic stride cap (VRAM/time).
     eval_batch: int = DEFAULT_EVAL_BATCH
@@ -310,6 +373,8 @@ class Phase3Config:
     #: Wrap the arm in torch.compile (default mode). Off by default; allowed
     #: with the locked fp16-amp profile, and part of the prereg hash.
     torch_compile: bool = False
+    #: When sync is off, also prune unreferenced hub blobs for pruned intermediates.
+    prune_hub: bool = False
 
     # -- guards ------------------------------------------------------------
     max_wall_hours: float = DEFAULT_MAX_WALL_HOURS
@@ -356,19 +421,40 @@ class Phase3Config:
         return milestone_step(self.milestone_tokens)
 
     def validate(self) -> None:
-        """Refuse anything but the locked Phase 3 substrate and a sane budget."""
+        """Refuse anything outside the chosen preset's locked substrate and budget."""
+        if self.preset not in PRESETS:
+            raise Phase3Error(
+                f"unknown preset {self.preset!r}; expected one of {PRESET_CHOICES}"
+            )
+        preset_spec = PRESETS[self.preset]
+        locked_substrate = preset_spec["substrate"]
+        locked_kernel = preset_spec["delta_kernel"]
         if self.arm not in BAKEOFF_ARMS:
             raise Phase3Error(
-                f"unknown arm {self.arm!r}; Phase 3 is locked to 'window' "
-                f"(known arms {BAKEOFF_ARMS})"
+                f"unknown arm {self.arm!r}; preset {self.preset!r} is locked to "
+                f"{locked_substrate['arm']!r} (known arms {BAKEOFF_ARMS})"
             )
-        for name, locked in LOCKED_SUBSTRATE.items():
+        for name, locked in locked_substrate.items():
             got = getattr(self, name)
             if got != locked:
+                if self.preset == "window":
+                    raise Phase3Error(
+                        f"locked substrate field {name}={got!r} != {locked!r}: Phase 3 is "
+                        "the Phase 2 LOCKED window 8/80 substrate (ADR-0019 addendum)"
+                    )
                 raise Phase3Error(
-                    f"locked substrate field {name}={got!r} != {locked!r}: Phase 3 is "
-                    "the Phase 2 LOCKED window 8/80 substrate (ADR-0019 addendum)"
+                    f"preset {self.preset!r} locked substrate field {name}={got!r} "
+                    f"!= {locked!r}"
                 )
+        if locked_kernel is not None and self.delta_kernel != locked_kernel:
+            raise Phase3Error(
+                f"preset {self.preset!r} locks delta_kernel={locked_kernel!r}, "
+                f"got {self.delta_kernel!r}"
+            )
+        if locked_kernel is None and self.delta_kernel is not None:
+            raise Phase3Error(
+                f"preset {self.preset!r} does not use delta_kernel={self.delta_kernel!r}"
+            )
         if self.d_model // self.n_heads != self.head_dim:
             raise Phase3Error(
                 f"head_dim {self.head_dim} != d_model // n_heads "
@@ -378,7 +464,28 @@ class Phase3Config:
             raise Phase3Error(
                 f"unknown precision {self.precision!r}; expected one of {pretrain.PRECISIONS}"
             )
-        if self.precision != LOCKED_PRECISION:
+        is_smoke = self.max_steps is not None
+        if self.max_steps is not None:
+            if (
+                isinstance(self.max_steps, bool)
+                or not isinstance(self.max_steps, int)
+                or self.max_steps < 1
+            ):
+                raise Phase3Error(
+                    f"max_steps must be an int >= 1, got {self.max_steps!r}"
+                )
+        if self.stop_at_step is not None:
+            if (
+                isinstance(self.stop_at_step, bool)
+                or not isinstance(self.stop_at_step, int)
+                or self.stop_at_step < 1
+            ):
+                raise Phase3Error(
+                    f"stop_at_step must be an int >= 1, got {self.stop_at_step!r}"
+                )
+        if self.precision != LOCKED_PRECISION and not (
+            is_smoke and self.precision == "fp32"
+        ):
             raise Phase3Error(
                 f"precision {self.precision!r} != locked {LOCKED_PRECISION!r} "
                 "(the T4 profile; the CPU profile is fp32)"
@@ -530,11 +637,15 @@ def prereg_payload(
 ) -> dict:
     """The pre-registered payload; its canonical-JSON sha256 is the config hash."""
     probe_sets = resolve_probe_sets(cfg) if probe_sets is None else list(probe_sets)
+    spec = PRESETS[cfg.preset]
+    substrate = {name: getattr(cfg, name) for name in LOCKED_SUBSTRATE}
+    if spec["delta_kernel"] is not None:
+        substrate["delta_kernel"] = cfg.delta_kernel
     return {
         "schema": PREREG_SCHEMA,
-        "run_name": "phase3-window-8x80",
+        "run_name": spec["run_name"],
         "phase": 3,
-        "substrate": {name: getattr(cfg, name) for name in LOCKED_SUBSTRATE},
+        "substrate": substrate,
         "optimizer": {
             "lr": cfg.lr,
             "weight_decay": cfg.wd,
@@ -968,6 +1079,8 @@ def pretrain_config(
         "grad_clip": cfg.grad_clip,
         "torch_compile": bool(cfg.torch_compile),
     }
+    if cfg.delta_kernel is not None:
+        extras["delta_kernel"] = cfg.delta_kernel
     if cfg.grad_accum != 1:
         extras["grad_accum"] = cfg.grad_accum
     return PretrainConfig(
@@ -1132,6 +1245,7 @@ def prune_checkpoints(
     dry_run: bool = False,
     require_synced: bool = False,
     synced_sha256=None,
+    prune_hub: bool = False,
 ) -> dict:
     """Delete superseded run-dir checkpoints whose bytes are safe in the hub.
 
@@ -1142,13 +1256,24 @@ def prune_checkpoints(
     manifest digest must also be in ``synced_sha256`` - the sync queue's
     SYNCED entries, i.e. the remote upload was verified - so a checkpoint that
     is still PENDING/HELD is never deleted locally before it is safe remotely.
+    When ``prune_hub`` is True (and ``require_synced`` is False), the hub blob,
+    manifest and ref for a pruned checkpoint are also removed if no kept
+    checkpoint shares the same digest.
     ``keep`` is :func:`checkpoint_keep_set` (latest, 100M, best-val, final).
     """
     root = Path(run_dir) / "checkpoints"
     plan = plan_prune(sorted(root.glob("*.npz")), keep)
     synced = None if synced_sha256 is None else {str(sha) for sha in synced_sha256}
+    kept_sha256: set[str] = set()
+    if prune_hub and not require_synced:
+        for path in plan["keep"]:
+            try:
+                kept_sha256.add(hub.load_manifest(path.stem).sha256)
+            except hub.HubError:
+                pass
     removed: list[dict] = []
     skipped: list[dict] = []
+    hub_bytes_freed = 0
     for path in plan["prune"]:
         try:
             manifest = hub.load_manifest(path.stem)
@@ -1174,6 +1299,17 @@ def prune_checkpoints(
         size = path.stat().st_size
         if not dry_run:
             path.unlink()
+            if prune_hub and not require_synced and manifest.sha256 not in kept_sha256:
+                bp = hub.blob_path(manifest.sha256)
+                if bp.is_file():
+                    hub_bytes_freed += bp.stat().st_size
+                    bp.unlink()
+                mp = hub.hub_root() / "manifests" / f"{manifest.sha256}.json"
+                if mp.is_file():
+                    mp.unlink()
+                rp = hub.hub_root() / "refs" / path.stem
+                if rp.is_file():
+                    rp.unlink()
         removed.append({"path": str(path), "bytes": size, "sha256": manifest.sha256})
     return {
         "dry_run": bool(dry_run),
@@ -1182,6 +1318,7 @@ def prune_checkpoints(
         "removed": removed,
         "skipped": skipped,
         "bytes_freed": sum(item["bytes"] for item in removed),
+        "hub_bytes_freed": hub_bytes_freed,
     }
 
 
@@ -1322,20 +1459,30 @@ class ArmLogprobs:
         self._caches: list[Any] = []
 
     def _forward(self, ids):
-        """ArmModel.forward with a per-layer KV cache (window layers only)."""
+        """ArmModel.forward with per-layer state (window/delta/tmt0)."""
         model = self.model
         x = model.frontend.embed(ids)
         for index, (holder, norm, mlp_norm, mlp) in enumerate(
             zip(model.blocks, model.norms, model.mlp_norms, model.mlps)
         ):
-            if holder.kind != "window":
+            nx = norm(x)
+            if holder.kind == "window":
+                out, self._caches[index] = holder.block.forward(
+                    nx, self._caches[index]
+                )
+            elif holder.kind == "delta":
+                out, self._caches[index] = holder.block.chunkwise(
+                    nx, self._caches[index]
+                )
+            elif holder.kind == "tmt0":
+                out, self._caches[index] = holder.block.forward(
+                    nx, self._caches[index]
+                )
+            else:
                 raise Phase3Error(
-                    "cached eval is exact for window layers only; got "
+                    "cached eval supports window/delta/tmt0 layers only; got "
                     f"{holder.kind!r} at layer {index}"
                 )
-            out, self._caches[index] = holder.block.forward(
-                norm(x), self._caches[index]
-            )
             x = x + out
             x = x + mlp(mlp_norm(x))
         return model.frontend.logits(model.final_norm(x))
@@ -1940,9 +2087,25 @@ def run_phase3(cfg: Phase3Config) -> dict:
         start_step,
         early_step=cfg.early_step,
     )
+    stop_cap = None
+    if cfg.stop_at_step is not None:
+        stop_cap = int(cfg.stop_at_step)
+    if cfg.max_steps is not None:
+        smoke_cap = int(start_step) + int(cfg.max_steps)
+        stop_cap = smoke_cap if stop_cap is None else min(stop_cap, smoke_cap)
+    if stop_cap is not None:
+        if stop_cap <= start_step:
+            raise Phase3Error(
+                f"stop cap {stop_cap} <= start step {start_step}; nothing to run"
+            )
+        boundaries = [step for step in boundaries if step <= stop_cap]
+        if stop_cap < cfg.total_steps and stop_cap not in boundaries:
+            boundaries.append(stop_cap)
+            boundaries.sort()
     artifact["schedule"] = {
         "start_step": start_step,
         "target_step": cfg.total_steps,
+        "stop_cap": stop_cap,
         "remaining_promotion_steps": boundaries,
     }
 
@@ -1977,16 +2140,18 @@ def run_phase3(cfg: Phase3Config) -> dict:
         newest = latest_checkpoint(Path(cfg.run_dir))
         if newest is not None:
             keep.add(newest)
-        report = prune_checkpoints(
-            cfg.run_dir,
-            keep=keep,
-            require_synced=hook is not None,
-            synced_sha256=(
+        prune_kwargs: dict[str, Any] = {
+            "keep": keep,
+            "require_synced": hook is not None,
+            "synced_sha256": (
                 None
                 if hook is None
                 else {entry.sha256 for entry in hook.queue.synced()}
             ),
-        )
+        }
+        if cfg.prune_hub and hook is None:
+            prune_kwargs["prune_hub"] = True
+        report = prune_checkpoints(cfg.run_dir, **prune_kwargs)
         report.update(
             step=int(step),
             when=when,
@@ -2145,16 +2310,28 @@ def run_phase3(cfg: Phase3Config) -> dict:
 
     last = artifact["promotions"][-1] if artifact["promotions"] else None
     complete = last is not None and last["step"] == cfg.total_steps
+    stopped_at_cap = (
+        stop_cap is not None
+        and stop_cap < cfg.total_steps
+        and last is not None
+        and last["step"] == stop_cap
+    )
     artifact["final"] = {
         "complete": complete,
         "target_step": cfg.total_steps,
+        "stopped_at_step": stop_cap if stopped_at_cap else None,
         "promotion": last,
     }
     if artifact["milestone_100m"]["status"] == "PENDING":
         reached = last is not None and last["step"] >= (cfg.milestone_step or 0)
         artifact["milestone_100m"]["status"] = "RECORDED" if reached else "NOT_REACHED"
     if artifact["status"] == "RUNNING":
-        artifact["status"] = "COMPLETED" if complete else "INCOMPLETE"
+        if complete:
+            artifact["status"] = "COMPLETED"
+        elif stopped_at_cap:
+            artifact["status"] = "STOPPED_AT_STEP"
+        else:
+            artifact["status"] = "INCOMPLETE"
 
     if cfg.write:
         write_artifact(artifact, cfg.out)
@@ -2245,16 +2422,22 @@ def build_parser() -> argparse.ArgumentParser:
         "allowed with the locked fp16-amp profile)",
     )
 
-    substrate = parser.add_argument_group("locked substrate (only the locked value is accepted)")
+    substrate = parser.add_argument_group("locked substrate (only the preset's locked value is accepted)")
+    substrate.add_argument("--preset", choices=PRESET_CHOICES, default="window",
+                           help="substrate preset (default: window; bake-off: tmt0-50m, hybrid-49m)")
     substrate.add_argument("--arm", choices=BAKEOFF_ARMS, default=None,
-                           help="locked: window")
+                           help="locked by --preset (window for default preset)")
     substrate.add_argument("--precision", choices=pretrain.PRECISIONS, default=None,
-                           help="locked: fp16-amp")
+                           help="locked: fp16-amp (fp32 only with --max-steps smoke)")
 
     budget = parser.add_argument_group("budget and batching")
     budget.add_argument("--tokens", type=int, default=None, help="token budget")
     budget.add_argument("--steps", type=int, default=None,
                         help="optimizer steps (converted to tokens; not with --tokens)")
+    budget.add_argument("--stop-at-step", type=int, default=None,
+                        help="stop cleanly at this step without altering the 500M prereg recipe")
+    budget.add_argument("--max-steps", type=int, default=None,
+                        help="smoke-only step cap (enables fp32 for CPU/MX150 smokes)")
     budget.add_argument("--batch-size", type=int, default=None, help="micro-batch")
     budget.add_argument("--grad-accum", type=int, default=None,
                         help="gradient accumulation; batch x accum x seq_len must stay 8192")
@@ -2312,6 +2495,8 @@ def build_parser() -> argparse.ArgumentParser:
                           metavar="NAME=PATH", help="probe set override (repeatable)")
     io_group.add_argument("--no-eval-overlap-guard", action="store_true",
                           help="skip the probe-vs-corpus overlap guard (not recommended)")
+    io_group.add_argument("--prune-hub", action="store_true",
+                          help="when --sync is off, also remove local hub blobs for pruned intermediates")
     io_group.add_argument("--no-write", action="store_true", help="do not write the artefact")
     return parser
 
@@ -2330,7 +2515,17 @@ def _probe_sets_arg(raw: list[str] | None, parser: argparse.ArgumentParser):
 
 def config_from_args(args, parser: argparse.ArgumentParser) -> Phase3Config:
     """Build the Phase3Config from parsed arguments (validation included)."""
-    overrides: dict[str, Any] = {}
+    preset_name = getattr(args, "preset", "window") or "window"
+    if preset_name not in PRESETS:
+        parser.error(f"unknown preset {preset_name!r}")
+    preset_spec = PRESETS[preset_name]
+    overrides: dict[str, Any] = {
+        "preset": preset_name,
+        **preset_spec["substrate"],
+        "delta_kernel": preset_spec["delta_kernel"],
+        "out": preset_spec["out"],
+        "run_dir": preset_spec["run_dir"],
+    }
     if args.arm is not None:
         overrides["arm"] = args.arm
     if args.precision is not None:
@@ -2346,6 +2541,8 @@ def config_from_args(args, parser: argparse.ArgumentParser) -> Phase3Config:
     if args.steps is not None:
         overrides["tokens"] = args.steps * EFFECTIVE_BATCH_TOKENS
     for name, value in (
+        ("stop_at_step", args.stop_at_step),
+        ("max_steps", args.max_steps),
         ("promote_every", args.promote_every),
         ("early_step", args.early_step),
         ("milestone_tokens", args.milestone_tokens),
@@ -2375,6 +2572,7 @@ def config_from_args(args, parser: argparse.ArgumentParser) -> Phase3Config:
     overrides["eval_probes"] = bool(args.eval_probes)
     overrides["eval_overlap_guard"] = not args.no_eval_overlap_guard
     overrides["torch_compile"] = bool(args.compile)
+    overrides["prune_hub"] = bool(getattr(args, "prune_hub", False))
     probe_sets = _probe_sets_arg(args.eval_probe, parser)
     if probe_sets is not None:
         overrides["probe_sets"] = probe_sets
@@ -2485,7 +2683,7 @@ def main(argv=None) -> int:
         print(json.dumps(_jsonable(artifact), indent=2, sort_keys=True))
     if cfg.write:
         print(f"\nwrote {cfg.out}")
-    return 0 if artifact["status"] in ("COMPLETED", "STOPPED_WALL_CLOCK") else 2
+    return 0 if artifact["status"] in ("COMPLETED", "STOPPED_WALL_CLOCK", "STOPPED_AT_STEP") else 2
 
 
 if __name__ == "__main__":
