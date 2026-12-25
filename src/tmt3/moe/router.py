@@ -46,7 +46,7 @@ from typing import Any
 from tmt3.train import pretrain
 
 #: Routing modes.
-ROUTER_MODES = ("learned", "oracle", "proto")
+ROUTER_MODES = ("learned", "oracle", "proto", "cosine")
 
 #: Centroid-bank update rules for the ``proto`` router.
 PROTO_UPDATE_RULES = ("ema", "frozen", "running_mean")
@@ -89,6 +89,11 @@ class RouterConfig:
     claim_block_mode: str = "consecutive"
     lock_after_updates: int = 0
     lock_at_stage_end: bool = False
+    # -- cosine-linear routing (Phase 3.5 upcycling; ignored by others) ----
+    cosine_scale: float = 16.0
+    aux_loss_free_balance: bool = False
+    bias_update_rate: float = 0.01
+    balance_bias_clip: float = 2.0
 
     def __post_init__(self) -> None:
         if isinstance(self.n_experts, bool) or not isinstance(self.n_experts, int) or self.n_experts < 1:
@@ -138,6 +143,18 @@ class RouterConfig:
         if int(self.lock_after_updates) < 0:
             raise ValueError(
                 f"lock_after_updates must be >= 0, got {self.lock_after_updates!r}"
+            )
+        if not (math.isfinite(float(self.cosine_scale)) and float(self.cosine_scale) > 0.0):
+            raise ValueError(
+                f"cosine_scale must be positive and finite, got {self.cosine_scale!r}"
+            )
+        if not (float(self.bias_update_rate) >= 0.0):
+            raise ValueError(
+                f"bias_update_rate must be >= 0, got {self.bias_update_rate!r}"
+            )
+        if not (math.isfinite(float(self.balance_bias_clip)) and float(self.balance_bias_clip) > 0.0):
+            raise ValueError(
+                f"balance_bias_clip must be positive and finite, got {self.balance_bias_clip!r}"
             )
 
 
@@ -227,10 +244,12 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
         self.config = config or RouterConfig()
         self.d_model = int(d_model)
         self.is_proto = self.config.mode == "proto"
+        self.is_cosine = self.config.mode == "cosine"
         if self.is_proto:
             # The proto router has no linear projection: its "router" is the
             # unlabeled centroid bank below (buffers, never optimizer state).
             self.proj = None
+            self.cosine_weight = None
             self.register_buffer(
                 "proto_centroids", torch.zeros(self.config.n_experts, self.d_model)
             )
@@ -253,8 +272,29 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
             self._proto_streak = 0
             self._proto_pending: list[Any] = []
             self._proto_recent: list[Any] = []
+        elif self.is_cosine:
+            # Cosine-Linear Router: unit-norm prototype vectors w_k with
+            # learnable directions (param_role="router", wd-exempt per ADR-0011)
+            # and non-grad aux-loss-free bias load balancing.
+            self.proj = None
+            w = torch.empty(self.config.n_experts, self.d_model, dtype=torch.float32)
+            if self.config.n_experts <= self.d_model:
+                # Orthonormal rows maximize initial angular separation.
+                torch.nn.init.orthogonal_(w)
+            else:
+                torch.nn.init.normal_(w, mean=0.0, std=1.0)
+            w = torch.nn.functional.normalize(w, dim=-1)
+            self.cosine_weight = torch.nn.Parameter(w)
+            self.cosine_weight.param_role = "router"
+            self.register_buffer(
+                "cosine_bias", torch.zeros(self.config.n_experts, dtype=torch.float32)
+            )
+            self._proto_idx = None
         else:
             self.proj = torch.nn.Linear(self.d_model, self.config.n_experts, bias=True)
+            self.proj.weight.param_role = "router"
+            self.proj.bias.param_role = "router"
+            self.cosine_weight = None
             self._proto_idx = None
         self.register_buffer(
             "active_mask",
@@ -576,6 +616,121 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
             warmup_lambda=torch.ones((), dtype=torch.float32, device=pooled.device),
         )
 
+    def normalized_prototypes(self):
+        """Unit-norm prototype vectors ``(K, d_model)`` in FP32 for CL handoff."""
+        torch = _torch()
+        if not self.is_cosine or self.cosine_weight is None:
+            raise RuntimeError("normalized_prototypes() requires mode='cosine'")
+        return torch.nn.functional.normalize(self.cosine_weight.detach().float(), dim=-1)
+
+    def update_balance_bias(self, counts) -> None:
+        """DeepSeek-style aux-loss-free bias update (host-side, no_grad).
+
+        Nudges each active expert's non-grad selection bias up when its load
+        is below uniform and down when above uniform; zero-centered and clipped
+        in place so buffer ``data_ptr`` never changes.
+        """
+        torch = _torch()
+        if not self.is_cosine or not self.config.aux_loss_free_balance:
+            return
+        rate = float(self.config.bias_update_rate)
+        if rate <= 0.0:
+            return
+        clip = float(self.config.balance_bias_clip)
+        with torch.no_grad():
+            c = torch.as_tensor(
+                counts, dtype=torch.float32, device=self.cosine_bias.device
+            ).reshape(-1)
+            mask = self.active_mask.to(dtype=torch.float32)
+            n_active = mask.sum().clamp_min(1.0)
+            total = (c * mask).sum()
+            if float(total.item()) <= 0.0:
+                return
+            target = total / n_active
+            err = ((target - c) / target.clamp_min(1.0)).clamp(-1.0, 1.0)
+            updated = (self.cosine_bias + rate * err * mask).clamp(-clip, clip)
+            mean_active = (updated * mask).sum() / n_active
+            updated = (updated - mean_active) * mask
+            self.cosine_bias.copy_(updated)
+
+    def _route_cosine(self, pooled, *, labels=None, step=0) -> RouterOutput:
+        """Static-shape, FP32 cosine-linear routing with STE top-k weights.
+
+        Forward applies exact unit-weight routing for top-1 (matching hard
+        ``proto`` routing at Phase 4b CL handoff with zero scale mismatch),
+        while the straight-through term ``raw_w - raw_w.detach()`` lets LM loss
+        gradients flow directly into the prototype directions ``w_k``.
+        """
+        torch = _torch()
+        h = torch.nn.functional.normalize(pooled.float(), dim=-1)
+        w = torch.nn.functional.normalize(self.cosine_weight.float(), dim=-1)
+        cos_sim = h @ w.T
+        logits = float(self.config.cosine_scale) * cos_sim
+        mask = self.active_mask
+        neg_inf = float("-inf")
+        logits_masked = logits.masked_fill(~mask, neg_inf)
+        probs = torch.softmax(logits_masked, dim=-1)
+
+        lam = self._warmup_lambda(step)
+        if int(self.config.warmup_steps) > 0:
+            batch = int(pooled.shape[0])
+            positions = torch.arange(batch, device=probs.device)
+            step_long = torch.as_tensor(step, device=probs.device).to(torch.long)
+            expert_count = int(probs.shape[-1])
+            rr = (positions + step_long) % expert_count
+            rr = torch.where(mask[rr], rr, torch.zeros_like(rr))
+            warm = torch.nn.functional.one_hot(rr, expert_count).to(probs.dtype)
+            probs = (1.0 - lam) * warm + lam * probs
+
+        if labels is not None:
+            labels = labels.to(device=probs.device, dtype=torch.long)
+            if int(labels.numel()) != int(probs.shape[0]):
+                labels = None
+
+        if self.config.aux_loss_free_balance and labels is None:
+            sel_logits = (logits + self.cosine_bias).masked_fill(~mask, neg_inf)
+            sel_scores = torch.softmax(sel_logits, dim=-1)
+        else:
+            sel_scores = probs
+
+        if labels is not None:
+            valid = labels >= 0
+            onehot = torch.nn.functional.one_hot(
+                labels.clamp_min(0), int(probs.shape[-1])
+            ).to(probs.dtype)
+            sel_scores = torch.where(valid[:, None], onehot, sel_scores)
+            probs = torch.where(valid[:, None], onehot, probs)
+
+        top_idx, _ = topk_deterministic(sel_scores, int(self.config.top_k))
+        raw_w = probs.gather(-1, top_idx)
+        norm_w = raw_w / raw_w.sum(dim=-1, keepdim=True).clamp_min(
+            torch.finfo(raw_w.dtype).tiny
+        )
+        # Straight-through estimator: exact normalized hard weight in forward,
+        # live softmax gradient in backward so LM loss trains w_k directly.
+        top_weights = norm_w + (raw_w - raw_w.detach())
+
+        if self.config.aux_loss_free_balance:
+            aux = None
+        else:
+            aux = switch_aux_loss(probs, top_idx, float(self.config.aux_alpha))
+
+        top_weights, dropped, capacity = capacity_mask(
+            probs,
+            top_idx,
+            top_weights,
+            None if self.config.capacity_factor is None else float(self.config.capacity_factor),
+        )
+        return RouterOutput(
+            probs=probs,
+            top_idx=top_idx,
+            top_weights=top_weights,
+            aux_loss=aux,
+            capacity=capacity,
+            dropped_fraction=dropped,
+            warmup_lambda=lam,
+        )
+
     def route(self, pooled, *, labels=None, step=0) -> RouterOutput:
         """Route a batch of pooled document vectors.
 
@@ -586,6 +741,8 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
         torch = _torch()
         if self.is_proto:
             return self._route_proto(pooled)
+        if self.is_cosine:
+            return self._route_cosine(pooled, labels=labels, step=step)
 
         logits = self.proj(pooled)
         mask = self.active_mask

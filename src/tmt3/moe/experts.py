@@ -93,6 +93,16 @@ class ExpertConfig:
     expert_alphas: tuple[float, ...] | None = None
     #: Bound on the frozen-base key cache (one pooled key per unique window).
     key_cache_max: int = 65_536
+    # -- split-trunk / Phase 3.5 upcycling (0 / False = legacy Phase 4b) ---
+    split_layer: int = 0
+    use_shared_expert: bool = False
+    shared_rank: int | None = None
+    shared_alpha: float | None = None
+    adapter_dropout: float = 0.0
+    cosine_scale: float = 16.0
+    aux_loss_free_balance: bool = False
+    bias_update_rate: float = 0.01
+    balance_bias_clip: float = 2.0
 
     def __post_init__(self) -> None:
         if isinstance(self.n_experts, bool) or not isinstance(self.n_experts, int) or self.n_experts < 1:
@@ -137,6 +147,20 @@ class ExpertConfig:
             raise ValueError(
                 f"key_cache_max must be a positive int, got {self.key_cache_max!r}"
             )
+        if isinstance(self.split_layer, bool) or int(self.split_layer) < 0:
+            raise ValueError(
+                f"split_layer must be a non-negative int, got {self.split_layer!r}"
+            )
+        if not (0.0 <= float(self.adapter_dropout) < 1.0):
+            raise ValueError(
+                f"adapter_dropout must be in [0, 1), got {self.adapter_dropout!r}"
+            )
+        if self.shared_rank is not None and (
+            isinstance(self.shared_rank, bool) or int(self.shared_rank) < 1
+        ):
+            raise ValueError(f"shared_rank must be a positive int, got {self.shared_rank!r}")
+        if self.shared_alpha is not None and not (float(self.shared_alpha) > 0.0):
+            raise ValueError(f"shared_alpha must be positive, got {self.shared_alpha!r}")
 
     @property
     def resolved_ranks(self) -> tuple[int, ...]:
@@ -177,6 +201,10 @@ class ExpertConfig:
             claim_block_mode=str(self.claim_block_mode),
             lock_after_updates=int(self.lock_after_updates),
             lock_at_stage_end=bool(self.lock_at_stage_end),
+            cosine_scale=float(self.cosine_scale),
+            aux_loss_free_balance=bool(self.aux_loss_free_balance),
+            bias_update_rate=float(self.bias_update_rate),
+            balance_bias_clip=float(self.balance_bias_clip),
         )
 
 
@@ -466,10 +494,16 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         self.config = config or ExpertConfig()
         self.d_model, self.d_ff = lora_mod._block_shapes(model)
         self.n_experts = int(self.config.allocated_experts)
+        self.split_layer = int(self.config.split_layer)
+        total_layers = len(model.blocks)
+        if not 0 <= self.split_layer < total_layers:
+            raise ValueError(
+                f"split_layer {self.split_layer} outside [0, {total_layers})"
+            )
         ranks = self.config.resolved_ranks
         alphas = self.config.resolved_alphas
         blocks = []
-        for index in range(len(model.blocks)):
+        for index in range(self.split_layer, total_layers):
             if len(set(ranks)) == 1:
                 blocks.append(
                     _BlockExperts(
@@ -494,6 +528,34 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                     )
                 )
         self.blocks = torch.nn.ModuleList(blocks)
+        self.use_shared_expert = bool(self.config.use_shared_expert)
+        if self.use_shared_expert:
+            self.shared_rank = int(
+                self.config.shared_rank if self.config.shared_rank is not None else self.config.rank
+            )
+            self.shared_alpha = float(
+                self.config.shared_alpha if self.config.shared_alpha is not None else self.config.alpha
+            )
+            self.shared_scale = self.shared_alpha / float(self.shared_rank)
+            self.shared_blocks = torch.nn.ModuleList(
+                [
+                    _BlockExperts(
+                        self.d_model,
+                        self.d_ff,
+                        1,
+                        self.shared_rank,
+                        self.config.targets,
+                        seed=int(self.config.seed) + 7919 + index,
+                    )
+                    for index in range(self.split_layer, total_layers)
+                ]
+            )
+        else:
+            self.shared_rank = 0
+            self.shared_alpha = 0.0
+            self.shared_scale = 0.0
+            self.shared_blocks = None
+        self._shared_folded = False
         self.router = router_mod.MoERouter(self.d_model, self.config.router_config())
         self.router.active_mask.copy_(torch.arange(self.n_experts) < int(self.config.n_experts))
         # -- routing state (buffers so compiled runs see stable objects) ----
@@ -505,6 +567,12 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             persistent=False,
         )
         self.register_buffer("_step", torch.zeros((), dtype=torch.float32), persistent=False)
+        # Host-controlled routed-delta gate (0.0 drops routed delta for
+        # adapter dropout while keeping base + e_shared active; static buffer
+        # so torch.compile sees zero graph breaks or recompiles).
+        self.register_buffer("_routed_keep", torch.ones((), dtype=torch.float32), persistent=False)
+        self.register_buffer("_shared_idx", torch.zeros((1, 1), dtype=torch.long), persistent=False)
+        self.register_buffer("_shared_w", torch.ones((1, 1), dtype=torch.float32), persistent=False)
         self._labels: Any = None
         self._label_policy: int | None = None
         self._top_idx: Any = None
@@ -553,8 +621,121 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
     def router_parameters(self) -> list[Any]:
         return [p for p in self.router.parameters()]
 
+    def shared_expert_parameters(self) -> list[Any]:
+        if self.shared_blocks is None:
+            return []
+        return [
+            p for name, p in self.named_parameters() if name.startswith("shared_blocks.")
+        ]
+
+    def shared_expert_parameter_count(self) -> int:
+        return int(sum(p.numel() for p in self.shared_expert_parameters()))
+
     def expert_parameter_count(self) -> int:
         return int(sum(p.numel() for p in self.expert_parameters()))
+
+    def set_routed_keep(self, keep: bool | float) -> None:
+        """Set the static routed-delta keep scalar (0.0 = adapter dropout)."""
+        with _torch().no_grad():
+            self._routed_keep.fill_(float(keep))
+
+    def export_shared_state(self) -> dict[str, Any]:
+        """Export the always-on shared expert ``e_shared`` tensors."""
+        if self.shared_blocks is None:
+            return {}
+        torch = _torch()
+        with torch.no_grad():
+            return {
+                name: param.detach().clone()
+                for name, param in self.shared_blocks.named_parameters()
+            }
+
+    def load_shared_state_(self, state_dict: Mapping[str, Any]) -> None:
+        """Load ``e_shared`` tensors in place (data_ptr stable)."""
+        if self.shared_blocks is None:
+            raise ValueError("stack has no shared expert (use_shared_expert=False)")
+        named = dict(self.shared_blocks.named_parameters())
+        missing = sorted(set(named) - set(state_dict))
+        unknown = sorted(set(state_dict) - set(named))
+        if missing or unknown:
+            raise ValueError(
+                f"shared expert state mismatch: missing {missing[:5]}, unknown {unknown[:5]}"
+            )
+        with _torch().no_grad():
+            for name, param in named.items():
+                tensor = state_dict[name]
+                if not isinstance(tensor, _torch().Tensor):
+                    tensor = _torch().as_tensor(tensor)
+                if tuple(tensor.shape) != tuple(param.shape):
+                    raise ValueError(
+                        f"shared tensor {name!r}: shape {tuple(tensor.shape)} != {tuple(param.shape)}"
+                    )
+                param.data.copy_(tensor.to(dtype=param.dtype, device=param.device))
+
+    def fold_shared_into_base_(self, model) -> dict[str, Any]:
+        """Algebraically fold ``e_shared`` into ``model`` weights in FP32.
+
+        After folding, ``model`` carries ``W' = W + scale * B @ A`` on every
+        upper layer ``split_layer..L-1``, and ``e_shared``'s ``B`` matrices are
+        zeroed so double-counting cannot occur.  Returns a summary dict
+        including ``core_version_hash``.
+        """
+        torch = _torch()
+        if self.shared_blocks is None or self._shared_folded:
+            return {
+                "folded": False,
+                "reason": "no_shared_expert" if self.shared_blocks is None else "already_folded",
+                "core_version_hash": compute_core_version_hash(model),
+            }
+        scale = float(self.shared_scale)
+        layers_folded: list[int] = []
+        max_delta = 0.0
+        with torch.no_grad():
+            for offset, model_index in enumerate(
+                range(self.split_layer, len(model.blocks))
+            ):
+                sblock = self.shared_blocks[offset]
+                block = model.blocks[model_index].block
+                mlp = model.mlps[model_index]
+                d = int(block.qkv.out_features) // 3
+                for target, slice_idx in (("qkv_q", 0), ("qkv_k", 1), ("qkv_v", 2)):
+                    if target not in sblock.targets:
+                        continue
+                    a = getattr(sblock, f"{target}_A")[0].float()
+                    b = getattr(sblock, f"{target}_B")[0].float()
+                    delta = (b @ a) * scale
+                    w = block.qkv.weight.data
+                    w[slice_idx * d : (slice_idx + 1) * d] = (
+                        w[slice_idx * d : (slice_idx + 1) * d].float() + delta
+                    ).to(w.dtype)
+                    max_delta = max(max_delta, float(delta.abs().max().item()))
+                    getattr(sblock, f"{target}_B").zero_()
+                for target, module in (
+                    ("o", block.o),
+                    ("gate", mlp.gate),
+                    ("up", mlp.up),
+                    ("down", mlp.down),
+                ):
+                    if target not in sblock.targets:
+                        continue
+                    a = getattr(sblock, f"{target}_A")[0].float()
+                    b = getattr(sblock, f"{target}_B")[0].float()
+                    delta = (b @ a) * scale
+                    w = module.weight.data
+                    w.copy_((w.float() + delta).to(w.dtype))
+                    max_delta = max(max_delta, float(delta.abs().max().item()))
+                    getattr(sblock, f"{target}_B").zero_()
+                layers_folded.append(int(model_index))
+        self._shared_folded = True
+        self._key_cache.clear()
+        self._early_exit_parity.clear()
+        return {
+            "folded": True,
+            "layers_folded": layers_folded,
+            "scale": scale,
+            "max_abs_weight_delta": max_delta,
+            "core_version_hash": compute_core_version_hash(model),
+        }
 
     def active_expert_parameter_count(self) -> int:
         totals = [0] * self.n_experts
@@ -1132,52 +1313,92 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             pooled = output.mean(dim=1) if output.dim() == 3 else output
             self._route(pooled)
 
-        hooks.append(model.frontend.embedding.register_forward_hook(embed_hook))
+        def split_pre_hook(module, inputs):
+            if not self._adapters_enabled:
+                return None
+            hidden = inputs[0]
+            pooled = hidden.mean(dim=1) if hidden.dim() == 3 else hidden
+            self._route(pooled)
+
+        if self.split_layer > 0:
+            hooks.append(
+                model.norms[self.split_layer].register_forward_pre_hook(split_pre_hook)
+            )
+        else:
+            hooks.append(model.frontend.embedding.register_forward_hook(embed_hook))
+
+        use_keep_gate = bool(
+            self.split_layer > 0
+            or self.shared_blocks is not None
+            or float(self.config.adapter_dropout) > 0.0
+        )
 
         # Hooks close over their block's LoRA tensors directly instead of a
         # per-block Python int default/argument.  Dynamo value-specializes
         # int defaults (``__kwdefaults__['_index'] == 0``) and recompiled once
         # per block after a graph break; tensors only get metadata guards, so
         # one compiled graph covers all blocks.
-        def delta_hook(a, b):
+        def _shared_linear_delta(x, sa, sb, sscale: float):
+            xa = torch.nn.functional.linear(x.to(sa.dtype), sa[0])
+            return torch.nn.functional.linear(xa, sb[0]) * float(sscale)
+
+        def delta_hook(a, b, sa=None, sb=None):
+            sscale = float(self.shared_scale)
+
             def hook(module, inputs, output):
                 if not self._adapters_enabled:
                     return None
+                x = inputs[0]
                 delta = gathered_delta(
-                    inputs[0],
+                    x,
                     a,
                     b,
                     self._top_idx,
                     self._top_weights,
                     self.config.scale,
                 )
+                if use_keep_gate:
+                    delta = delta * self._routed_keep.to(delta.dtype)
+                if sa is not None and sb is not None:
+                    sd = _shared_linear_delta(x, sa, sb, sscale)
+                    delta = delta + sd.to(delta.dtype)
                 if delta.dtype != output.dtype:
                     delta = delta.to(output.dtype)
                 return output + delta
 
             return hook
 
-        def qkv_delta_hook(qa, qb, ka, kb, va, vb):
+        def qkv_delta_hook(qa, qb, ka, kb, va, vb, sqa=None, sqb=None, ska=None, skb=None, sva=None, svb=None):
+            sscale = float(self.shared_scale)
+
             def hook(module, inputs, output):
                 if not self._adapters_enabled:
                     return None
                 x = inputs[0]
                 d = module.out_features // 3
                 parts = []
-                for a, b, offset in ((qa, qb, 0), (ka, kb, 1), (va, vb, 2)):
+                for a, b, sa, sb, offset in (
+                    (qa, qb, sqa, sqb, 0),
+                    (ka, kb, ska, skb, 1),
+                    (va, vb, sva, svb, 2),
+                ):
                     if a is None:
                         parts.append(None)
                     else:
-                        parts.append(
-                            gathered_delta(
-                                x,
-                                a,
-                                b,
-                                self._top_idx,
-                                self._top_weights,
-                                self.config.scale,
-                            )
+                        part = gathered_delta(
+                            x,
+                            a,
+                            b,
+                            self._top_idx,
+                            self._top_weights,
+                            self.config.scale,
                         )
+                        if use_keep_gate:
+                            part = part * self._routed_keep.to(part.dtype)
+                        if sa is not None and sb is not None:
+                            sd = _shared_linear_delta(x, sa, sb, sscale)
+                            part = part + sd.to(part.dtype)
+                        parts.append(part)
                 delta_dtype = None
                 for part in parts:
                     if part is not None:
@@ -1254,11 +1475,12 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             return hook
 
         targets = set(self.config.targets)
-        for index in range(len(model.blocks)):
+        for offset, index in enumerate(range(self.split_layer, len(model.blocks))):
             holder = model.blocks[index]
             block = holder.block
             mlp = model.mlps[index]
-            expert_block = self.blocks[index]
+            expert_block = self.blocks[offset]
+            shared_block = self.shared_blocks[offset] if self.shared_blocks is not None else None
             if isinstance(expert_block, _MixedRankBlockExperts):
                 if any(t in targets for t in ("qkv_q", "qkv_k", "qkv_v")):
                     hooks.append(
@@ -1293,12 +1515,26 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                     )
                     for target in ("qkv_q", "qkv_k", "qkv_v")
                 }
+                spairs = {
+                    target: (
+                        (
+                            getattr(shared_block, f"{target}_A"),
+                            getattr(shared_block, f"{target}_B"),
+                        )
+                        if (shared_block is not None and target in targets)
+                        else (None, None)
+                    )
+                    for target in ("qkv_q", "qkv_k", "qkv_v")
+                }
                 qa, qb = pairs["qkv_q"]
                 ka, kb = pairs["qkv_k"]
                 va, vb = pairs["qkv_v"]
+                sqa, sqb = spairs["qkv_q"]
+                ska, skb = spairs["qkv_k"]
+                sva, svb = spairs["qkv_v"]
                 hooks.append(
                     block.qkv.register_forward_hook(
-                        qkv_delta_hook(qa, qb, ka, kb, va, vb)
+                        qkv_delta_hook(qa, qb, ka, kb, va, vb, sqa, sqb, ska, skb, sva, svb)
                     )
                 )
             if "o" in targets:
@@ -1307,6 +1543,8 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                         delta_hook(
                             getattr(expert_block, "o_A"),
                             getattr(expert_block, "o_B"),
+                            getattr(shared_block, "o_A") if shared_block is not None else None,
+                            getattr(shared_block, "o_B") if shared_block is not None else None,
                         )
                     )
                 )
@@ -1318,6 +1556,8 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                         delta_hook(
                             getattr(expert_block, f"{name}_A"),
                             getattr(expert_block, f"{name}_B"),
+                            getattr(shared_block, f"{name}_A") if shared_block is not None else None,
+                            getattr(shared_block, f"{name}_B") if shared_block is not None else None,
                         )
                     )
                 )
@@ -1370,12 +1610,16 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             {int(value) for value in self._top_idx.detach().reshape(-1).tolist()}
         )
 
-    def protect_unselected(self, optimizer=None, *, selected=None) -> None:
-        """Snapshot unselected expert slices (weights + AdamW moments).
+    def protect_unselected(
+        self, optimizer=None, *, selected=None, locked=None
+    ) -> None:
+        """Snapshot unselected (and optionally locked) expert slices (weights + AdamW moments).
 
         ``selected`` defaults to the last routing decision; a multi-microbatch
-        step passes the union over its microbatches.  In slot mode the
-        protection is by physical slot, not expert id.
+        step passes the union over its microbatches.  Any expert id in
+        ``locked`` is always protected even if routed to during a step (e.g.
+        permanently frozen pretrain experts during Phase 4b CL).  In slot mode
+        the protection is by physical slot, not expert id.
         """
         torch = _torch()
         if selected is None:
@@ -1384,6 +1628,8 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             else:
                 selected = set(self.selected_experts())
         selected = set(int(v) for v in selected)
+        if locked:
+            selected -= {int(v) for v in locked}
         backups: list[tuple[Any, list[int], Any, Any, Any]] = []
         for block in self.blocks:
             for param, keep in block.unselected_slices(selected):
@@ -1638,11 +1884,25 @@ def moe_parameters(model) -> list[Any]:
     return [p for p in stack.parameters() if p.requires_grad]
 
 
+def compute_core_version_hash(model) -> str:
+    """Deterministic SHA-256 of the base model weights (excluding moe/lora)."""
+    digest = hashlib.sha256()
+    for name, param in sorted(model.named_parameters(), key=lambda kv: kv[0]):
+        if name.startswith("moe.") or name.startswith("lora."):
+            continue
+        digest.update(name.encode("utf-8"))
+        arr = param.detach().to(device="cpu", dtype=_torch().float32).contiguous().numpy()
+        digest.update(str(arr.shape).encode("utf-8"))
+        digest.update(arr.tobytes())
+    return digest.hexdigest()
+
+
 __all__ = [
     "ExpertConfig",
     "ExpertStack",
     "SlotManager",
     "attach_adapter_moe",
+    "compute_core_version_hash",
     "gathered_delta",
     "moe_parameters",
 ]

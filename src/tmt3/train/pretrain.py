@@ -792,6 +792,7 @@ if torch is not None:
                 x.is_cuda
                 and x.dtype == torch.float32
                 and not torch.is_autocast_enabled()
+                and not getattr(getattr(self, "moe", None), "split_layer", 0)
                 and len(self.blocks) > 0
                 and torch.is_grad_enabled()
                 and (
