@@ -267,6 +267,10 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
             self.register_buffer(
                 "proto_probation", torch.zeros(self.config.n_experts, dtype=torch.long)
             )
+            # Optional global centering mean (default zeros = exact no-op for legacy Phase 4b).
+            self.register_buffer(
+                "proto_mean", torch.zeros(self.d_model, dtype=torch.float32)
+            )
             self._proto_idx = None
             self.proto_claim_log: list[dict[str, Any]] = []
             self._proto_streak = 0
@@ -319,9 +323,32 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
         return (value / float(warmup)).clamp(0.0, 1.0)
 
     # -- proto centroid bank (host-side, in-place) -------------------------
+    def set_proto_mean(self, mean) -> None:
+        """Set the global centering vector ``mu`` in place (``data_ptr`` stable)."""
+        if not self.is_proto:
+            raise ValueError("set_proto_mean() requires mode='proto'")
+        torch = _torch()
+        tensor = torch.as_tensor(
+            mean, dtype=torch.float32, device=self.proto_mean.device
+        )
+        if tensor.ndim != 1 or int(tensor.shape[0]) != int(self.d_model):
+            raise ValueError(
+                f"proto_mean must have shape ({self.d_model},), got {tuple(tensor.shape)}"
+            )
+        if not bool(torch.isfinite(tensor).all().item()):
+            raise ValueError("proto_mean must contain only finite values")
+        ptr = int(self.proto_mean.data_ptr())
+        with torch.no_grad():
+            self.proto_mean.copy_(tensor)
+        if int(self.proto_mean.data_ptr()) != ptr:
+            raise RuntimeError("proto_mean in-place copy changed data_ptr")
+
     def _normalize(self, keys):
         torch = _torch()
-        return torch.nn.functional.normalize(keys.float(), dim=-1)
+        x = keys.float()
+        if hasattr(self, "proto_mean") and self.proto_mean is not None:
+            x = x - self.proto_mean.to(device=x.device, dtype=x.dtype)
+        return torch.nn.functional.normalize(x, dim=-1)
 
     def _maybe_lock(self, slot: int) -> None:
         limit = int(self.config.lock_after_updates)
@@ -539,7 +566,7 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
         self._proto_pending.clear()
         self._proto_recent.clear()
 
-    def reset_proto(self) -> None:
+    def reset_proto(self, *, reset_mean: bool = False) -> None:
         torch = _torch()
         with torch.no_grad():
             self.proto_centroids.zero_()
@@ -547,6 +574,8 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
             self.proto_filled.fill_(False)
             self.proto_locked.fill_(False)
             self.proto_probation.zero_()
+            if reset_mean and hasattr(self, "proto_mean"):
+                self.proto_mean.zero_()
         self._proto_idx = None
         self.proto_claim_log = []
         self._proto_streak = 0
@@ -572,6 +601,8 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
             "lock_at_stage_end": bool(self.config.lock_at_stage_end),
             "active_slots": int(self.active_mask.sum().item()),
             "filled_slots": int(occupied.sum().item()),
+            "proto_mean_norm": float(self.proto_mean.norm().item()),
+            "centered": bool(self.proto_mean.abs().max().item() > 0),
             "counts": [int(v) for v in self.proto_counts.tolist()],
             "filled_mask": [bool(v) for v in self.proto_filled.tolist()],
             "locked_mask": locked_mask,

@@ -58,6 +58,7 @@ for _entry in (REPO_ROOT / "src", TOOLS_DIR):
     if str(_entry) not in sys.path:
         sys.path.insert(0, str(_entry))
 
+import calibrate_phase35_l6_router as p35_calib  # noqa: E402
 import run_phase4_cl as phase4a  # noqa: E402
 import run_phase4b_moe as phase4b  # noqa: E402
 from tmt3 import checkpoint_hub as hub  # noqa: E402
@@ -531,9 +532,35 @@ def _assert_fp32_params(optimizer) -> None:
         )
 
 
+def _phase35_data_identity(data_dir: Path, files: Sequence[str] = DEFAULT_UPCYCLE_FILES) -> dict[str, dict[str, Any]]:
+    """Deterministic file identity (bytes + sha256) for the 5 Phase 3.5 corpus files."""
+    out: dict[str, dict[str, Any]] = {}
+    root = Path(data_dir)
+    for fname in files:
+        path = root / fname
+        p35_calib._assert_not_eval_path(path)
+        if not path.is_file():
+            raise FileNotFoundError(f"missing Phase 3.5 corpus file: {path}")
+        raw = path.read_bytes()
+        out[fname] = {
+            "bytes": int(len(raw)),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+    return out
+
+
 def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None) -> dict[str, Any]:
     substrate = cl_train.TINY_SUBSTRATE if args.tiny_model else cl_train.BASE_SUBSTRATE
-    return {
+    centered_l6 = bool(getattr(args, "centered_l6_proto", False))
+    if args.tiny_model:
+        base_sha = "tiny-fresh-init"
+    elif centered_l6 and args.base_checkpoint and Path(args.base_checkpoint).is_file():
+        base_sha = _sha256_file(Path(args.base_checkpoint))
+    elif args.base_checkpoint and str(args.base_checkpoint) not in cl_upload.BASE_ALIASES:
+        base_sha = str(args.base_checkpoint)
+    else:
+        base_sha = cl_upload.BASE_SHA256
+    payload: dict[str, Any] = {
         "schema": PREREG_SCHEMA,
         "mode": mode,
         "cl_arm": args.cl_arm if mode == "cl_eval" else None,
@@ -559,11 +586,15 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
         "precision": str(args.precision),
         "compile": bool(args.compile),
         "seed": int(args.seed),
-        "base_checkpoint_sha256": (
-            "tiny-fresh-init" if args.tiny_model else cl_upload.BASE_SHA256
-        ),
+        "base_checkpoint_sha256": base_sha,
         "data_identity": data_identity or {},
     }
+    if centered_l6:
+        payload["centered_l6_proto"] = True
+        payload["centroid_windows_per_file"] = int(args.centroid_windows_per_file)
+        payload["centroid_seed"] = int(args.centroid_seed)
+        payload["phase35_data_identity"] = _phase35_data_identity(Path(args.data_dir))
+    return payload
 
 
 def _build_base_model(args, device, *, verify_sha: bool = True):
@@ -586,21 +617,110 @@ def _build_base_model(args, device, *, verify_sha: bool = True):
             "source": "tiny_fresh_init",
         }
     else:
-        if not args.base_checkpoint:
-            raise ValueError("--base-checkpoint is required unless --tiny-model is set")
-        expected = (
-            cl_upload.BASE_SHA256
-            if verify_sha and not args.tiny_model and args.mode in ("upcycle", "cpt")
-            else None
-        )
+        base_ref = args.base_checkpoint
+        if base_ref is None:
+            if args.tiny_model:
+                raise ValueError("--base-checkpoint is required unless --tiny-model is set")
+            base_ref = cl_upload.BASE_TAG
+        if Path(str(base_ref)).is_file():
+            resolved_path = str(base_ref)
+            expected = (
+                cl_upload.BASE_SHA256
+                if verify_sha and not args.tiny_model and args.mode in ("upcycle", "cpt")
+                else None
+            )
+            resolve_source = "local_path"
+        else:
+            pinned_ref = str(base_ref) in cl_upload.BASE_ALIASES
+            expected_resolve = (
+                cl_upload.BASE_SHA256
+                if (verify_sha or args.mode == "cl_eval") and pinned_ref and not args.tiny_model
+                else None
+            )
+            resolved = cl_upload.resolve_base_checkpoint(
+                str(base_ref),
+                dest_dir=Path(args.out_dir) / "base",
+                expected_sha256=expected_resolve,
+            )
+            resolved_path = str(resolved["path"])
+            expected = expected_resolve
+            resolve_source = str(resolved.get("source", "hub"))
         base_info = cl_train.load_base_weights(
             model,
-            args.base_checkpoint,
+            resolved_path,
             expected_sha256=expected,
-            verify_sha=verify_sha,
+            verify_sha=verify_sha if expected is not None else False,
         )
+        base_info["resolve_source"] = resolve_source
+        base_info["requested_ref"] = None if args.base_checkpoint is None else str(args.base_checkpoint)
     model.to(device)
     return model, substrate, base_info
+
+
+def _record_proto_eval_routing(
+    stack,
+    model,
+    corpus: cl_data.Phase4aCorpus,
+    p4b_cfg: phase4b.Phase4bConfig,
+    device,
+    *,
+    layer: int,
+    seq_len: int,
+    max_windows: int = 16,
+) -> dict[str, Any]:
+    """Read-only per-eval-set slot routing histograms (never updates proto bank)."""
+    torch = pretrain.torch
+    if not getattr(stack.router, "is_proto", False):
+        return {}
+    was_training = bool(model.training)
+    prev_idx = stack.router._proto_idx
+    model.eval()
+    hist: dict[str, Any] = {}
+
+    sets: list[tuple[str, bytes]] = []
+    for task in TASK_ORDER:
+        sets.append((f"{task}_eval", corpus.task_eval_bytes(task)))
+    sets.append(("fw_retain_eval", corpus.fw_retain_bytes))
+    for set_name, path in (
+        ("probes_eval", p4b_cfg.eval_dir_path),
+        ("probes_eval_shift", p4b_cfg.eval_shift_dir_path),
+    ):
+        if Path(path).exists():
+            blobs = phase4a._load_probe_blobs(Path(path), p4b_cfg.max_eval_bytes)
+            sets.append((set_name, b"".join(blobs.values())))
+    synth_parts = [c.text.encode("utf-8") for c in corpus.synth_eval_cards.values()]
+    if synth_parts:
+        sets.append(("synth_fact_eval", b"\n".join(synth_parts) + b"\n"))
+
+    try:
+        with torch.no_grad():
+            for name, raw_bytes in sets:
+                raw = np.frombuffer(bytes(raw_bytes), dtype=np.uint8)
+                if raw.size == 0:
+                    continue
+                if raw.size >= int(seq_len):
+                    n = min(int(max_windows), max(1, raw.size // int(seq_len)))
+                    chunk = raw[: n * int(seq_len)].reshape(n, int(seq_len))
+                else:
+                    chunk = raw[None, :]
+                ids = torch.from_numpy(chunk.astype(np.int64, copy=False)).to(device)
+                keys = stack.extract_keys(model, ids, layer=int(layer))
+                idx = stack.proto_assign(keys, update=False).reshape(-1).tolist()
+                counts = [0] * int(stack.n_experts)
+                for e in idx:
+                    counts[int(e)] += 1
+                dom = int(np.argmax(counts))
+                hist[name] = {
+                    "counts": counts,
+                    "dominant_slot": dom,
+                    "purity": round(float(counts[dom]) / max(1, len(idx)), 4),
+                    "n_windows": len(idx),
+                }
+    finally:
+        stack.router._proto_idx = prev_idx
+        if was_training:
+            model.train()
+    return hist
 
 
 # ---------------------------------------------------------------------------
@@ -1013,10 +1133,12 @@ def run_upcycle_or_cpt(args) -> dict[str, Any]:
 def run_cl_eval(args) -> dict[str, Any]:
     torch = pretrain.torch
     t_start = time.perf_counter()
-    device = _resolve_device(args.device)
     cl_arm = str(args.cl_arm).upper()
     if cl_arm not in ("B0", "B2_COSINE_PROTO", "B2_PROTO"):
         raise ValueError(f"unsupported --cl-arm {cl_arm!r}; choose B0, B2_COSINE_PROTO, B2_PROTO")
+    centered_l6 = bool(getattr(args, "centered_l6_proto", False))
+    if centered_l6 and cl_arm != "B2_PROTO":
+        raise ValueError("--centered-l6-proto requires --cl-arm B2_PROTO")
 
     corpus = cl_data.load_corpus(Path(args.cl_data_dir), verify_disjoint=True)
     prereg = _prereg_dict(args, mode=f"cl_eval:{cl_arm}", data_identity=corpus.file_identity())
@@ -1028,6 +1150,8 @@ def run_cl_eval(args) -> dict[str, Any]:
             "prereg_hash": prereg_hash,
             "prereg": prereg,
         }
+
+    device = _resolve_device(args.device)
 
     model, substrate, base_info = _build_base_model(args, device, verify_sha=False)
     core_hash = moe_experts.compute_core_version_hash(model)
@@ -1124,6 +1248,40 @@ def run_cl_eval(args) -> dict[str, Any]:
     model.to(device)
     model.train()
 
+    # Optional leak-free centered L6 mean mu_6 computed strictly from Phase 3.5 corpus
+    centered_l6_meta: dict[str, Any] = {"enabled": False}
+    if centered_l6:
+        mean_bundle = p35_calib.compute_phase35_l6_mean(
+            model,
+            Path(args.data_dir),
+            layer=split_layer,
+            n_windows_per_file=int(args.centroid_windows_per_file),
+            seq_len=int(substrate["seq_len"]),
+            seed=int(args.centroid_seed),
+            batch_size=max(1, int(args.batch_size)),
+        )
+        stack.set_proto_mean(mean_bundle["proto_mean"])
+        centered_l6_meta = {
+            "enabled": True,
+            "layer": int(mean_bundle["layer"]),
+            "windows_per_file": int(mean_bundle["n_windows_per_file"]),
+            "seed": int(mean_bundle["seed"]),
+            "proto_mean_norm": float(mean_bundle["proto_mean_norm"]),
+            "proto_mean_sha256": str(mean_bundle["proto_mean_sha256"]),
+            "n_windows_total": int(mean_bundle["n_windows_total"]),
+            "phase35_data_files": mean_bundle["phase35_data_identity"]["files"],
+            "sim_threshold": float(args.sim_threshold),
+        }
+        print(
+            f"[cl_eval] centered_l6_proto enabled: layer={split_layer} "
+            f"windows_per_file={args.centroid_windows_per_file} "
+            f"seed={args.centroid_seed} "
+            f"norm={mean_bundle['proto_mean_norm']:.4f} "
+            f"sha256={mean_bundle['proto_mean_sha256'][:12]}",
+            flush=True,
+        )
+        model.train()
+
     # Build fresh AdamW over trainable LoRA (+ linear router for B0)
     expert_params = [p for p in stack.expert_parameters() if p.requires_grad]
     router_params = [p for p in stack.router_parameters() if p.requires_grad]
@@ -1214,11 +1372,17 @@ def run_cl_eval(args) -> dict[str, Any]:
     if cuda_active:
         torch.cuda.reset_peak_memory_stats()
 
+    is_proto = bool(getattr(stack.router, "is_proto", False))
+    seq_len = int(substrate["seq_len"])
     eval_points: dict[str, Any] = {}
     eval_points["T0"] = phase4b.evaluate_stage_moe(
         p4b_cfg, corpus, model, stack, device,
         all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
     )
+    if is_proto:
+        eval_points["T0"]["eval_routing"] = _record_proto_eval_routing(
+            stack, model, corpus, p4b_cfg, device, layer=split_layer, seq_len=seq_len
+        )
 
     stages_done: dict[str, Any] = {}
     global_step = 0
@@ -1226,8 +1390,6 @@ def run_cl_eval(args) -> dict[str, Any]:
     skipped_steps_total = 0
     overflow_skips_total = 0
     training_seconds = 0.0
-    is_proto = bool(getattr(stack.router, "is_proto", False))
-    seq_len = int(substrate["seq_len"])
     previous_label = "T0"
 
     for stage_index, stage_name in enumerate(TASK_ORDER):
@@ -1263,6 +1425,8 @@ def run_cl_eval(args) -> dict[str, Any]:
         )
         losses: list[float] = []
         skipped_stage = 0
+        dropped_sum = 0.0
+        dropped_micros = 0
         routing_counts = [0] * stack.n_experts
         source_routing = {name: [0] * stack.n_experts for name in cl_data.SOURCE_ORDER}
         t_stage = time.perf_counter()
@@ -1311,6 +1475,8 @@ def run_cl_eval(args) -> dict[str, Any]:
                 step_loss += float(loss.detach().cpu().item())
                 routing = stack.last_router_output()
                 if routing is not None:
+                    dropped_sum += float(routing.dropped_fraction.detach().cpu().item())
+                    dropped_micros += 1
                     top = routing.top_idx[:, 0].detach().cpu().tolist()
                     for idx_in_micro, e in enumerate(top):
                         ei = int(e)
@@ -1365,6 +1531,9 @@ def run_cl_eval(args) -> dict[str, Any]:
                 "assignment_counts": routing_counts,
                 "source_routing": source_routing,
                 "router_entropy": phase4b._assignment_entropy(routing_counts),
+                "dropped_fraction": (
+                    float(dropped_sum) / max(1, dropped_micros)
+                ),
                 "proto": stack.proto_report() if is_proto else None,
             },
         }
@@ -1372,6 +1541,10 @@ def run_cl_eval(args) -> dict[str, Any]:
             p4b_cfg, corpus, model, stack, device,
             all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
         )
+        if is_proto:
+            eval_points[stage_label]["eval_routing"] = _record_proto_eval_routing(
+                stack, model, corpus, p4b_cfg, device, layer=split_layer, seq_len=seq_len
+            )
         previous_label = stage_label
 
     derived = cl_eval.compute_derived_metrics(eval_points)
@@ -1401,6 +1574,7 @@ def run_cl_eval(args) -> dict[str, Any]:
         "core_version_hash": core_hash,
         "split_layer": split_layer,
         "resolved_sim_threshold": resolved_sim_threshold,
+        "centered_l6_proto": centered_l6_meta,
         "locked_pretrain_slots": sorted(locked_slots),
         "sim_diagnostics": sim_diagnostics,
         "param_accounting": {
@@ -1421,6 +1595,15 @@ def run_cl_eval(args) -> dict[str, Any]:
             "tok_per_s": float(tokens_trained) / max(1e-6, training_seconds),
             "elapsed_s": float(training_seconds),
             "skipped_steps": skipped_steps_total,
+            "dropped_fraction": float(
+                max(
+                    (
+                        float((s.get("router") or {}).get("dropped_fraction", 0.0))
+                        for s in stages_done.values()
+                    ),
+                    default=0.0,
+                )
+            ),
             "peak_vram_mib": peak_vram,
             "stages": _jsonable(stages_done),
             "scaler": {
@@ -1476,6 +1659,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--sim-threshold", type=float, default=0.85)
     p.add_argument("--auto-sim-threshold", action="store_true")
+    p.add_argument("--centered-l6-proto", action="store_true")
+    p.add_argument("--centroid-windows-per-file", type=int, default=256)
+    p.add_argument("--centroid-seed", type=int, default=0)
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--steps", type=int, default=6104)
