@@ -1121,6 +1121,11 @@ def _restore_resume_checkpoint(
                 )
             param.copy_(value.to(device=param.device, dtype=param.dtype))
 
+    group_fused = {
+        id(p): bool(group.get("fused", False))
+        for group in optimizer.param_groups
+        for p in group["params"]
+    }
     restored_optimizer = 0
     for key, value in payload.optimizer.items():
         name, dot, state_key = key.rpartition(".")
@@ -1129,8 +1134,14 @@ def _restore_resume_checkpoint(
             raise ValueError(f"resume optimizer state {key!r} has no matching parameter")
         array = np.asarray(value)
         if state_key == "step":
-            # AdamW's CPU step counter is a float32 scalar tensor.
-            state_value = torch.tensor(float(array.reshape(-1)[0]), dtype=torch.float32)
+            # Fused AdamW requires step scalars on param.device; non-fused
+            # AdamW uses a CPU float32 scalar tensor.
+            step_device = (
+                param.device if group_fused.get(id(param)) else torch.device("cpu")
+            )
+            state_value = torch.tensor(
+                float(array.reshape(-1)[0]), dtype=torch.float32, device=step_device
+            )
         else:
             state_value = torch.from_numpy(array.copy()).to(
                 device=param.device, dtype=param.dtype
