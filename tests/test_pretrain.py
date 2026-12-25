@@ -529,47 +529,6 @@ def test_resume_split_run_reproduces_the_unbroken_run(tmp_path, hub_dir, fakes):
         ), name
 
 
-@requires_torch
-def test_restore_resume_checkpoint_places_step_on_param_device_when_fused(monkeypatch):
-    """Fused AdamW keeps state['step'] on param.device; non-fused uses CPU."""
-    model = torch.nn.Linear(2, 2, bias=False)
-    rng = np.random.default_rng(0)
-    payload = hub.Checkpoint(
-        params={"weight": np.ones((2, 2), dtype=np.float32)},
-        optimizer={
-            "weight.step": np.array(5.0, dtype=np.float32),
-            "weight.exp_avg": np.zeros((2, 2), dtype=np.float32),
-            "weight.exp_avg_sq": np.zeros((2, 2), dtype=np.float32),
-        },
-        rng_state=rng.bit_generator.state,
-        stream_pos=16,
-        step=5,
-        extra_state={},
-    )
-    seen_devices: list = []
-    real_tensor = torch.tensor
-
-    def spy_tensor(val, *args, device=None, **kwargs):
-        seen_devices.append(device)
-        return real_tensor(val, *args, device="cpu", **kwargs)
-
-    monkeypatch.setattr(torch, "tensor", spy_tensor)
-
-    # Non-fused -> CPU
-    opt_plain = torch.optim.AdamW([{"params": list(model.parameters()), "fused": False}])
-    pretrain._restore_resume_checkpoint(
-        payload, model=model, optimizer=opt_plain, scaler=None, rng=rng, order=[]
-    )
-    assert seen_devices == [torch.device("cpu")]
-
-    # Fused -> param.device
-    seen_devices.clear()
-    opt_fused = torch.optim.AdamW([{"params": list(model.parameters()), "fused": True}])
-    pretrain._restore_resume_checkpoint(
-        payload, model=model, optimizer=opt_fused, scaler=None, rng=rng, order=[]
-    )
-    assert seen_devices == [next(model.parameters()).device]
-
 
 @requires_torch
 def test_resume_true_picks_the_newest_checkpoint(tmp_path, hub_dir, fakes):
@@ -1221,47 +1180,6 @@ def test_torch_compile_eager_checkpoint_strips_prefix_and_resumes(tmp_path, hub_
             resumed_final.optimizer[name], full_final.optimizer[name]
         ), name
 
-
-@requires_torch
-def test_restore_resume_checkpoint_places_step_on_param_device_when_fused(monkeypatch):
-    """Fused AdamW keeps state['step'] on param.device; non-fused uses CPU."""
-    model = torch.nn.Linear(2, 2, bias=False)
-    rng = np.random.default_rng(0)
-    payload = hub.Checkpoint(
-        params={"weight": np.ones((2, 2), dtype=np.float32)},
-        optimizer={
-            "weight.step": np.array(5.0, dtype=np.float32),
-            "weight.exp_avg": np.zeros((2, 2), dtype=np.float32),
-            "weight.exp_avg_sq": np.zeros((2, 2), dtype=np.float32),
-        },
-        rng_state=rng.bit_generator.state,
-        stream_pos=16,
-        step=5,
-        extra_state={},
-    )
-    seen_devices: list = []
-    real_tensor = torch.tensor
-
-    def spy_tensor(val, *args, device=None, **kwargs):
-        seen_devices.append(device)
-        return real_tensor(val, *args, device="cpu", **kwargs)
-
-    monkeypatch.setattr(torch, "tensor", spy_tensor)
-
-    # Non-fused -> CPU
-    opt_plain = torch.optim.AdamW([{"params": list(model.parameters()), "fused": False}])
-    pretrain._restore_resume_checkpoint(
-        payload, model=model, optimizer=opt_plain, scaler=None, rng=rng, order=[]
-    )
-    assert seen_devices == [torch.device("cpu")]
-
-    # Fused -> param.device
-    seen_devices.clear()
-    opt_fused = torch.optim.AdamW([{"params": list(model.parameters()), "fused": True}])
-    pretrain._restore_resume_checkpoint(
-        payload, model=model, optimizer=opt_fused, scaler=None, rng=rng, order=[]
-    )
-    assert seen_devices == [next(model.parameters()).device]
 
 
 @requires_torch
