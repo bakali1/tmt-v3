@@ -1197,3 +1197,230 @@ def test_eager_checkpoint_resumes_a_compiled_run(tmp_path, hub_dir):
     assert compiled["resume_notes"] == []
     assert compiled["torch_compile"] is True
     assert math.isfinite(compiled["loss"])
+
+
+# ---------------------------------------------------------------------------
+# gradient accumulation (micro_batch x grad_accum)
+# ---------------------------------------------------------------------------
+
+
+_PRE_GRAD_ACCUM_LOSSES = [5.551732063293457, 5.482640266418457, 5.473512172698975]
+
+
+@requires_torch
+def test_micro_batch_gradient_average_equals_combined_batch_gradient():
+    """grad(mean(loss_micro_0, loss_micro_1)) == grad(loss_combined)."""
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(
+        torch.nn.Linear(6, 8), torch.nn.Tanh(), torch.nn.Linear(8, 5)
+    )
+    x = torch.randn(8, 4, 6)
+    y = torch.randint(0, 5, (8, 4))
+
+    def loss_fn(inputs, targets):
+        logits = model(inputs)
+        return torch.nn.functional.cross_entropy(
+            logits.reshape(-1, logits.size(-1)), targets.reshape(-1)
+        )
+
+    combined_loss = loss_fn(x, y)
+    micro_losses = (loss_fn(x[:4], y[:4]), loss_fn(x[4:], y[4:]))
+    assert ((micro_losses[0] + micro_losses[1]) / 2).item() == pytest.approx(
+        combined_loss.item(), rel=1e-5, abs=1e-6
+    )
+
+    model.zero_grad(set_to_none=True)
+    combined_loss.backward()
+    combined_grads = [p.grad.detach().clone() for p in model.parameters()]
+
+    model.zero_grad(set_to_none=True)
+    for micro_loss in micro_losses:
+        (micro_loss / 2).backward()
+    accumulated_grads = [p.grad.detach().clone() for p in model.parameters()]
+
+    for accumulated, combined in zip(accumulated_grads, combined_grads):
+        assert torch.allclose(accumulated, combined, rtol=1e-5, atol=1e-6)
+
+
+@requires_torch
+def test_grad_accum_parity_matches_one_combined_batch(tmp_path, hub_dir, fakes):
+    """batch_size 4 x grad_accum 2 == batch_size 8 x 1 (same 8 windows/step)."""
+    base_extras = {"n_heads": 2, "promote_every": 2}
+    combined = pretrain.train_arm(
+        tiny_cfg(
+            tmp_path,
+            batch_size=8,
+            steps=3,
+            out_dir=str(tmp_path / "combined"),
+            extras=dict(base_extras),
+        ),
+        DATA,
+    )
+    accumulated = pretrain.train_arm(
+        tiny_cfg(
+            tmp_path,
+            batch_size=4,
+            steps=3,
+            out_dir=str(tmp_path / "accumulated"),
+            extras={**base_extras, "grad_accum": 2},
+        ),
+        DATA,
+    )
+
+    assert combined["grad_accum"] == 1
+    assert accumulated["grad_accum"] == 2
+    assert combined["optimizer_steps"] == accumulated["optimizer_steps"] == 3
+    assert combined["skipped_steps"] == accumulated["skipped_steps"] == 0
+    # tokens_seen counts every micro-batch token; both see 3 * 8 * 8.
+    assert combined["tokens"] == accumulated["tokens"] == 3 * 8 * 8
+    # one loss per optimizer step, not per micro-batch
+    assert len(accumulated["loss_tail"]) == 3
+    assert accumulated["checkpoints"] == [
+        "hybrid-step000002",
+        "hybrid-final-step000003",
+    ]
+    for combined_loss, accumulated_loss in zip(
+        combined["loss_tail"], accumulated["loss_tail"]
+    ):
+        assert accumulated_loss == pytest.approx(combined_loss, rel=1e-5, abs=1e-7)
+
+    combined_final = hub.load_checkpoint(
+        hub.pull(hub.load_manifest(combined["checkpoints"][-1]))
+    )
+    accumulated_final = hub.load_checkpoint(
+        hub.pull(hub.load_manifest(accumulated["checkpoints"][-1]))
+    )
+    assert set(combined_final.params) == set(accumulated_final.params)
+    for name in combined_final.params:
+        assert np.allclose(
+            accumulated_final.params[name],
+            combined_final.params[name],
+            rtol=1e-5,
+            atol=1e-6,
+        ), name
+
+
+@requires_torch
+def test_grad_accum_one_is_identical_to_pre_change_and_default(
+    tmp_path, hub_dir, fakes
+):
+    """grad_accum=1 must leave the pre-change single-batch path bit-identical."""
+    explicit = pretrain.train_arm(
+        tiny_cfg(
+            tmp_path,
+            out_dir=str(tmp_path / "explicit"),
+            extras={"n_heads": 2, "promote_every": 2, "grad_accum": 1},
+        ),
+        DATA,
+    )
+    default = pretrain.train_arm(
+        tiny_cfg(tmp_path, out_dir=str(tmp_path / "default")), DATA
+    )
+    assert explicit["grad_accum"] == default["grad_accum"] == 1
+    assert explicit["loss_tail"] == default["loss_tail"] == _PRE_GRAD_ACCUM_LOSSES
+
+    explicit_final = hub.load_checkpoint(
+        hub.pull(hub.load_manifest(explicit["checkpoints"][-1]))
+    )
+    default_final = hub.load_checkpoint(
+        hub.pull(hub.load_manifest(default["checkpoints"][-1]))
+    )
+    for name in explicit_final.params:
+        assert np.array_equal(
+            explicit_final.params[name], default_final.params[name]
+        ), name
+    # Representative pre-change parameter sums (captured before grad_accum).
+    expected_sums = {
+        "blocks.0.p0": 0.8591964214574546,
+        "blocks.3.p0": 3.89862378872931,
+        "final_norm.weight": 16.129783272743225,
+        "frontend.embedding.weight": 27.286793302977458,
+        "mlps.3.up.weight": -0.19414350669831038,
+    }
+    for name, expected in expected_sums.items():
+        value = float(np.asarray(explicit_final.params[name], dtype=np.float64).sum())
+        assert value == pytest.approx(expected, rel=1e-7, abs=1e-9)
+
+
+@requires_torch
+def test_grad_accum_must_be_positive(tmp_path, hub_dir, fakes):
+    cfg = tiny_cfg(
+        tmp_path, extras={"n_heads": 2, "promote_every": 2, "grad_accum": 0}
+    )
+    with pytest.raises(ValueError, match="grad_accum"):
+        pretrain.train_arm(cfg, DATA)
+
+
+@requires_torch
+def test_grad_accum_skipped_step_counts_once_per_optimizer_step(
+    tmp_path, hub_dir, fakes, monkeypatch
+):
+    calls = {"n": 0}
+
+    def fake_apply(scaler, optimizer, clip, parameters):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return False
+        torch.nn.utils.clip_grad_norm_(parameters, clip)
+        optimizer.step()
+        return True
+
+    monkeypatch.setattr(pretrain, "_apply_optimizer_step", fake_apply)
+    metrics = pretrain.train_arm(
+        tiny_cfg(
+            tmp_path,
+            batch_size=4,
+            steps=3,
+            extras={"n_heads": 2, "promote_every": 2, "grad_accum": 2},
+        ),
+        DATA,
+    )
+    assert calls["n"] == 3  # once per optimizer step, not once per micro-batch
+    assert metrics["optimizer_steps"] == 2
+    assert metrics["skipped_steps"] == 1
+    assert metrics["tokens"] == 3 * 4 * 2 * 8
+    assert len(metrics["loss_tail"]) == 3
+
+
+@requires_torch
+def test_grad_accum_resume_reproduces_the_unbroken_run(tmp_path, hub_dir, fakes):
+    extras = {"n_heads": 2, "promote_every": 2, "grad_accum": 2}
+    full = pretrain.train_arm(
+        tiny_cfg(
+            tmp_path,
+            batch_size=4,
+            steps=4,
+            out_dir=str(tmp_path / "full"),
+            extras=extras,
+        ),
+        DATA,
+    )
+    mid = hub.pull(hub.load_manifest(full["checkpoints"][0]))  # optimizer step 2
+    resumed = pretrain.train_arm(
+        tiny_cfg(
+            tmp_path,
+            batch_size=4,
+            steps=4,
+            out_dir=str(tmp_path / "resumed"),
+            extras=extras,
+            resume_from=str(mid),
+        ),
+        DATA,
+    )
+    assert resumed["resume_step"] == 2
+    assert resumed["resume_notes"] == []
+    assert resumed["tokens"] == full["tokens"] == 4 * 4 * 2 * 8
+    full_final = hub.load_checkpoint(
+        hub.pull(hub.load_manifest(full["checkpoints"][-1]))
+    )
+    resumed_final = hub.load_checkpoint(
+        hub.pull(hub.load_manifest(resumed["checkpoints"][-1]))
+    )
+    for name in full_final.params:
+        assert np.array_equal(
+            resumed_final.params[name], full_final.params[name]
+        ), name
+    for name in full_final.optimizer:
+        assert np.array_equal(
+            resumed_final.optimizer[name], full_final.optimizer[name]
+        ), name
