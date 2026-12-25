@@ -15,9 +15,11 @@ for _entry in (REPO_ROOT / "src", TOOLS):
     if str(_entry) not in sys.path:
         sys.path.insert(0, str(_entry))
 
+import calibrate_phase35_l6_router as p35_calib  # noqa: E402
 import run_phase35_upcycle as p35  # noqa: E402
 from tmt3.cl import train as cl_train  # noqa: E402
 from tmt3.moe import experts as moe_experts  # noqa: E402
+from tmt3.moe import package as moe_package  # noqa: E402
 from tmt3.moe import router as moe_router  # noqa: E402
 from tmt3.train import pretrain  # noqa: E402
 
@@ -331,3 +333,264 @@ def test_end_to_end_tiny_upcycle_cpt_cl_handoff_and_prereg(tmp_path: Path):
     ])
     cpt_cl_res = p35.run_cl_eval(cpt_cl_args)
     assert cpt_cl_res["status"] == "COMPLETED"
+
+
+@requires_torch
+def test_centered_proto_normalize_parity_and_set_proto_mean_invariants():
+    torch.manual_seed(42)
+    d = 12
+    rcfg = moe_router.RouterConfig(
+        n_experts=4,
+        top_k=1,
+        mode="proto",
+        proto_layer=2,
+        sim_threshold=0.50,
+        centroid_update="running_mean",
+        ema_mode="standard",
+        claim_block=1,
+        lock_at_stage_end=True,
+    )
+    r = moe_router.MoERouter(d, rcfg)
+    assert r.proto_report()["centered"] is False
+    assert r.proto_report()["proto_mean_norm"] == 0.0
+
+    # Validation: shape mismatch & non-finite values rejected
+    with pytest.raises(ValueError, match="shape"):
+        r.set_proto_mean(torch.zeros(d + 1))
+    with pytest.raises(ValueError, match="shape"):
+        r.set_proto_mean(torch.zeros(1, d))
+    bad = torch.zeros(d)
+    bad[0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        r.set_proto_mean(bad)
+    bad_inf = torch.zeros(d)
+    bad_inf[1] = float("inf")
+    with pytest.raises(ValueError, match="finite"):
+        r.set_proto_mean(bad_inf)
+
+    # In-place data_ptr preservation
+    mu = torch.linspace(-2.0, 3.0, d)
+    ptr_before = int(r.proto_mean.data_ptr())
+    r.set_proto_mean(mu)
+    assert int(r.proto_mean.data_ptr()) == ptr_before
+    rep = r.proto_report()
+    assert rep["centered"] is True
+    assert rep["proto_mean_norm"] == pytest.approx(float(mu.norm().item()), rel=1e-6)
+
+    # Exact cos(h - mu, c - mu) parity for seed_centroid, train (update=True), and eval (update=False)
+    c0_raw = torch.randn(d) + 5.0
+    c1_raw = torch.randn(d) - 5.0
+    c0_unit = torch.nn.functional.normalize(c0_raw - mu, dim=-1)
+    c1_unit = torch.nn.functional.normalize(c1_raw - mu, dim=-1)
+
+    r.seed_centroid(0, c0_raw)
+    r.seed_centroid(1, c1_raw)
+    assert torch.allclose(r.proto_centroids[0], c0_unit, atol=1e-6)
+    assert torch.allclose(r.proto_centroids[1], c1_unit, atol=1e-6)
+
+    probes = torch.randn(16, d) + 2.5
+    p_unit = torch.nn.functional.normalize(probes - mu[None, :], dim=-1)
+    expected_sims = p_unit @ torch.stack([c0_unit, c1_unit], dim=0).T
+    expected_idx = expected_sims.argmax(dim=-1)
+
+    # Eval (update=False) must match exact centered cosine argmax without mutating counts
+    counts_before = r.proto_counts.clone()
+    eval_idx = r.proto_assign(probes, update=False).reshape(-1)
+    assert torch.equal(eval_idx, expected_idx)
+    assert torch.equal(r.proto_counts, counts_before)
+
+    # Train (update=True) with single doc matching slot 0 vs far doc below threshold
+    near_c0 = mu + 3.0 * (c0_raw - mu)  # exact cos == 1.0 after centering
+    train_idx = r.proto_assign(near_c0.reshape(1, -1), update=True).reshape(-1)
+    assert int(train_idx[0]) == 0
+    assert int(r.proto_counts[0]) == int(counts_before[0]) + 1
+
+    # Orthogonal vector to both c0_unit & c1_unit claims slot 2 (sim < 0.50)
+    proj = (
+        torch.dot(torch.randn(d), c0_unit) * c0_unit
+        + torch.dot(torch.randn(d), c1_unit) * c1_unit
+    )
+    basis = torch.stack([c0_unit, c1_unit], dim=0)
+    raw_orth = torch.randn(d)
+    for b in basis:
+        raw_orth = raw_orth - torch.dot(raw_orth, b) * b
+    raw_orth = raw_orth / raw_orth.norm()
+    del proj
+    h_orth = mu + 2.0 * raw_orth
+    claim_idx = r.proto_assign(h_orth.reshape(1, -1), update=True, stage="T1", step=1).reshape(-1)
+    assert int(claim_idx[0]) == 2
+    assert torch.allclose(r.proto_centroids[2], raw_orth, atol=1e-5)
+
+    # reset_proto default keeps proto_mean; reset_mean=True zeroes it
+    r.reset_proto()
+    assert r.proto_report()["centered"] is True
+    r.reset_proto(reset_mean=True)
+    assert r.proto_report()["centered"] is False
+
+
+@requires_torch
+def test_centered_proto_package_roundtrip_and_legacy_compat(tmp_path: Path):
+    torch.manual_seed(0)
+
+    def _make_proto_stack():
+        model = pretrain.ArmModel(_tiny_cfg(n_layers=4, seed=3))
+        ecfg = moe_experts.ExpertConfig(
+            n_experts=4, max_experts=4, rank=4, alpha=8.0, top_k=1,
+            routing="proto", proto_layer=2, sim_threshold=0.50,
+            centroid_update="running_mean", ema_mode="standard",
+            claim_block=4, claim_block_mode="consecutive",
+            lock_at_stage_end=True, split_layer=2, seed=3,
+        )
+        return model, moe_experts.attach_adapter_moe(model, ecfg)
+
+    # 1) Legacy uncentered package: proto_mean NOT emitted in keys
+    _, legacy_stack = _make_proto_stack()
+    legacy_params, _ = moe_package.collect_package_state(legacy_stack)
+    assert "moe.router.proto_mean" not in legacy_params
+    legacy_pkg = tmp_path / "legacy_pkg.npz"
+    base_meta = {"sha256": "0" * 64, "tag": "tiny-base"}
+    lora_meta = {"rank": 4, "alpha": 8.0}
+    moe_package.save_adapter_package(
+        legacy_pkg,
+        stack=legacy_stack,
+        base_checkpoint=base_meta,
+        lora_config=lora_meta,
+        tag="legacy-test",
+    )
+
+    # Loading legacy package into a stack with non-zero proto_mean clears it & preserves data_ptr
+    _, target_stack = _make_proto_stack()
+    target_ptr = int(target_stack.router.proto_mean.data_ptr())
+    target_stack.set_proto_mean(torch.ones(target_stack.router.d_model))
+    loaded_legacy = moe_package.load_adapter_package(legacy_pkg)
+    assert "router.proto_mean" not in loaded_legacy.router
+    target_stack.hotswap_router_(loaded_legacy.router)
+    assert int(target_stack.router.proto_mean.data_ptr()) == target_ptr
+    assert target_stack.router.proto_report()["centered"] is False
+
+    # 2) Centered package round-trip: proto_mean saved, verified in router_keys, restored in place
+    _, centered_stack = _make_proto_stack()
+    mu = torch.linspace(-1.0, 2.0, centered_stack.router.d_model)
+    centered_stack.set_proto_mean(mu)
+    centered_stack.router.seed_centroid(0, torch.randn(centered_stack.router.d_model))
+    c_params, _ = moe_package.collect_package_state(centered_stack)
+    assert "moe.router.proto_mean" in c_params
+    centered_pkg = tmp_path / "centered_pkg.npz"
+    moe_package.save_adapter_package(
+        centered_pkg,
+        stack=centered_stack,
+        base_checkpoint=base_meta,
+        lora_config=lora_meta,
+        tag="centered-test",
+    )
+
+    _, dst_stack = _make_proto_stack()
+    dst_ptr = int(dst_stack.router.proto_mean.data_ptr())
+    loaded_c = moe_package.load_adapter_package(centered_pkg)
+    assert "router.proto_mean" in loaded_c.router
+    dst_stack.restore_proto_state_(
+        {
+            k.removeprefix("router."): v
+            for k, v in loaded_c.router.items()
+            if k.startswith("router.proto_")
+        }
+    )
+    assert int(dst_stack.router.proto_mean.data_ptr()) == dst_ptr
+    assert torch.allclose(dst_stack.router.proto_mean, mu, atol=1e-6)
+    assert dst_stack.router.proto_report()["centered"] is True
+
+
+@requires_torch
+def test_compute_phase35_l6_mean_zero_leakage(tmp_path: Path):
+    up_dir = _make_fake_upcycle_dir(tmp_path)
+    # Plant poison eval files that must NEVER be touched
+    (up_dir / "t1_eval.txt").write_text("POISON_EVAL_CONTENT" * 200, encoding="utf-8")
+    model = pretrain.ArmModel(_tiny_cfg(n_layers=4, seed=5))
+
+    orig_read_bytes = Path.read_bytes
+    accessed: list[str] = []
+
+    def tracking_read_bytes(self: Path) -> bytes:
+        accessed.append(self.name)
+        assert "eval" not in self.name.lower(), f"leakage: accessed {self}"
+        return orig_read_bytes(self)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Path, "read_bytes", tracking_read_bytes)
+        res = p35_calib.compute_phase35_l6_mean(
+            model, up_dir, layer=2, n_windows_per_file=8, seq_len=32, seed=0, batch_size=4
+        )
+    assert set(accessed) == set(p35.DEFAULT_UPCYCLE_FILES)
+    assert res["n_windows_total"] == 5 * 8
+    assert res["proto_mean_norm"] > 0.0
+    assert len(res["proto_mean_sha256"]) == 64
+
+    # Direct eval-path guard rejects *_eval* and probes/
+    with pytest.raises(ValueError, match="zero-leakage"):
+        p35_calib.extract_phase35_hidden_states(
+            model, up_dir, layer=2, n_windows_per_file=2, seq_len=32, files=("t1_eval.txt",)
+        )
+
+
+@requires_torch
+def test_tiny_cl_eval_centered_l6_proto_end_to_end(tmp_path: Path):
+    up_dir = _make_fake_upcycle_dir(tmp_path)
+    cl_dir, ev_dir, ev_s_dir = _make_fake_cl_dirs(tmp_path)
+    out_dir = tmp_path / "centered_out"
+
+    # Prereg reproducibility x2 (and distinct from uncentered)
+    base_argv = [
+        "--mode", "cl_eval", "--cl-arm", "B2_PROTO",
+        "--data-dir", str(up_dir),
+        "--cl-data-dir", str(cl_dir),
+        "--eval-dir", str(ev_dir),
+        "--eval-shift-dir", str(ev_s_dir),
+        "--out-dir", str(out_dir),
+        "--split-layer", "1", "--rank", "4", "--alpha", "8.0",
+        "--sim-threshold", "0.50",
+        "--centroid-windows-per-file", "8",
+        "--centroid-seed", "0",
+        "--batch-size", "2", "--grad-accum", "1",
+        "--steps-per-task", "1", "--max-steps", "1",
+        "--max-eval-bytes", "80100",
+        "--device", "cpu", "--precision", "fp32", "--tiny-model",
+    ]
+    a_c1 = p35.build_parser().parse_args(base_argv + ["--centered-l6-proto", "--print-prereg-hash"])
+    a_u = p35.build_parser().parse_args(base_argv + ["--print-prereg-hash"])
+    h_c1 = p35.run_cl_eval(a_c1)["prereg_hash"]
+    h_c2 = p35.run_cl_eval(a_c1)["prereg_hash"]
+    h_u = p35.run_cl_eval(a_u)["prereg_hash"]
+    assert h_c1 == h_c2 and len(h_c1) == 64
+    assert h_c1 != h_u
+
+    # End-to-end centered B2_PROTO CL eval
+    run_args = p35.build_parser().parse_args(base_argv + ["--centered-l6-proto"])
+    res = p35.run_cl_eval(run_args)
+    assert res["status"] == "COMPLETED"
+    cmeta = res["centered_l6_proto"]
+    assert cmeta["enabled"] is True
+    assert cmeta["layer"] == 1
+    assert cmeta["windows_per_file"] == 8
+    assert cmeta["proto_mean_norm"] > 0.0
+    assert len(cmeta["proto_mean_sha256"]) == 64
+    assert set(cmeta["phase35_data_files"].keys()) == set(p35.DEFAULT_UPCYCLE_FILES)
+    assert res["training"]["dropped_fraction"] == 0.0
+    proto_rep = res["training"]["stages"]["T1"]["router"]["proto"]
+    assert proto_rep["centered"] is True
+    assert proto_rep["proto_mean_norm"] == pytest.approx(cmeta["proto_mean_norm"], rel=1e-6)
+    assert res["training"]["stages"]["T1"]["router"]["dropped_fraction"] == 0.0
+
+    # Per-eval-set slot histograms recorded for every eval point
+    for ep in ("T0", "after_T1", "after_T2", "after_T3"):
+        er = res["eval"][ep]["eval_routing"]
+        for key in ("T1_eval", "T2_eval", "T3_eval", "fw_retain_eval", "probes_eval", "probes_eval_shift", "synth_fact_eval"):
+            assert key in er, f"missing {key} in {ep}.eval_routing"
+            assert len(er[key]["counts"]) == 4
+            assert sum(er[key]["counts"]) == er[key]["n_windows"]
+
+    # Reject --centered-l6-proto with wrong --cl-arm
+    bad_args = p35.build_parser().parse_args(
+        ["--mode", "cl_eval", "--cl-arm", "B0", "--centered-l6-proto", "--tiny-model"]
+    )
+    with pytest.raises(ValueError, match="B2_PROTO"):
+        p35.run_cl_eval(bad_args)

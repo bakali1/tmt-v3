@@ -44,6 +44,9 @@ PROTO_BUFFER_NAMES = (
     "proto_locked",
     "proto_probation",
 )
+#: Optional proto buffers (saved only when populated / non-zero so legacy
+#: Phase 4b packages remain byte-identical in key layout).
+OPTIONAL_PROTO_BUFFER_NAMES = ("proto_mean",)
 
 
 class PackageError(ValueError):
@@ -255,15 +258,13 @@ def collect_package_state(stack: ExpertStack) -> tuple[dict[str, np.ndarray], di
     for name, tensor in stack.router.named_parameters():
         params[f"moe.router.{name}"] = tensor.detach().cpu().numpy().copy()
     if getattr(stack.router, "is_proto", False):
-        for name in (
-            "proto_centroids",
-            "proto_counts",
-            "proto_filled",
-            "proto_locked",
-            "proto_probation",
-        ):
+        for name in PROTO_BUFFER_NAMES:
             buffer = getattr(stack.router, name)
             params[f"moe.router.{name}"] = buffer.detach().cpu().numpy().copy()
+        for name in OPTIONAL_PROTO_BUFFER_NAMES:
+            buffer = getattr(stack.router, name, None)
+            if buffer is not None and float(buffer.abs().max().item()) > 0.0:
+                params[f"moe.router.{name}"] = buffer.detach().cpu().numpy().copy()
     return params, metadata
 
 
@@ -322,11 +323,7 @@ def save_adapter_package(
             # a tampered centroid bank or projection cannot pass load/upload.
             "router_sha256": router_sha256(params),
             "router_keys": sorted(
-                [f"moe.router.{n}" for n, _ in stack.router.named_parameters()]
-                + (
-                    [f"moe.router.{name}" for name in PROTO_BUFFER_NAMES]
-                    if proto_summary is not None else []
-                )
+                key for key in params if key.startswith("moe.router.")
             ),
             "proto": proto_summary,
             "tag": tag,

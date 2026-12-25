@@ -876,6 +876,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         named = {
             f"router.{name}": p for name, p in self.router.named_parameters()
         }
+        optional_named: dict[str, Any] = {}
         if getattr(self.router, "is_proto", False):
             for name in (
                 "proto_centroids",
@@ -885,14 +886,17 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 "proto_probation",
             ):
                 named[f"router.{name}"] = getattr(self.router, name)
+            if hasattr(self.router, "proto_mean"):
+                optional_named["router.proto_mean"] = getattr(self.router, "proto_mean")
         normalised = {}
         for raw_key, value in state_dict.items():
             key = str(raw_key)
             if key.startswith("moe."):
                 key = key[len("moe."):]
             normalised.setdefault(key, value)
+        allowed = set(named) | set(optional_named)
         missing = sorted(set(named) - set(normalised))
-        unknown = sorted(set(normalised) - set(named))
+        unknown = sorted(set(normalised) - allowed)
         if missing or unknown:
             raise ValueError(
                 f"router state mismatch: missing {missing[:5]}, unknown {unknown[:5]}"
@@ -904,9 +908,20 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             if tuple(tensor.shape) != tuple(param.shape):
                 raise ValueError(f"router tensor {name!r}: shape mismatch")
             prepared.append((param, tensor.to(dtype=param.dtype, device=param.device)))
+        for name, param in optional_named.items():
+            if name not in normalised:
+                continue
+            tensor = normalised[name]
+            tensor = tensor.detach() if isinstance(tensor, torch.Tensor) else torch.as_tensor(tensor)
+            if tuple(tensor.shape) != tuple(param.shape):
+                raise ValueError(f"router tensor {name!r}: shape mismatch")
+            prepared.append((param, tensor.to(dtype=param.dtype, device=param.device)))
         with torch.no_grad():
             for param, tensor in prepared:
                 param.data.copy_(tensor)
+            for name, param in optional_named.items():
+                if name not in normalised:
+                    param.data.zero_()
 
     # -- in-place serving / reload contract --------------------------------
     @staticmethod
@@ -1020,6 +1035,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             "proto_centroids", "proto_counts", "proto_filled",
             "proto_locked", "proto_probation",
         )
+        optional_names = ("proto_mean",)
         normalised: dict[str, Any] = {}
         for raw_key, value in state.items():
             key = str(raw_key)
@@ -1027,11 +1043,11 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 if key.startswith(prefix):
                     key = key[len(prefix):]
             normalised.setdefault(key, value)
-        unknown = sorted(set(normalised) - set(names))
+        unknown = sorted(set(normalised) - set(names) - set(optional_names))
         if unknown:
             raise ValueError(f"unknown proto buffers {unknown}")
         restored: list[str] = []
-        for name in names:
+        for name in names + optional_names:
             if name not in normalised:
                 continue
             self._inplace_buffer_copy_(
@@ -1239,6 +1255,11 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             self._adapters_enabled = previous_adapters
             if was_training:
                 model.train()
+
+    def set_proto_mean(self, mean) -> None:
+        if not getattr(self.router, "is_proto", False):
+            raise ValueError("set_proto_mean() requires a proto router")
+        self.router.set_proto_mean(mean)
 
     def proto_assign(
         self, keys, *, update: bool = True,
