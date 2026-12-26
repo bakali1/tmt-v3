@@ -42,6 +42,7 @@ from tmt3.train import pretrain  # noqa: E402
 PHASE35_TOPICS = ("coding", "chess", "stories", "math", "fw_replay")
 PHASE35_FILES = tuple(f"{t}.txt" for t in PHASE35_TOPICS)
 TASK_NAMES = ("T1", "T2", "T3")
+CL_TRAIN_BALANCED_SOURCES = ("T1", "T2", "T3", "fw_replay")
 
 # Candidate 4-slot centroid constructions (used for empirical comparison).
 PRETRAIN_CENTROID_MODES = (
@@ -54,8 +55,16 @@ PRETRAIN_CENTROID_MODES = (
 
 def _assert_not_eval_path(path: Path) -> None:
     low = path.name.lower()
-    if "eval" in low or "probe" in str(path).lower():
+    if "eval" in low or "shift" in low or "probe" in str(path).lower():
         raise ValueError(f"zero-leakage violation: refusing to open {path}")
+
+
+def _assert_safe_cl_train_path(path: Path) -> None:
+    """Reject any path component containing eval/probe/shift."""
+    for part in Path(path).parts:
+        low = part.lower()
+        if any(tok in low for tok in ("eval", "probe", "shift")):
+            raise ValueError(f"zero-leakage violation: refusing to open {path}")
 
 
 def _sha256_array(arr: np.ndarray) -> str:
@@ -382,6 +391,82 @@ def compute_phase35_l6_mean(
             "seq_len": int(seq_len),
             "seed": int(seed),
         },
+    }
+
+
+def compute_cl_train_l6_mean(
+    model,
+    cl_data_dir: Path,
+    *,
+    layer: int = 6,
+    windows_per_source: int = 256,
+    seed: int = 0,
+    seq_len: int = 1024,
+    batch_size: int = 8,
+    device: Any = None,
+    precision: str = "fp32",
+) -> dict[str, Any]:
+    """Compute leak-free global L_split mean mu from the 4 balanced Phase 4a train streams.
+
+    Uses ONLY train-only streams ``T1``, ``T2``, ``T3`` and ``fw_replay`` (first-85%
+    train documents) with equal weighted deterministic windows. Never opens any
+    eval/probe/shift path, ``synth_fact_eval``, or ``fw_retain_eval``.
+    """
+    data_dir = Path(cl_data_dir)
+    _assert_safe_cl_train_path(data_dir)
+    corpus = load_phase4a_train_only(data_dir)
+    raw_by_source = {
+        "T1": corpus.tasks["T1"].train_bytes,
+        "T2": corpus.tasks["T2"].train_bytes,
+        "T3": corpus.tasks["T3"].train_bytes,
+        "fw_replay": corpus.fw_replay_bytes,
+    }
+    feats: dict[str, np.ndarray] = {}
+    source_identity: dict[str, dict[str, Any]] = {}
+    for idx, source in enumerate(CL_TRAIN_BALANCED_SOURCES):
+        raw = raw_by_source[source]
+        source_identity[source] = {
+            "bytes": int(len(raw)),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+        windows = sample_windows(
+            raw, int(windows_per_source), int(seq_len), int(seed) + 1009 * idx
+        )
+        feats[source] = extract_pooled_layer(
+            model,
+            windows,
+            layer,
+            batch_size=batch_size,
+            progress_label=f"cl_train:{source}",
+        )
+    all_rows = np.concatenate(
+        [np.asarray(feats[s], dtype=np.float32) for s in CL_TRAIN_BALANCED_SOURCES],
+        axis=0,
+    )
+    mu = all_rows.mean(axis=0).astype(np.float32)
+    return {
+        "proto_mean": mu,
+        "proto_mean_source": "cl_train",
+        "proto_mean_norm": float(np.linalg.norm(mu)),
+        "proto_mean_sha256": _sha256_array(mu),
+        "layer": int(layer),
+        "windows_per_source": int(windows_per_source),
+        "n_windows_total": int(all_rows.shape[0]),
+        "per_source_windows": {
+            s: int(feats[s].shape[0]) for s in CL_TRAIN_BALANCED_SOURCES
+        },
+        "source_identity": source_identity,
+        "cl_train_data_identity": {
+            "files": source_identity,
+            "sources": list(CL_TRAIN_BALANCED_SOURCES),
+            "windows_per_source": int(windows_per_source),
+            "seq_len": int(seq_len),
+            "seed": int(seed),
+        },
+        "seq_len": int(seq_len),
+        "seed": int(seed),
+        "device": None if device is None else str(device),
+        "precision": str(precision),
     }
 
 

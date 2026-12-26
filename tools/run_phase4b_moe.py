@@ -1553,10 +1553,11 @@ def evaluate_stage_moe(
     if isinstance(point.get("synth_fact_eval"), dict) and getattr(
         stack.router, "is_proto", False
     ):
-        idx = stack.router._proto_idx
-        point["synth_fact_eval"]["routed_expert"] = (
-            int(idx.reshape(-1)[0]) if idx is not None else None
+        prev_idx = stack.router._proto_idx
+        point["synth_fact_eval"]["routed_expert"] = _proto_eval_policy(
+            cfg, stack, model, corpus.synth_eval_file_bytes, device
         )
+        stack.router._proto_idx = prev_idx
 
     if cfg.generation_recall:
         try:

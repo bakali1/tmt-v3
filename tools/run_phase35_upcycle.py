@@ -549,6 +549,26 @@ def _phase35_data_identity(data_dir: Path, files: Sequence[str] = DEFAULT_UPCYCL
     return out
 
 
+def _cl_train_source_identity(cl_data_dir: Path) -> dict[str, Any]:
+    p35_calib._assert_safe_cl_train_path(Path(cl_data_dir))
+    corpus = p35_calib.load_phase4a_train_only(Path(cl_data_dir))
+    raw = {
+        "T1": corpus.tasks["T1"].train_bytes,
+        "T2": corpus.tasks["T2"].train_bytes,
+        "T3": corpus.tasks["T3"].train_bytes,
+        "fw_replay": corpus.fw_replay_bytes,
+    }
+    return {
+        "files": {
+            name: {
+                "bytes": int(len(blob)),
+                "sha256": hashlib.sha256(blob).hexdigest(),
+            }
+            for name, blob in raw.items()
+        }
+    }
+
+
 def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None) -> dict[str, Any]:
     substrate = cl_train.TINY_SUBSTRATE if args.tiny_model else cl_train.BASE_SUBSTRATE
     centered_l6 = bool(getattr(args, "centered_l6_proto", False))
@@ -590,10 +610,18 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
         "data_identity": data_identity or {},
     }
     if centered_l6:
+        proto_mean_source = str(getattr(args, "proto_mean_source", "phase35"))
         payload["centered_l6_proto"] = True
         payload["centroid_windows_per_file"] = int(args.centroid_windows_per_file)
         payload["centroid_seed"] = int(args.centroid_seed)
-        payload["phase35_data_identity"] = _phase35_data_identity(Path(args.data_dir))
+        if proto_mean_source != "phase35":
+            payload["proto_mean_source"] = proto_mean_source
+        if proto_mean_source == "cl_train":
+            payload["cl_train_data_identity"] = _cl_train_source_identity(
+                Path(args.cl_data_dir)
+            )
+        else:
+            payload["phase35_data_identity"] = _phase35_data_identity(Path(args.data_dir))
     return payload
 
 
@@ -728,6 +756,8 @@ def _record_proto_eval_routing(
 # ---------------------------------------------------------------------------
 def run_upcycle_or_cpt(args) -> dict[str, Any]:
     torch = pretrain.torch
+    if str(getattr(args, "proto_mean_source", "phase35")) == "cl_train":
+        raise ValueError("--proto-mean-source cl_train requires --mode cl_eval --centered-l6-proto")
     t_start = time.perf_counter()
     device = _resolve_device(args.device)
     is_upcycle = args.mode == "upcycle"
@@ -1137,6 +1167,9 @@ def run_cl_eval(args) -> dict[str, Any]:
     if cl_arm not in ("B0", "B2_COSINE_PROTO", "B2_PROTO"):
         raise ValueError(f"unsupported --cl-arm {cl_arm!r}; choose B0, B2_COSINE_PROTO, B2_PROTO")
     centered_l6 = bool(getattr(args, "centered_l6_proto", False))
+    proto_mean_source = str(getattr(args, "proto_mean_source", "phase35"))
+    if proto_mean_source == "cl_train" and not centered_l6:
+        raise ValueError("--proto-mean-source cl_train requires --centered-l6-proto")
     if centered_l6 and cl_arm != "B2_PROTO":
         raise ValueError("--centered-l6-proto requires --cl-arm B2_PROTO")
 
@@ -1248,38 +1281,74 @@ def run_cl_eval(args) -> dict[str, Any]:
     model.to(device)
     model.train()
 
-    # Optional leak-free centered L6 mean mu_6 computed strictly from Phase 3.5 corpus
+    # Optional leak-free centered L6 mean mu_6 computed strictly from train-only corpus
     centered_l6_meta: dict[str, Any] = {"enabled": False}
     if centered_l6:
-        mean_bundle = p35_calib.compute_phase35_l6_mean(
-            model,
-            Path(args.data_dir),
-            layer=split_layer,
-            n_windows_per_file=int(args.centroid_windows_per_file),
-            seq_len=int(substrate["seq_len"]),
-            seed=int(args.centroid_seed),
-            batch_size=max(1, int(args.batch_size)),
-        )
-        stack.set_proto_mean(mean_bundle["proto_mean"])
-        centered_l6_meta = {
-            "enabled": True,
-            "layer": int(mean_bundle["layer"]),
-            "windows_per_file": int(mean_bundle["n_windows_per_file"]),
-            "seed": int(mean_bundle["seed"]),
-            "proto_mean_norm": float(mean_bundle["proto_mean_norm"]),
-            "proto_mean_sha256": str(mean_bundle["proto_mean_sha256"]),
-            "n_windows_total": int(mean_bundle["n_windows_total"]),
-            "phase35_data_files": mean_bundle["phase35_data_identity"]["files"],
-            "sim_threshold": float(args.sim_threshold),
-        }
-        print(
-            f"[cl_eval] centered_l6_proto enabled: layer={split_layer} "
-            f"windows_per_file={args.centroid_windows_per_file} "
-            f"seed={args.centroid_seed} "
-            f"norm={mean_bundle['proto_mean_norm']:.4f} "
-            f"sha256={mean_bundle['proto_mean_sha256'][:12]}",
-            flush=True,
-        )
+        if proto_mean_source == "cl_train":
+            mean_bundle = p35_calib.compute_cl_train_l6_mean(
+                model,
+                Path(args.cl_data_dir),
+                layer=split_layer,
+                windows_per_source=int(args.centroid_windows_per_file),
+                seq_len=int(substrate["seq_len"]),
+                seed=int(args.centroid_seed),
+                batch_size=max(1, int(args.batch_size)),
+                device=device,
+                precision=str(args.precision),
+            )
+            stack.set_proto_mean(mean_bundle["proto_mean"])
+            centered_l6_meta = {
+                "enabled": True,
+                "proto_mean_source": "cl_train",
+                "layer": int(mean_bundle["layer"]),
+                "windows_per_source": int(mean_bundle["windows_per_source"]),
+                "seed": int(mean_bundle["seed"]),
+                "proto_mean_norm": float(mean_bundle["proto_mean_norm"]),
+                "proto_mean_sha256": str(mean_bundle["proto_mean_sha256"]),
+                "n_windows_total": int(mean_bundle["n_windows_total"]),
+                "per_source_windows": mean_bundle["per_source_windows"],
+                "cl_train_data_identity": mean_bundle["cl_train_data_identity"],
+                "sim_threshold": float(args.sim_threshold),
+            }
+            print(
+                f"[cl_eval] centered_l6_proto enabled: source=cl_train layer={split_layer} "
+                f"windows_per_source={args.centroid_windows_per_file} "
+                f"seed={args.centroid_seed} "
+                f"norm={mean_bundle['proto_mean_norm']:.4f} "
+                f"sha256={mean_bundle['proto_mean_sha256'][:12]}",
+                flush=True,
+            )
+        else:
+            mean_bundle = p35_calib.compute_phase35_l6_mean(
+                model,
+                Path(args.data_dir),
+                layer=split_layer,
+                n_windows_per_file=int(args.centroid_windows_per_file),
+                seq_len=int(substrate["seq_len"]),
+                seed=int(args.centroid_seed),
+                batch_size=max(1, int(args.batch_size)),
+            )
+            stack.set_proto_mean(mean_bundle["proto_mean"])
+            centered_l6_meta = {
+                "enabled": True,
+                "proto_mean_source": "phase35",
+                "layer": int(mean_bundle["layer"]),
+                "windows_per_file": int(mean_bundle["n_windows_per_file"]),
+                "seed": int(mean_bundle["seed"]),
+                "proto_mean_norm": float(mean_bundle["proto_mean_norm"]),
+                "proto_mean_sha256": str(mean_bundle["proto_mean_sha256"]),
+                "n_windows_total": int(mean_bundle["n_windows_total"]),
+                "phase35_data_files": mean_bundle["phase35_data_identity"]["files"],
+                "sim_threshold": float(args.sim_threshold),
+            }
+            print(
+                f"[cl_eval] centered_l6_proto enabled: source=phase35 layer={split_layer} "
+                f"windows_per_file={args.centroid_windows_per_file} "
+                f"seed={args.centroid_seed} "
+                f"norm={mean_bundle['proto_mean_norm']:.4f} "
+                f"sha256={mean_bundle['proto_mean_sha256'][:12]}",
+                flush=True,
+            )
         model.train()
 
     # Build fresh AdamW over trainable LoRA (+ linear router for B0)
@@ -1660,6 +1729,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sim-threshold", type=float, default=0.85)
     p.add_argument("--auto-sim-threshold", action="store_true")
     p.add_argument("--centered-l6-proto", action="store_true")
+    p.add_argument(
+        "--proto-mean-source",
+        default="phase35",
+        choices=("phase35", "cl_train"),
+        help="leak-free source for centered L6 proto_mean (default: phase35)",
+    )
     p.add_argument("--centroid-windows-per-file", type=int, default=256)
     p.add_argument("--centroid-seed", type=int, default=0)
     p.add_argument("--batch-size", type=int, default=8)
