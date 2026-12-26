@@ -1631,6 +1631,31 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             {int(value) for value in self._top_idx.detach().reshape(-1).tolist()}
         )
 
+    def zero_locked_grads(self, locked) -> int:
+        """Zero ``.grad`` rows for every expert id in ``locked`` in place.
+
+        Prevents leaked-document gradients from skewing ``clip_grad_norm_``
+        on unlocked experts and complements :meth:`protect_unselected` /
+        :meth:`restore_unselected` (which guarantee bit-for-bit AdamW
+        immutability across weight decay and primed momentum).
+        """
+        if not locked:
+            return 0
+        torch = _torch()
+        locked_set = {int(v) for v in locked}
+        unlocked = set(range(self.n_experts)) - locked_set
+        zeroed = 0
+        with torch.no_grad():
+            for block in self.blocks:
+                for param, keep in block.unselected_slices(unlocked):
+                    if param.grad is not None and keep:
+                        idx = torch.tensor(
+                            keep, dtype=torch.long, device=param.grad.device
+                        )
+                        param.grad.index_fill_(0, idx, 0.0)
+                        zeroed += len(keep)
+        return zeroed
+
     def protect_unselected(
         self, optimizer=None, *, selected=None, locked=None
     ) -> None:

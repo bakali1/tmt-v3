@@ -681,3 +681,246 @@ def test_proto_mean_source_cl_train_requires_centered_l6():
     ])
     with pytest.raises(ValueError, match="centered-l6-proto"):
         p35.run_cl_eval(args)
+
+
+@requires_torch
+def test_freeze_locked_slots_bit_exact_adamw_with_wd_and_primed_momentum():
+    """Locked slots stay bit-for-bit identical under AdamW with wd>0 + primed momentum."""
+    torch.manual_seed(11)
+    model = pretrain.ArmModel(_tiny_cfg(n_layers=4, seed=11))
+    stack = moe_experts.attach_adapter_moe(
+        model,
+        moe_experts.ExpertConfig(
+            n_experts=4, max_experts=4, rank=4, alpha=8.0,
+            routing="proto", proto_layer=2, sim_threshold=0.5,
+            centroid_update="running_mean", ema_mode="standard",
+            claim_block=1, lock_at_stage_end=True,
+            split_layer=2, seed=11,
+        ),
+    )
+    expert_params = [p for p in stack.expert_parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(
+        [{"params": expert_params, "lr": 1e-2, "weight_decay": 0.1}],
+        betas=(0.9, 0.95),
+    )
+
+    # Prime AdamW momentum (exp_avg / exp_avg_sq) and weights on BOTH slot 0 and slot 1.
+    for _ in range(3):
+        opt.zero_grad(set_to_none=True)
+        stack.router._proto_idx = torch.tensor([[0], [1]], dtype=torch.long)
+        ids = torch.randint(0, 256, (2, 16))
+        loss = model(ids).mean()
+        loss.backward()
+        p35._apply_freeze_step_guard(
+            stack, opt, expert_params,
+            selected_union={0, 1}, frozen_slots=set(), grad_clip=1.0,
+        )
+
+    # Sanity: AdamW state is non-zero / primed on slot 0 before locking.
+    snap_0 = stack.export_expert_state(0)
+    snap_1 = stack.export_expert_state(1)
+    primed_m = {}
+    primed_v = {}
+    nonzero_state_seen = False
+    for name, p in stack.named_parameters():
+        if name.startswith("blocks."):
+            st = opt.state[p]
+            primed_m[name] = st["exp_avg"][0].detach().clone()
+            primed_v[name] = st["exp_avg_sq"][0].detach().clone()
+            if float(primed_m[name].abs().max().item()) > 0.0:
+                nonzero_state_seen = True
+    assert nonzero_state_seen
+
+    # Now freeze slot 0 and run mixed steps where leaked docs route to slot 0 + slot 1.
+    for _ in range(4):
+        opt.zero_grad(set_to_none=True)
+        stack.router._proto_idx = torch.tensor([[0], [1]], dtype=torch.long)
+        ids = torch.randint(0, 256, (2, 16))
+        loss = model(ids).mean()
+        loss.backward()
+        stepped, zeroed = p35._apply_freeze_step_guard(
+            stack, opt, expert_params,
+            selected_union={0, 1}, frozen_slots={0}, grad_clip=1.0,
+        )
+        assert stepped is True and zeroed > 0
+
+    after_0 = stack.export_expert_state(0)
+    after_1 = stack.export_expert_state(1)
+    for k in snap_0:
+        assert torch.equal(snap_0[k], after_0[k]), f"slot 0 drifted on {k}"
+    assert any(not torch.equal(snap_1[k], after_1[k]) for k in snap_1), "slot 1 must update"
+    for name, p in stack.named_parameters():
+        if name.startswith("blocks."):
+            st = opt.state[p]
+            assert torch.equal(primed_m[name], st["exp_avg"][0]), f"exp_avg drifted on {name}"
+            assert torch.equal(primed_v[name], st["exp_avg_sq"][0]), f"exp_avg_sq drifted on {name}"
+
+
+@requires_torch
+def test_freeze_locked_slots_all_locked_batch_safe():
+    """All-locked steps skip optimizer step cleanly with zero NaNs or state drift."""
+    torch.manual_seed(17)
+    model = pretrain.ArmModel(_tiny_cfg(n_layers=4, seed=17))
+    stack = moe_experts.attach_adapter_moe(
+        model,
+        moe_experts.ExpertConfig(
+            n_experts=4, max_experts=4, rank=4, alpha=8.0,
+            routing="proto", proto_layer=2, sim_threshold=0.5,
+            centroid_update="running_mean", ema_mode="standard",
+            claim_block=1, lock_at_stage_end=True,
+            split_layer=2, seed=17,
+        ),
+    )
+    expert_params = [p for p in stack.expert_parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(
+        [{"params": expert_params, "lr": 1e-2, "weight_decay": 0.1}],
+        betas=(0.9, 0.95),
+    )
+
+    # Prime state on slot 0 and slot 1.
+    opt.zero_grad(set_to_none=True)
+    stack.router._proto_idx = torch.tensor([[0], [1]], dtype=torch.long)
+    loss0 = model(torch.randint(0, 256, (2, 16))).mean()
+    loss0.backward()
+    stepped0, _ = p35._apply_freeze_step_guard(
+        stack, opt, expert_params,
+        selected_union={0, 1}, frozen_slots=set(), grad_clip=1.0,
+    )
+    assert stepped0 is True
+    steps_before = {id(p): int(opt.state[p]["step"].item()) for p in expert_params}
+    snap_0 = stack.export_expert_state(0)
+    snap_1 = stack.export_expert_state(1)
+
+    # Multi-microbatch all-locked step (only frozen slots {0, 1} routed).
+    opt.zero_grad(set_to_none=True)
+    for slot in (0, 1):
+        stack.router._proto_idx = torch.tensor([[slot], [slot]], dtype=torch.long)
+        loss = model(torch.randint(0, 256, (2, 16))).mean()
+        assert torch.isfinite(loss)
+        loss.backward()
+    stepped, zeroed = p35._apply_freeze_step_guard(
+        stack, opt, expert_params,
+        selected_union={0, 1}, frozen_slots={0, 1}, grad_clip=1.0,
+    )
+    assert stepped is False and zeroed == 0
+    assert all(p.grad is None for p in expert_params)
+    for p in expert_params:
+        assert int(opt.state[p]["step"].item()) == steps_before[id(p)]
+    after_0 = stack.export_expert_state(0)
+    after_1 = stack.export_expert_state(1)
+    for k in snap_0:
+        assert torch.equal(snap_0[k], after_0[k])
+        assert torch.equal(snap_1[k], after_1[k])
+
+
+@requires_torch
+def test_freeze_locked_slots_w1_and_r3b_fw_replay_semantics():
+    """Verify dominant-task-slot freezing semantics for both W1 and r3b."""
+    # W1 (cl_train, th=0.20): slot 1 is fw_replay's own slot across all stages;
+    # only completed task dominant slots (0, then 2, then 3) get frozen.
+    w1_frozen: set[int] = set()
+    w1_stages = [
+        ("T1", {"task": [3121, 6, 0, 0], "fw_replay": [38, 1158, 0, 0], "synth": [26, 451, 0, 0]}),
+        ("T2", {"task": [8, 507, 2587, 0], "fw_replay": [11, 1013, 205, 0], "synth": [0, 469, 0, 0]}),
+        ("T3", {"task": [6, 14, 38, 3064], "fw_replay": [14, 905, 185, 75], "synth": [0, 499, 0, 0]}),
+    ]
+    w1_history = []
+    for _st, src in w1_stages:
+        dom = p35._resolve_stage_dominant_task_slot(src)
+        assert dom is not None
+        w1_frozen.add(dom)
+        w1_history.append(sorted(w1_frozen))
+    assert w1_history == [[0], [0, 2], [0, 2, 3]]
+    assert 1 not in w1_history[0]  # fw_replay slot 1 stays trainable in T2/T3
+
+    # r3b (phase35, th=0.50): slot 1 is fw_replay in T1 AND T2's dominant slot!
+    # It must stay trainable entering T2, then freeze right after T2 to protect T2 during T3.
+    r3b_frozen: set[int] = set()
+    r3b_stages = [
+        ("T1", {"task": [2846, 67, 214, 0], "fw_replay": [5, 1191, 0, 0], "synth": [1, 476, 0, 0]}),
+        ("T2", {"task": [0, 3099, 3, 0], "fw_replay": [1, 1228, 0, 0], "synth": [0, 469, 0, 0]}),
+        ("T3", {"task": [0, 47, 3, 3072], "fw_replay": [0, 1082, 0, 97], "synth": [0, 499, 0, 0]}),
+    ]
+    r3b_history = []
+    for _st, src in r3b_stages:
+        dom = p35._resolve_stage_dominant_task_slot(src)
+        assert dom is not None
+        r3b_frozen.add(dom)
+        r3b_history.append(sorted(r3b_frozen))
+    assert r3b_history == [[0], [0, 1], [0, 1, 3]]
+    assert 1 not in r3b_history[0]  # slot 1 stays trainable for T2!
+    assert 1 in r3b_history[1]      # slot 1 frozen after T2 to protect T2 during T3!
+
+
+@requires_torch
+def test_freeze_locked_slots_mixed_rank_zero_grads():
+    model = pretrain.ArmModel(_tiny_cfg(n_layers=4, seed=23))
+    stack = moe_experts.attach_adapter_moe(
+        model,
+        moe_experts.ExpertConfig(
+            n_experts=4, max_experts=4, rank=4, alpha=8.0,
+            expert_ranks=(2, 4, 2, 4), expert_alphas=(4.0, 8.0, 4.0, 8.0),
+            routing="proto", proto_layer=2, sim_threshold=0.5,
+            split_layer=2, seed=23,
+        ),
+    )
+    for p in stack.expert_parameters():
+        p.grad = torch.ones_like(p)
+    zeroed = stack.zero_locked_grads({1, 2})
+    assert zeroed > 0
+    for block in stack.blocks:
+        for group in block._groups:
+            experts = group["experts"]
+            for p in group["params"].values():
+                for pos, e in enumerate(experts):
+                    if e in (1, 2):
+                        assert float(p.grad[pos].abs().max().item()) == 0.0
+                    else:
+                        assert float(p.grad[pos].abs().min().item()) == 1.0
+
+
+@requires_torch
+def test_freeze_locked_slots_end_to_end_tiny_cl_and_prereg(tmp_path: Path):
+    up_dir = _make_fake_upcycle_dir(tmp_path)
+    cl_dir, ev_dir, ev_s_dir = _make_fake_cl_dirs(tmp_path)
+    base = [
+        "--mode", "cl_eval", "--cl-arm", "B2_PROTO",
+        "--data-dir", str(up_dir),
+        "--cl-data-dir", str(cl_dir),
+        "--eval-dir", str(ev_dir),
+        "--eval-shift-dir", str(ev_s_dir),
+        "--out-dir", str(tmp_path / "out"),
+        "--split-layer", "1", "--rank", "4", "--alpha", "8.0",
+        "--sim-threshold", "0.50",
+        "--centroid-windows-per-file", "8", "--centroid-seed", "0",
+        "--batch-size", "2", "--grad-accum", "1",
+        "--steps-per-task", "2", "--max-steps", "6",
+        "--max-eval-bytes", "80100",
+        "--device", "cpu", "--precision", "fp32", "--tiny-model",
+        "--centered-l6-proto",
+    ]
+    h_off = p35.run_cl_eval(p35.build_parser().parse_args(base + ["--print-prereg-hash"]))["prereg_hash"]
+    h_on1 = p35.run_cl_eval(p35.build_parser().parse_args(base + ["--freeze-locked-slots", "--print-prereg-hash"]))["prereg_hash"]
+    h_on2 = p35.run_cl_eval(p35.build_parser().parse_args(base + ["--freeze-locked-slots", "--print-prereg-hash"]))["prereg_hash"]
+    assert h_on1 == h_on2 and h_on1 != h_off
+
+    res = p35.run_cl_eval(p35.build_parser().parse_args(base + ["--freeze-locked-slots"]))
+    assert res["status"] == "COMPLETED"
+    fls = res["freeze_locked_slots"]
+    assert fls["enabled"] is True
+    assert fls["policy"] == "dominant_task_slot_at_stage_end"
+    assert len(fls["stage_events"]) == 3
+    for st in ("T2", "T3"):
+        chk = fls["stage_checks"][st]
+        assert chk["all_bit_equal"] is True
+        assert chk["max_abs_diff"] == 0.0
+
+    # Validation guards
+    with pytest.raises(ValueError, match="B2_PROTO"):
+        p35.run_cl_eval(p35.build_parser().parse_args([
+            "--mode", "cl_eval", "--cl-arm", "B0", "--freeze-locked-slots", "--tiny-model",
+        ]))
+    with pytest.raises(ValueError, match="cl_eval"):
+        p35.run_upcycle_or_cpt(p35.build_parser().parse_args([
+            "--mode", "cpt", "--freeze-locked-slots", "--tiny-model",
+        ]))

@@ -622,6 +622,9 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
             )
         else:
             payload["phase35_data_identity"] = _phase35_data_identity(Path(args.data_dir))
+    if bool(getattr(args, "freeze_locked_slots", False)):
+        payload["freeze_locked_slots"] = True
+        payload["freeze_locked_slots_policy"] = "dominant_task_slot_at_stage_end"
     return payload
 
 
@@ -751,6 +754,112 @@ def _record_proto_eval_routing(
     return hist
 
 
+def _resolve_stage_dominant_task_slot(
+    source_routing: Mapping[str, Sequence[int]],
+) -> int | None:
+    """Return the slot that received the most ``task`` docs in a stage.
+
+    Used by ``--freeze-locked-slots`` at ``end_proto_stage`` so we freeze each
+    completed task's own dominant slot without prematurely freezing a shared
+    ``fw_replay`` slot (which in ``r3b`` / ``phase35`` ``th=0.50`` is later
+    claimed as ``T2``'s dominant task slot, and in ``W1`` / ``cl_train``
+    ``th=0.20`` continues receiving active ``fw_replay`` docs).
+    """
+    task_counts = [int(v) for v in (source_routing.get("task") or ())]
+    if not task_counts or max(task_counts) <= 0:
+        return None
+    return int(np.argmax(task_counts))
+
+
+def _snapshot_frozen_slots(stack, frozen_slots: set[int]) -> dict[int, dict[str, Any]]:
+    """Snapshot CPU copies of all tensors for every slot in ``frozen_slots``."""
+    return {
+        int(slot): {
+            name: tensor.detach().cpu().clone()
+            for name, tensor in stack.export_expert_state(int(slot)).items()
+        }
+        for slot in sorted(frozen_slots)
+    }
+
+
+def _verify_frozen_slots_unchanged(
+    stack, snapshots: Mapping[int, Mapping[str, Any]]
+) -> dict[str, Any]:
+    """Compare current frozen-slot tensors against stage-end snapshots."""
+    torch = pretrain.torch
+    per_slot: dict[str, dict[str, Any]] = {}
+    max_diff = 0.0
+    all_equal = True
+    for slot in sorted(snapshots):
+        snap = snapshots[slot]
+        cur = stack.export_expert_state(int(slot))
+        slot_max = 0.0
+        slot_equal = True
+        for name, ref in snap.items():
+            cur_cpu = cur[name].detach().cpu()
+            if not bool(torch.equal(cur_cpu, ref)):
+                slot_equal = False
+                diff = float((cur_cpu.float() - ref.float()).abs().max().item())
+                if diff > slot_max:
+                    slot_max = diff
+        if slot_max > max_diff:
+            max_diff = slot_max
+        if not slot_equal:
+            all_equal = False
+        per_slot[str(slot)] = {
+            "bit_equal": slot_equal,
+            "max_abs_diff": float(slot_max),
+        }
+    return {
+        "checked_slots": [int(s) for s in sorted(snapshots)],
+        "all_bit_equal": all_equal,
+        "max_abs_diff": float(max_diff),
+        "per_slot": per_slot,
+    }
+
+
+def _apply_freeze_step_guard(
+    stack,
+    optimizer,
+    all_params: Sequence[Any],
+    *,
+    selected_union: set[int],
+    frozen_slots: set[int],
+    grad_clip: float,
+    scaler=None,
+) -> tuple[bool, int]:
+    """Execute one optimizer step with bit-exact protection for ``frozen_slots``.
+
+    Returns ``(stepped, zeroed_grad_rows)``.  When every routed expert in the
+    step is frozen (all-locked batch), skips ``unscale_`` / ``clip`` / ``step``
+    cleanly so no NaN, div-by-zero, weight decay, momentum update, or
+    ``GradScaler`` state transition occurs.
+    """
+    torch = pretrain.torch
+    active_unlocked = set(int(v) for v in selected_union) - set(int(v) for v in frozen_slots)
+    if frozen_slots and not active_unlocked:
+        optimizer.zero_grad(set_to_none=True)
+        return False, 0
+
+    if scaler is not None:
+        scaler.unscale_(optimizer)
+    if not phase4a._grads_finite(all_params):
+        return False, -1  # sentinel: caller handles non-finite overflow
+
+    zeroed = stack.zero_locked_grads(frozen_slots) if frozen_slots else 0
+    stack.protect_unselected(
+        optimizer, selected=selected_union, locked=frozen_slots or None
+    )
+    torch.nn.utils.clip_grad_norm_(all_params, float(grad_clip))
+    if scaler is not None:
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        optimizer.step()
+    stack.restore_unselected(optimizer)
+    return True, zeroed
+
+
 # ---------------------------------------------------------------------------
 # Mode 1 & 2: upcycle (Core-v2) / cpt (Core-v1-CPT null control)
 # ---------------------------------------------------------------------------
@@ -758,6 +867,8 @@ def run_upcycle_or_cpt(args) -> dict[str, Any]:
     torch = pretrain.torch
     if str(getattr(args, "proto_mean_source", "phase35")) == "cl_train":
         raise ValueError("--proto-mean-source cl_train requires --mode cl_eval --centered-l6-proto")
+    if bool(getattr(args, "freeze_locked_slots", False)):
+        raise ValueError("--freeze-locked-slots requires --mode cl_eval with a proto router arm")
     t_start = time.perf_counter()
     device = _resolve_device(args.device)
     is_upcycle = args.mode == "upcycle"
@@ -1168,10 +1279,13 @@ def run_cl_eval(args) -> dict[str, Any]:
         raise ValueError(f"unsupported --cl-arm {cl_arm!r}; choose B0, B2_COSINE_PROTO, B2_PROTO")
     centered_l6 = bool(getattr(args, "centered_l6_proto", False))
     proto_mean_source = str(getattr(args, "proto_mean_source", "phase35"))
+    freeze_locked_slots = bool(getattr(args, "freeze_locked_slots", False))
     if proto_mean_source == "cl_train" and not centered_l6:
         raise ValueError("--proto-mean-source cl_train requires --centered-l6-proto")
     if centered_l6 and cl_arm != "B2_PROTO":
         raise ValueError("--centered-l6-proto requires --cl-arm B2_PROTO")
+    if freeze_locked_slots and cl_arm not in ("B2_PROTO", "B2_COSINE_PROTO"):
+        raise ValueError("--freeze-locked-slots requires --cl-arm B2_PROTO or B2_COSINE_PROTO")
 
     corpus = cl_data.load_corpus(Path(args.cl_data_dir), verify_disjoint=True)
     prereg = _prereg_dict(args, mode=f"cl_eval:{cl_arm}", data_identity=corpus.file_identity())
@@ -1458,6 +1572,15 @@ def run_cl_eval(args) -> dict[str, Any]:
     tokens_trained = 0
     skipped_steps_total = 0
     overflow_skips_total = 0
+    all_locked_steps_total = 0
+    frozen_slots: set[int] = set(locked_slots)
+    frozen_snapshots: dict[int, dict[str, Any]] = (
+        _snapshot_frozen_slots(stack, frozen_slots)
+        if freeze_locked_slots and frozen_slots
+        else {}
+    )
+    freeze_stage_events: list[dict[str, Any]] = []
+    freeze_stage_checks: dict[str, Any] = {}
     training_seconds = 0.0
     previous_label = "T0"
 
@@ -1494,10 +1617,13 @@ def run_cl_eval(args) -> dict[str, Any]:
         )
         losses: list[float] = []
         skipped_stage = 0
+        all_locked_steps_stage = 0
+        zeroed_grad_rows_stage = 0
         dropped_sum = 0.0
         dropped_micros = 0
         routing_counts = [0] * stack.n_experts
         source_routing = {name: [0] * stack.n_experts for name in cl_data.SOURCE_ORDER}
+        frozen_before_stage = sorted(frozen_slots)
         t_stage = time.perf_counter()
         tokens_stage = 0
         model.train()
@@ -1554,31 +1680,61 @@ def run_cl_eval(args) -> dict[str, Any]:
                         source_routing[src_name][ei] += 1
                         selected_union.add(ei)
 
-            if finite and scaler is not None:
-                scaler.unscale_(optimizer)
-                unscaled = True
-            if finite and not phase4a._grads_finite(all_params):
-                finite = False
             if not finite:
                 skipped_stage += 1
                 skipped_steps_total += 1
                 if scaler is not None:
                     overflow_skips_total += 1
                 optimizer.zero_grad(set_to_none=True)
-                if scaler is not None and unscaled:
-                    scaler.update()
                 continue
 
-            stack.protect_unselected(
-                optimizer, selected=selected_union, locked=locked_slots or None
-            )
-            torch.nn.utils.clip_grad_norm_(all_params, float(args.grad_clip))
-            if scaler is not None:
-                scaler.step(optimizer)
-                scaler.update()
+            if freeze_locked_slots:
+                stepped, zeroed = _apply_freeze_step_guard(
+                    stack,
+                    optimizer,
+                    all_params,
+                    selected_union=selected_union,
+                    frozen_slots=frozen_slots,
+                    grad_clip=float(args.grad_clip),
+                    scaler=scaler,
+                )
+                if zeroed == -1:
+                    skipped_stage += 1
+                    skipped_steps_total += 1
+                    if scaler is not None:
+                        overflow_skips_total += 1
+                    optimizer.zero_grad(set_to_none=True)
+                    if scaler is not None:
+                        scaler.update()
+                    continue
+                if not stepped:
+                    all_locked_steps_stage += 1
+                    all_locked_steps_total += 1
+                else:
+                    zeroed_grad_rows_stage += zeroed
             else:
-                optimizer.step()
-            stack.restore_unselected(optimizer)
+                if scaler is not None:
+                    scaler.unscale_(optimizer)
+                    unscaled = True
+                if not phase4a._grads_finite(all_params):
+                    skipped_stage += 1
+                    skipped_steps_total += 1
+                    if scaler is not None:
+                        overflow_skips_total += 1
+                    optimizer.zero_grad(set_to_none=True)
+                    if scaler is not None and unscaled:
+                        scaler.update()
+                    continue
+                stack.protect_unselected(
+                    optimizer, selected=selected_union, locked=frozen_slots or None
+                )
+                torch.nn.utils.clip_grad_norm_(all_params, float(args.grad_clip))
+                if scaler is not None:
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    optimizer.step()
+                stack.restore_unselected(optimizer)
             losses.append(step_loss / float(args.grad_accum))
             tokens_stage += int(args.batch_size) * int(args.grad_accum) * seq_len
             global_step += 1
@@ -1586,12 +1742,53 @@ def run_cl_eval(args) -> dict[str, Any]:
         stage_elapsed = time.perf_counter() - t_stage
         training_seconds += stage_elapsed
         tokens_trained += tokens_stage
+        frozen_check = None
+        if freeze_locked_slots and frozen_snapshots:
+            frozen_check = _verify_frozen_slots_unchanged(stack, frozen_snapshots)
+            freeze_stage_checks[stage_name] = frozen_check
+            if not frozen_check["all_bit_equal"]:
+                raise RuntimeError(
+                    f"frozen-slot immutability violated during stage {stage_name}: "
+                    f"max_abs_diff={frozen_check['max_abs_diff']}"
+                )
         stack.end_proto_stage(stage_name)
+        newly_frozen_slot = None
+        already_frozen = False
+        if freeze_locked_slots:
+            dom_slot = _resolve_stage_dominant_task_slot(source_routing)
+            if dom_slot is not None:
+                newly_frozen_slot = int(dom_slot)
+                already_frozen = newly_frozen_slot in frozen_slots
+                if not already_frozen:
+                    frozen_slots.add(newly_frozen_slot)
+                    frozen_snapshots[newly_frozen_slot] = _snapshot_frozen_slots(
+                        stack, {newly_frozen_slot}
+                    )[newly_frozen_slot]
+            freeze_stage_events.append(
+                {
+                    "stage": stage_name,
+                    "frozen_before": frozen_before_stage,
+                    "dom_task_slot": newly_frozen_slot,
+                    "already_frozen": already_frozen,
+                    "frozen_after": sorted(frozen_slots),
+                    "router_proto_locked_after": (
+                        [i for i, v in enumerate(stack.router.proto_locked.tolist()) if v]
+                        if is_proto else []
+                    ),
+                    "all_locked_steps": all_locked_steps_stage,
+                    "zeroed_grad_rows": zeroed_grad_rows_stage,
+                }
+            )
         stages_done[stage_name] = {
             "stage": stage_name,
             "steps": stage_steps,
             "steps_completed": stage_steps - skipped_stage,
             "skipped_steps": skipped_stage,
+            "all_locked_steps": all_locked_steps_stage,
+            "zeroed_grad_rows": zeroed_grad_rows_stage,
+            "frozen_slots_before": frozen_before_stage,
+            "frozen_slots_after": sorted(frozen_slots),
+            "frozen_slots_check": frozen_check,
             "tokens": tokens_stage,
             "tok_per_s": float(tokens_stage) / max(1e-6, stage_elapsed),
             "elapsed_s": float(stage_elapsed),
@@ -1645,6 +1842,14 @@ def run_cl_eval(args) -> dict[str, Any]:
         "resolved_sim_threshold": resolved_sim_threshold,
         "centered_l6_proto": centered_l6_meta,
         "locked_pretrain_slots": sorted(locked_slots),
+        "freeze_locked_slots": {
+            "enabled": freeze_locked_slots,
+            "policy": "dominant_task_slot_at_stage_end" if freeze_locked_slots else None,
+            "frozen_slots_final": sorted(frozen_slots) if freeze_locked_slots else sorted(locked_slots),
+            "all_locked_steps_total": all_locked_steps_total,
+            "stage_events": freeze_stage_events,
+            "stage_checks": freeze_stage_checks,
+        },
         "sim_diagnostics": sim_diagnostics,
         "param_accounting": {
             "core_params": core_count,
@@ -1734,6 +1939,15 @@ def build_parser() -> argparse.ArgumentParser:
         default="phase35",
         choices=("phase35", "cl_train"),
         help="leak-free source for centered L6 proto_mean (default: phase35)",
+    )
+    p.add_argument(
+        "--freeze-locked-slots",
+        action="store_true",
+        help=(
+            "after each CL stage finishes, freeze LoRA weights and AdamW state "
+            "for that stage's dominant task slot (plus any pretrain locked slots) "
+            "so leaked docs in later stages are read-only inference"
+        ),
     )
     p.add_argument("--centroid-windows-per-file", type=int, default=256)
     p.add_argument("--centroid-seed", type=int, default=0)
