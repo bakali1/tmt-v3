@@ -68,6 +68,7 @@ from tmt3.cl import train as cl_train  # noqa: E402
 from tmt3.cl import upload as cl_upload  # noqa: E402
 from tmt3.config import hash_payload  # noqa: E402
 from tmt3.core import param_roles  # noqa: E402
+from tmt3.eval import ce_ruler  # noqa: E402
 from tmt3.moe import experts as moe_experts  # noqa: E402
 from tmt3.train import pretrain  # noqa: E402
 
@@ -256,6 +257,46 @@ def compute_param_accounting(
             "(W' = W + s*B@A); Core-v2 CL runs 4 locked pretrain + 3 active CL "
             "routed experts (7 total) under the ADR-0027 <=15% live adapter cap."
         ),
+    }
+
+
+def compute_joint_param_accounting(
+    *,
+    d_model: int,
+    d_ff: int,
+    n_layers: int,
+    split_layer: int,
+    rank: int,
+    alpha: float,
+    core_params: int = CORE_V1_PARAMS,
+) -> dict[str, Any]:
+    """Exact JOINT single-adapter accounting (zero router/trainable params)."""
+    upper_layers = int(n_layers) - int(split_layer)
+    per_layer = (
+        4 * (d_model * rank + rank * d_model)
+        + 3 * (d_model * rank + rank * d_ff)
+    )
+    per_expert = per_layer * upper_layers
+    denom = float(core_params) if core_params > 0 else 1.0
+    return {
+        "core_params": int(core_params),
+        "n_layers": int(n_layers),
+        "split_layer": int(split_layer),
+        "upper_layers": int(upper_layers),
+        "rank": int(rank),
+        "alpha": float(alpha),
+        "scale": float(alpha) / float(rank),
+        "per_layer_per_expert": int(per_layer),
+        "per_expert": int(per_expert),
+        "trainable_adapter_params": int(per_expert),
+        "router_params": 0,
+        "router_trainable_params": 0,
+        "pct_of_core": round(100.0 * per_expert / denom, 2),
+        "within_15pct": bool(per_expert <= ADR0027_CAP * core_params),
+        "n_experts": 1,
+        "max_experts": 1,
+        "routing": "oracle",
+        "use_shared_expert": False,
     }
 
 
@@ -505,6 +546,427 @@ def load_core_v2_package(path: Path) -> tuple[dict[str, Any], dict[str, np.ndarr
 
 
 # ---------------------------------------------------------------------------
+# Compact adapter bundle (save/load + guarded Hugging Face upload)
+# ---------------------------------------------------------------------------
+ADAPTER_BUNDLE_FILES = ("adapter.npz", "config.json", "manifest.json")
+_ADAPTER_BUNDLE_PROTO_BUFFERS = (
+    "proto_centroids",
+    "proto_counts",
+    "proto_filled",
+    "proto_locked",
+)
+HF_FORBIDDEN_REPO = "bakali1/tmt3-check-points"
+HF_UPLOAD_PREFIX_ROOT = "adr0006_gap_to_joint/"
+
+
+def _bundle_file_entry(path: Path) -> dict[str, Any]:
+    return {
+        "sha256": _sha256_file(path),
+        "bytes": int(path.stat().st_size),
+    }
+
+
+def _verify_adapter_bundle(adapter_dir: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
+    """Read and integrity-check the manifest/config before any restore/upload."""
+    bundle_dir = Path(adapter_dir)
+    manifest_path = bundle_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"missing adapter bundle manifest: {manifest_path}")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"invalid adapter bundle manifest JSON: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError("adapter bundle manifest must be a JSON object")
+    files = manifest.get("files")
+    if not isinstance(files, dict):
+        raise ValueError("adapter bundle manifest is missing a 'files' mapping")
+    paths = {
+        "adapter.npz": bundle_dir / "adapter.npz",
+        "config.json": bundle_dir / "config.json",
+        "manifest.json": manifest_path,
+    }
+    for name in ("adapter.npz", "config.json"):
+        entry = files.get(name)
+        if not isinstance(entry, dict):
+            raise ValueError(f"adapter bundle manifest does not record {name!r}")
+        path = paths[name]
+        if not path.is_file():
+            raise FileNotFoundError(f"missing adapter bundle file: {path}")
+        expected_sha = str(entry.get("sha256", ""))
+        expected_bytes = entry.get("bytes")
+        actual_bytes = int(path.stat().st_size)
+        if expected_bytes is not None and actual_bytes != int(expected_bytes):
+            raise ValueError(
+                f"adapter bundle {name} size mismatch: manifest {expected_bytes} "
+                f"!= file {actual_bytes}"
+            )
+        actual_sha = _sha256_file(path)
+        if not expected_sha or actual_sha != expected_sha:
+            raise ValueError(
+                f"adapter bundle {name} sha256 mismatch: manifest "
+                f"{expected_sha[:16]}... != file {actual_sha[:16]}..."
+            )
+    try:
+        config = json.loads(paths["config.json"].read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"invalid adapter bundle config JSON: {exc}") from exc
+    if not isinstance(config, dict):
+        raise ValueError("adapter bundle config must be a JSON object")
+    return manifest, config, {name: str(path) for name, path in paths.items()}
+
+
+def _adapter_bundle_params(model, stack) -> dict[str, Any]:
+    params: dict[str, Any] = {}
+    for name, param in model.named_parameters():
+        if name.startswith("moe."):
+            params[name] = param
+    if not params and stack is not None:
+        for name, param in stack.named_parameters():
+            key = name if name.startswith("moe.") else f"moe.{name}"
+            params[key] = param
+    return params
+
+
+def _adapter_bundle_router_buffers(stack) -> dict[str, Any]:
+    router = getattr(stack, "router", None)
+    if router is None:
+        return {}
+    out: dict[str, Any] = {}
+    for bname in _ADAPTER_BUNDLE_PROTO_BUFFERS:
+        if hasattr(router, bname):
+            out[f"moe.router.{bname}"] = getattr(router, bname)
+    mean = getattr(router, "proto_mean", None)
+    if mean is not None and float(mean.abs().max().item()) > 0.0:
+        out["moe.router.proto_mean"] = mean
+    return out
+
+
+def save_adapter_bundle(
+    out_dir: str | Path,
+    model,
+    stack,
+    metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Save a compact, checksummed adapter bundle (params + proto buffers)."""
+    bundle_dir = Path(out_dir)
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    meta = dict(metadata or {})
+    params = _adapter_bundle_params(model, stack)
+    buffers = _adapter_bundle_router_buffers(stack)
+    arrays: dict[str, np.ndarray] = {}
+    for name, param in params.items():
+        arrays[name] = param.detach().cpu().numpy().copy()
+    for name, buf in buffers.items():
+        arrays[name] = buf.detach().cpu().numpy().copy()
+    adapter_path = bundle_dir / "adapter.npz"
+    np.savez(adapter_path, **arrays)
+
+    cfg = getattr(stack, "config", None) if stack is not None else None
+    router = getattr(stack, "router", None) if stack is not None else None
+    router_cfg = getattr(router, "config", None) if router is not None else None
+    config: dict[str, Any] = {
+        "arm": meta.get("arm", meta.get("cl_arm", "JOINT" if getattr(cfg, "routing", None) == "oracle" else "B0")),
+        "cl_arm": meta.get("cl_arm", meta.get("arm", "JOINT" if getattr(cfg, "routing", None) == "oracle" else "B0")),
+        "order_free_joint": meta.get("order_free_joint", False),
+        "rank": int(meta.get("rank", getattr(cfg, "rank", 0) or 0)),
+        "alpha": float(meta.get("alpha", getattr(cfg, "alpha", 0.0) or 0.0)),
+        "split_layer": int(
+            meta.get(
+                "split_layer",
+                getattr(stack, "split_layer", getattr(cfg, "split_layer", 0)) if stack is not None else 0,
+            )
+        ),
+        "n_experts": int(
+            meta.get(
+                "n_experts",
+                getattr(cfg, "n_experts", getattr(stack, "n_experts", 0)) if stack is not None else 0,
+            )
+        ),
+        "max_experts": int(
+            meta.get(
+                "max_experts",
+                getattr(cfg, "max_experts", getattr(stack, "n_experts", 0)) if stack is not None else 0,
+            )
+        ),
+        "routing": str(meta.get("routing", getattr(cfg, "routing", "oracle"))),
+        "sim_threshold": float(meta.get("sim_threshold", getattr(cfg, "sim_threshold", 0.0) or 0.0)),
+        "resolved_sim_threshold": float(
+            meta.get(
+                "resolved_sim_threshold",
+                getattr(router_cfg, "sim_threshold", getattr(cfg, "sim_threshold", 0.0))
+                if router_cfg is not None
+                else 0.0,
+            )
+        ),
+        "centered_l6_proto": meta.get("centered_l6_proto", False),
+        "freeze_locked_slots": bool(meta.get("freeze_locked_slots", False)),
+        "locked_pretrain_slots": [int(v) for v in (meta.get("locked_pretrain_slots") or [])],
+        "frozen_slots_final": [int(v) for v in (meta.get("frozen_slots_final") or [])],
+        "core_version_hash": str(
+            meta.get(
+                "core_version_hash",
+                moe_experts.compute_core_version_hash(model) if model is not None else "",
+            )
+        ),
+        "seed": int(meta.get("seed", getattr(cfg, "seed", 0) or 0)),
+        "prereg_hash": meta.get("prereg_hash"),
+        "git_sha": str(meta.get("git_sha", _git_sha())),
+    }
+    config_path = bundle_dir / "config.json"
+    config_path.write_text(
+        json.dumps(_jsonable(config), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    param_count = int(sum(int(param.numel()) for param in params.values()))
+    manifest = {
+        "files": {
+            "adapter.npz": _bundle_file_entry(adapter_path),
+            "config.json": _bundle_file_entry(config_path),
+        },
+        "param_count": param_count,
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    manifest_path = bundle_dir / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(_jsonable(manifest), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return {
+        "dir": str(bundle_dir),
+        "path": str(bundle_dir),
+        "adapter_path": str(adapter_path),
+        "config_path": str(config_path),
+        "manifest_path": str(manifest_path),
+        "files": _jsonable(manifest["files"]),
+        "param_count": param_count,
+        "config": _jsonable(config),
+        "manifest": _jsonable(manifest),
+    }
+
+
+def load_adapter_bundle(
+    adapter_dir: str | Path,
+    model,
+    stack,
+    device=None,
+) -> dict[str, Any]:
+    """Verify and restore a saved adapter bundle in place (data_ptr stable)."""
+    torch = pretrain.torch
+    if torch is None:
+        raise RuntimeError("adapter bundle loading needs torch; set TMT_TORCH_SITE")
+    bundle_dir = Path(adapter_dir)
+    manifest, config, paths = _verify_adapter_bundle(bundle_dir)
+    adapter_path = Path(paths["adapter.npz"])
+    params = _adapter_bundle_params(model, stack)
+    required_buffers: dict[str, Any] = {}
+    optional_buffers: dict[str, Any] = {}
+    router = getattr(stack, "router", None)
+    if router is not None:
+        for bname in _ADAPTER_BUNDLE_PROTO_BUFFERS:
+            if hasattr(router, bname):
+                required_buffers[f"moe.router.{bname}"] = getattr(router, bname)
+        mean = getattr(router, "proto_mean", None)
+        if mean is not None:
+            optional_buffers["moe.router.proto_mean"] = mean
+    expected = set(params) | set(required_buffers)
+    allowed = expected | set(optional_buffers)
+    try:
+        with np.load(adapter_path, allow_pickle=False) as npz:
+            keys = set(npz.files)
+            missing = sorted(expected - keys)
+            if missing:
+                raise ValueError(
+                    f"adapter bundle is missing arrays for: {', '.join(missing[:8])}"
+                )
+            extra = sorted(keys - allowed)
+            if extra:
+                raise ValueError(
+                    f"adapter bundle has unexpected arrays: {', '.join(extra[:8])}"
+                )
+            arrays = {name: np.asarray(npz[name]) for name in npz.files}
+    except (ValueError, FileNotFoundError, RuntimeError):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"cannot read adapter bundle {adapter_path}: {exc}") from exc
+
+    # Validate every array shape before mutating any target tensor so a
+    # malformed bundle is rejected atomically (no partial restore).
+    for name, param in params.items():
+        arr = arrays[name]
+        if tuple(arr.shape) != tuple(param.shape):
+            raise ValueError(
+                f"adapter bundle shape mismatch for {name}: "
+                f"{tuple(arr.shape)} != {tuple(param.shape)}"
+            )
+    for name, buf in required_buffers.items():
+        arr = arrays[name]
+        if tuple(arr.shape) != tuple(buf.shape):
+            raise ValueError(
+                f"adapter bundle shape mismatch for {name}: "
+                f"{tuple(arr.shape)} != {tuple(buf.shape)}"
+            )
+    for name, buf in optional_buffers.items():
+        if name not in arrays:
+            continue
+        arr = arrays[name]
+        if tuple(arr.shape) != tuple(buf.shape):
+            raise ValueError(
+                f"adapter bundle shape mismatch for {name}: "
+                f"{tuple(arr.shape)} != {tuple(buf.shape)}"
+            )
+
+    try:
+        with torch.no_grad():
+            restored_params = 0
+            restored_param_elements = 0
+            for name, param in params.items():
+                ptr_before = int(param.data_ptr())
+                value = torch.from_numpy(arrays[name]).to(
+                    device=param.device, dtype=param.dtype
+                )
+                param.copy_(value)
+                if int(param.data_ptr()) != ptr_before:
+                    raise RuntimeError(
+                        f"adapter bundle restore changed data_ptr for {name}"
+                    )
+                restored_params += 1
+                restored_param_elements += int(param.numel())
+            restored_buffers: list[str] = []
+            for name, buf in required_buffers.items():
+                ptr_before = int(buf.data_ptr())
+                value = torch.from_numpy(arrays[name]).to(
+                    device=buf.device, dtype=buf.dtype
+                )
+                buf.copy_(value)
+                if int(buf.data_ptr()) != ptr_before:
+                    raise RuntimeError(
+                        f"adapter bundle restore changed data_ptr for {name}"
+                    )
+                restored_buffers.append(name)
+            for name, buf in optional_buffers.items():
+                ptr_before = int(buf.data_ptr())
+                if name not in arrays:
+                    # An uncentered bundle carries no proto_mean: clear the
+                    # target mean in place so the restored router is exactly
+                    # the saved one (data_ptr unchanged).
+                    buf.zero_()
+                    if int(buf.data_ptr()) != ptr_before:
+                        raise RuntimeError(
+                            f"adapter bundle restore changed data_ptr for {name}"
+                        )
+                    continue
+                value = torch.from_numpy(arrays[name]).to(
+                    device=buf.device, dtype=buf.dtype
+                )
+                buf.copy_(value)
+                if int(buf.data_ptr()) != ptr_before:
+                    raise RuntimeError(
+                        f"adapter bundle restore changed data_ptr for {name}"
+                    )
+                restored_buffers.append(name)
+    except (ValueError, FileNotFoundError, RuntimeError):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"cannot read adapter bundle {adapter_path}: {exc}") from exc
+    return {
+        "dir": str(bundle_dir),
+        "path": str(bundle_dir),
+        "adapter_dir": str(bundle_dir),
+        "adapter_path": str(adapter_path),
+        "config_path": paths["config.json"],
+        "manifest_path": paths["manifest.json"],
+        "config": config,
+        "manifest": manifest,
+        "param_count": int(sum(int(p.numel()) for p in params.values())),
+        "restored_params": int(restored_params),
+        "restored_param_elements": int(restored_param_elements),
+        "restored_buffers": list(restored_buffers),
+    }
+
+
+def _validate_hf_upload_target(repo_id: Any, prefix: Any) -> tuple[str, str]:
+    if not isinstance(repo_id, str) or not repo_id.strip():
+        raise ValueError("Hugging Face upload requires a non-empty repo_id")
+    repo = repo_id.strip()
+    if repo.lower() == HF_FORBIDDEN_REPO:
+        raise ValueError(
+            f"refusing to upload adapter bundle to forbidden repo {HF_FORBIDDEN_REPO!r}"
+        )
+    if not isinstance(prefix, str) or not prefix:
+        raise ValueError("Hugging Face upload requires a non-empty prefix")
+    if not prefix.startswith(HF_UPLOAD_PREFIX_ROOT):
+        raise ValueError(
+            f"Hugging Face upload prefix must start with {HF_UPLOAD_PREFIX_ROOT!r}, "
+            f"got {prefix!r}"
+        )
+    segments = prefix.replace("\\", "/").split("/")
+    if any(segment == ".." for segment in segments):
+        raise ValueError(f"Hugging Face upload prefix must not contain '..': {prefix!r}")
+    return repo, prefix.rstrip("/")
+
+
+def upload_adapter_bundle_to_hf(
+    adapter_dir: str | Path,
+    *,
+    repo_id: str,
+    prefix: str,
+) -> dict[str, Any]:
+    """Guarded upload of a verified adapter bundle to a Hugging Face repo."""
+    repo, clean_prefix = _validate_hf_upload_target(repo_id, prefix)
+    bundle_dir = Path(adapter_dir)
+    manifest, config, paths = _verify_adapter_bundle(bundle_dir)
+    from huggingface_hub import HfApi  # imported only after all guards pass
+
+    api = HfApi()
+    uploaded: list[dict[str, Any]] = []
+    files = manifest.get("files", {})
+    for name in ADAPTER_BUNDLE_FILES:
+        path = bundle_dir / name
+        if not path.is_file():
+            raise FileNotFoundError(f"missing adapter bundle file: {path}")
+        if name == "manifest.json":
+            size = int(path.stat().st_size)
+            sha = _sha256_file(path)
+        else:
+            entry = files[name]
+            size = int(entry.get("bytes", path.stat().st_size))
+            sha = str(entry.get("sha256", _sha256_file(path)))
+        remote = f"{clean_prefix}/{name}"
+        result = api.upload_file(
+            path_or_fileobj=str(path),
+            path_in_repo=remote,
+            repo_id=repo,
+        )
+        try:
+            json.dumps(result)
+            result_value: Any = _jsonable(result)
+        except Exception:  # noqa: BLE001
+            result_value = str(result)
+        uploaded.append(
+            {
+                "name": name,
+                "path": str(path),
+                "path_in_repo": remote,
+                "bytes": size,
+                "sha256": sha,
+                "result": result_value,
+            }
+        )
+    return {
+        "status": "UPLOADED",
+        "repo_id": repo,
+        "prefix": clean_prefix,
+        "uploaded": uploaded,
+        "files": uploaded,
+        "num_files": len(uploaded),
+        "total_bytes": int(sum(int(item["bytes"]) for item in uploaded)),
+        "config": config,
+        "manifest": manifest,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Forward helper & scaler check
 # ---------------------------------------------------------------------------
 def _forward_loss(forward_model, inputs: np.ndarray, targets: np.ndarray, device, use_amp: bool):
@@ -625,6 +1087,9 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
     if bool(getattr(args, "freeze_locked_slots", False)):
         payload["freeze_locked_slots"] = True
         payload["freeze_locked_slots_policy"] = "dominant_task_slot_at_stage_end"
+    if bool(getattr(args, "order_free_joint", False)):
+        payload["order_free_joint"] = True
+        payload["order_free_joint_perm_seed"] = int(args.seed) + 100003
     return payload
 
 
@@ -754,6 +1219,792 @@ def _record_proto_eval_routing(
     return hist
 
 
+def _router_n_experts(stack) -> int:
+    for path in (
+        (stack, "n_experts"),
+        (getattr(stack, "router", None), "config.n_experts"),
+        (getattr(stack, "router", None), "config"),
+    ):
+        obj, attr = path
+        if obj is None:
+            continue
+        if attr == "config":
+            n = getattr(obj, "n_experts", None)
+            if n is not None:
+                return int(n)
+            continue
+        value = getattr(obj, attr, None)
+        if value is not None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                pass
+    buf = getattr(getattr(stack, "router", None), "proto_centroids", None)
+    if buf is not None and getattr(buf, "ndim", 0) >= 1:
+        return int(buf.shape[0])
+    return 0
+
+
+def _resolve_unpinned_expected_slot(expected_slot, expected_slots, domain, set_name):
+    """Resolve one unit's expected slot from scalar/mapping/per-domain input."""
+    if expected_slot is not None:
+        try:
+            return int(expected_slot)
+        except (TypeError, ValueError):
+            return None
+    if expected_slots is None or isinstance(expected_slots, (list, tuple, np.ndarray)):
+        return None
+    if isinstance(expected_slots, Mapping):
+        for key in (domain, set_name, "default"):
+            if key is None:
+                continue
+            if key in expected_slots and expected_slots[key] is not None:
+                try:
+                    return int(expected_slots[key])
+                except (TypeError, ValueError):
+                    return None
+        return None
+    try:
+        return int(expected_slots)
+    except (TypeError, ValueError):
+        return None
+
+
+def _unpinned_routing_fields(
+    slots: Sequence[int],
+    expected: Sequence[int | None],
+    n_experts: int,
+) -> dict[str, Any]:
+    n = max(0, int(n_experts))
+    counts = [0] * n
+    for slot in slots:
+        try:
+            value = int(slot)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= value < n:
+            counts[value] += 1
+    n_units = len(slots)
+    dominant = (
+        int(np.argmax(counts)) if counts and n_units > 0 else None
+    )
+    purity = (
+        float(counts[dominant]) / float(n_units)
+        if dominant is not None and n_units > 0
+        else 0.0
+    )
+    pairs = [
+        (slot, exp)
+        for slot, exp in zip(slots, expected)
+        if exp is not None
+    ]
+    if pairs:
+        correct = sum(1 for slot, exp in pairs if int(slot) == int(exp))
+        routing_accuracy: float | None = float(correct) / float(len(pairs))
+        unique_expected = {int(exp) for _, exp in pairs}
+        expected_slot: int | None = (
+            next(iter(unique_expected)) if len(unique_expected) == 1 else None
+        )
+    else:
+        routing_accuracy = None
+        expected_slot = None
+    return {
+        "slot_counts": counts,
+        "slot_confusion": {str(i): int(counts[i]) for i in range(n)},
+        "dominant_slot": dominant,
+        "purity": float(purity),
+        "expected_slot": expected_slot,
+        "routing_accuracy": routing_accuracy,
+    }
+
+
+def _unpinned_route_prefix(stack, model, prefix: bytes, *, device, layer=None) -> int:
+    torch = pretrain.torch
+    raw = np.frombuffer(bytes(prefix), dtype=np.uint8)
+    if raw.size == 0:
+        raw = np.frombuffer(b"\x00", dtype=np.uint8)
+    ids = torch.from_numpy(raw[None, :].astype(np.int64, copy=False)).to(device)
+    with torch.no_grad():
+        if layer is None:
+            keys = stack.extract_keys(model, ids)
+        else:
+            keys = stack.extract_keys(model, ids, layer=int(layer))
+        idx = stack.proto_assign(keys, update=False).reshape(-1)
+    return int(idx[0].detach().cpu().item())
+
+
+def _unpinned_empty_result(
+    status: str, *, n_experts: int, reason: str | None = None
+) -> dict[str, Any]:
+    n = max(0, int(n_experts))
+    out: dict[str, Any] = {
+        "status": str(status),
+        "mode": "unpinned_per_query",
+        "bpb": None,
+        "se_bpb": None,
+        "nats_per_byte": None,
+        "se": None,
+        "n_units": 0,
+        "n_bytes": 0,
+        "slot_counts": [0] * n,
+        "slot_confusion": {str(i): 0 for i in range(n)},
+        "dominant_slot": None,
+        "purity": 0.0,
+        "expected_slot": None,
+        "routing_accuracy": None,
+        "per_query": [],
+    }
+    if reason is not None:
+        out["reason"] = reason
+    return out
+
+
+def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
+    """Read-only per-slice / per-synth-query CE with independent proto routing.
+
+    Each CE slice (or synthetic query) is routed on its own causal prefix,
+    ``slice[:prefix_len]`` (or ``prompt + " "`` for synth queries), by pinning
+    ``stack.router._proto_idx`` to that single routed slot before scoring.
+    Proto buffers are never updated (``update=False``); ``_proto_idx`` and
+    ``model.training`` are always restored in ``finally``.
+    """
+    torch = pretrain.torch
+    if torch is None:
+        raise RuntimeError("unpinned eval needs torch; set TMT_TORCH_SITE")
+
+    def _take(names: Sequence[str], default: Any = None) -> Any:
+        value = default
+        found = False
+        for name in names:
+            if name in kwargs:
+                item = kwargs.pop(name)
+                if not found:
+                    value = item
+                    found = True
+        return value
+
+    adapter = _take(("adapter",))
+    stack = _take(("stack",))
+    model = _take(("model",))
+    positional = list(args)
+    if positional and adapter is None and (
+        hasattr(positional[0], "logprobs") or hasattr(positional[0], "score_span_ce")
+    ):
+        adapter = positional.pop(0)
+    if positional and stack is None and (
+        hasattr(positional[0], "proto_assign") or hasattr(positional[0], "router")
+    ):
+        stack = positional.pop(0)
+    if positional and model is None:
+        candidate = positional[0]
+        if not isinstance(
+            candidate, (bytes, bytearray, memoryview, Mapping, str, list, tuple)
+        ):
+            model = positional.pop(0)
+
+    data = _take(
+        (
+            "data", "blob", "raw", "eval_bytes", "domain_bytes",
+            "slices", "blobs", "domains", "domain_blobs", "inputs",
+        )
+    )
+    cards = _take(("cards", "synth_cards", "synth_eval_cards"))
+    queries = _take(("queries", "synth_queries", "synth_eval_queries"))
+    set_name = _take(("set_name", "name", "eval_set", "label"))
+    domain_hint = _take(("domain", "domain_name"))
+    expected_slot = _take(("expected_slot",))
+    expected_slots = _take(("expected_slots", "expected"))
+    n_experts = _take(("n_experts",))
+    if n_experts is None:
+        n_experts = _router_n_experts(stack)
+    layer = _take(("layer", "proto_layer"))
+    device_arg = _take(("device",))
+    max_eval_bytes = _take(
+        ("max_eval_bytes",), default=cl_eval.DEFAULT_MAX_EVAL_BYTES
+    )
+    n_slices = int(_take(("n_slices",), default=cl_eval.DEFAULT_N_SLICES))
+    slice_bytes = int(_take(("slice_bytes",), default=cl_eval.DEFAULT_SLICE_BYTES))
+    prefix_len_raw = _take(
+        ("prefix_len", "route_prefix_len", "query_prefix_bytes",
+         "max_prefix_bytes", "seq_len"),
+        default=None,
+    )
+    prefix_len = 1024 if prefix_len_raw is None else int(prefix_len_raw)
+
+    # Positional data/cards/queries/expected after the (adapter, stack, model) prefix.
+    extra_expected = expected_slot
+    for item in positional:
+        if isinstance(item, (bytes, bytearray, memoryview, np.ndarray)):
+            if data is None:
+                data = bytes(item)
+        elif isinstance(item, Mapping):
+            if data is None and "cards" not in kwargs:
+                # Heuristic: synth cards map ids -> SynthCard; eval blobs map
+                # domains -> bytes.  Both are handled by the synth/ CE paths.
+                values = list(item.values())
+                if values and all(hasattr(v, "text") for v in values):
+                    cards = item
+                elif data is None:
+                    data = item
+            elif cards is None and "text" in str(item)[:200]:
+                cards = item
+        elif isinstance(item, (list, tuple)) and not isinstance(item, str):
+            if queries is None and (
+                not item or hasattr(item[0], "prompt") or hasattr(item[0], "gold")
+            ):
+                queries = item
+            elif data is None:
+                data = item
+        elif isinstance(item, str):
+            if set_name is None:
+                set_name = item
+        elif isinstance(item, (int, np.integer)):
+            if extra_expected is None:
+                extra_expected = int(item)
+    if expected_slot is None:
+        expected_slot = extra_expected
+
+    if adapter is None or stack is None or model is None:
+        raise ValueError(
+            "_evaluate_unpinned_per_query requires adapter, stack and model"
+        )
+    if device_arg is not None:
+        device = (
+            device_arg
+            if isinstance(device_arg, torch.device)
+            else torch.device(device_arg)
+        )
+    else:
+        inferred = getattr(adapter, "device", None)
+        if inferred is not None:
+            device = (
+                inferred
+                if isinstance(inferred, torch.device)
+                else torch.device(inferred)
+            )
+        else:
+            buf = getattr(getattr(stack, "router", None), "proto_centroids", None)
+            device = buf.device if buf is not None else torch.device("cpu")
+
+    prev_idx = getattr(stack.router, "_proto_idx", None)
+    was_training = bool(getattr(model, "training", False))
+    model.eval()
+    records: list[dict[str, Any]] = []
+    slots: list[int] = []
+    expected_per_unit: list[int | None] = []
+    try:
+        is_synth = queries is not None and data is None
+        if is_synth:
+            query_list = list(queries)
+            card_map = cards if isinstance(cards, Mapping) else {}
+            for query in query_list:
+                def _q(field: str, default: Any = None) -> Any:
+                    if isinstance(query, Mapping):
+                        return query.get(field, default)
+                    return getattr(query, field, default)
+
+                prompt_raw = _q("prompt", "")
+                gold_raw = _q("gold", "")
+                prompt_bytes = (
+                    bytes(prompt_raw)
+                    if isinstance(prompt_raw, (bytes, bytearray, memoryview))
+                    else str(prompt_raw).encode("utf-8")
+                )
+                gold_bytes = (
+                    bytes(gold_raw)
+                    if isinstance(gold_raw, (bytes, bytearray, memoryview))
+                    else str(gold_raw).encode("utf-8")
+                )
+                fid = _q("fid", "")
+                domain = str(_q("domain", "") or "")
+                if not domain and fid in card_map:
+                    domain = str(getattr(card_map[fid], "domain", "") or "")
+                context = prompt_bytes + b" "
+                slot = _unpinned_route_prefix(
+                    stack, model, context, device=device, layer=layer
+                )
+                stack.router._proto_idx = torch.tensor(
+                    [[int(slot)]], dtype=torch.long, device=device
+                )
+                if hasattr(adapter, "score_span_ce"):
+                    try:
+                        nll = float(
+                            adapter.score_span_ce(
+                                context,
+                                gold_bytes,
+                                query=prompt_raw
+                                if isinstance(prompt_raw, str)
+                                else prompt_bytes.decode("utf-8", "replace"),
+                            )
+                        )
+                    except TypeError:
+                        nll = float(adapter.score_span_ce(context, gold_bytes))
+                else:
+                    combined = context + gold_bytes
+                    lp = ce_ruler._logprobs(adapter, combined)
+                    start = len(context)
+                    targets = np.frombuffer(gold_bytes, dtype=np.uint8)
+                    vals = lp[
+                        np.arange(start, len(combined)),
+                        targets,
+                    ]
+                    if (~np.isfinite(vals)).any():
+                        raise ValueError(
+                            "non-finite synth log-probability while scoring"
+                        )
+                    nll = float(-vals.mean()) if vals.size else float("nan")
+                if not math.isfinite(nll):
+                    raise ValueError("non-finite synthetic-query CE")
+                exp = _resolve_unpinned_expected_slot(
+                    expected_slot, expected_slots, domain, set_name
+                )
+                slots.append(int(slot))
+                expected_per_unit.append(exp)
+                records.append(
+                    {
+                        "qid": _q("qid", ""),
+                        "fid": fid,
+                        "kind": str(_q("kind", "") or ""),
+                        "domain": domain,
+                        "slot": int(slot),
+                        "expected_slot": exp,
+                        "n_bytes": int(len(gold_bytes)),
+                        "nats_per_byte": float(nll),
+                        "bpb": float(cl_eval.bpb_from_nats(nll)),
+                    }
+                )
+            values = [float(r["nats_per_byte"]) for r in records]
+            if values:
+                nats, se = cl_eval._mean_se(values)
+            else:
+                nats, se = float("nan"), float("nan")
+            bpb = float(cl_eval.bpb_from_nats(nats)) if math.isfinite(nats) else float("nan")
+            se_bpb = float(cl_eval.bpb_from_nats(se)) if math.isfinite(se) else float("nan")
+            n_bytes = int(sum(int(r["n_bytes"]) for r in records))
+            status = "MEASURED" if records else "SKIPPED"
+        else:
+            if data is None:
+                raise ValueError(
+                    "_evaluate_unpinned_per_query needs eval data or synth queries"
+                )
+            if isinstance(data, Mapping):
+                raw_domains: list[tuple[str, Any]] = [
+                    (str(k), v) for k, v in data.items()
+                ]
+            elif isinstance(data, (bytes, bytearray, memoryview, np.ndarray)):
+                raw_domains = [
+                    (str(domain_hint or set_name or "eval"), bytes(data))
+                ]
+            elif isinstance(data, Sequence) and not isinstance(data, str):
+                if data and hasattr(data[0], "domain") and hasattr(data[0], "data"):
+                    grouped: dict[str, list[Any]] = {}
+                    for item in data:
+                        grouped.setdefault(str(item.domain), []).append(item.data)
+                    raw_domains = list(grouped.items())
+                else:
+                    raw_domains = [
+                        (str(domain_hint or set_name or "eval"), list(data))
+                    ]
+            else:
+                raise TypeError(f"unsupported unpinned eval data: {type(data).__name__}")
+
+            per_domain_ces: dict[str, list[float]] = {}
+            per_domain_records: dict[str, list[dict[str, Any]]] = {}
+            n_bytes_total = 0
+            for domain, value in raw_domains:
+                if isinstance(value, (bytes, bytearray, memoryview, np.ndarray)):
+                    bounded = cl_eval.bounded_blob(bytes(value), max_eval_bytes)
+                    try:
+                        slice_list = ce_ruler._split_slices(
+                            bounded, n_slices, slice_bytes
+                        )
+                    except ValueError:
+                        slice_list = [bounded] if bounded else []
+                elif isinstance(value, Sequence) and not isinstance(value, str):
+                    slice_list = []
+                    for item in value:
+                        if hasattr(item, "data"):
+                            slice_list.append(bytes(item.data))
+                        else:
+                            slice_list.append(bytes(item))
+                else:
+                    raise TypeError(
+                        f"unsupported unpinned data for domain {domain!r}: "
+                        f"{type(value).__name__}"
+                    )
+                exp_domain = _resolve_unpinned_expected_slot(
+                    expected_slot, expected_slots, domain, set_name
+                )
+                for slice_data in slice_list:
+                    route_prefix = slice_data[
+                        : min(prefix_len, len(slice_data))
+                    ]
+                    slot = _unpinned_route_prefix(
+                        stack, model, route_prefix, device=device, layer=layer
+                    )
+                    stack.router._proto_idx = torch.tensor(
+                        [[int(slot)]], dtype=torch.long, device=device
+                    )
+                    nll = float(
+                        ce_ruler._slice_ce(adapter, domain, slice_data)
+                    )
+                    if not math.isfinite(nll):
+                        raise ValueError("non-finite unpinned slice CE")
+                    n_scored = max(0, len(slice_data) - 1)
+                    per_domain_ces.setdefault(domain, []).append(nll)
+                    per_domain_records.setdefault(domain, []).append(
+                        {
+                            "domain": domain,
+                            "slot": int(slot),
+                            "expected_slot": exp_domain,
+                            "n_bytes": int(n_scored),
+                            "nats_per_byte": float(nll),
+                            "bpb": float(cl_eval.bpb_from_nats(nll)),
+                        }
+                    )
+                    slots.append(int(slot))
+                    expected_per_unit.append(exp_domain)
+                    n_bytes_total += n_scored
+            domain_means: list[float] = []
+            domain_ses: list[float] = []
+            for domain, ces in per_domain_ces.items():
+                mean_d, se_d = cl_eval._mean_se(ces)
+                domain_means.append(float(mean_d))
+                domain_ses.append(float(se_d))
+                records.extend(per_domain_records.get(domain, []))
+            if domain_means:
+                nats = float(np.mean(domain_means))
+                # Every slice is scored exactly once; the SE propagates each
+                # domain's slice-mean SE and divides by the domain count.
+                se = float(
+                    math.sqrt(sum(v * v for v in domain_ses))
+                    / max(1, len(domain_means))
+                )
+            else:
+                nats, se = float("nan"), float("nan")
+            bpb = float(cl_eval.bpb_from_nats(nats)) if math.isfinite(nats) else float("nan")
+            se_bpb = float(cl_eval.bpb_from_nats(se)) if math.isfinite(se) else float("nan")
+            n_bytes = int(n_bytes_total)
+            status = "MEASURED" if records else "SKIPPED"
+
+        if isinstance(expected_slots, (list, tuple, np.ndarray)) and not isinstance(
+            expected_slots, (str, bytes, bytearray)
+        ):
+            seq_expected = list(expected_slots)
+            if len(seq_expected) == len(records):
+                for idx, value in enumerate(seq_expected):
+                    if value is not None:
+                        try:
+                            expected_per_unit[idx] = int(value)
+                            records[idx]["expected_slot"] = int(value)
+                        except (TypeError, ValueError):
+                            pass
+            elif len(seq_expected) == 1 and seq_expected[0] is not None:
+                try:
+                    value = int(seq_expected[0])
+                    expected_per_unit = [value] * len(records)
+                    for record in records:
+                        record["expected_slot"] = value
+                except (TypeError, ValueError):
+                    pass
+    finally:
+        stack.router._proto_idx = prev_idx
+        if was_training:
+            model.train()
+        else:
+            model.eval()
+
+    routing = _unpinned_routing_fields(slots, expected_per_unit, int(n_experts))
+    return {
+        "status": status,
+        "mode": "unpinned_per_query",
+        "bpb": float(bpb),
+        "se_bpb": float(se_bpb),
+        "nats_per_byte": float(nats),
+        "se": float(se),
+        "n_units": int(len(records)),
+        "n_bytes": int(n_bytes),
+        **routing,
+        "per_query": records,
+    }
+
+
+def _majority_slot_for_blob(
+    stack,
+    model,
+    data: bytes,
+    *,
+    device,
+    layer: int | None = None,
+    seq_len: int | None = None,
+    max_windows: int = 8,
+) -> int | None:
+    """Read-only whole-blob proto majority slot (restores index/training)."""
+    if not data or not getattr(stack.router, "is_proto", False):
+        return None
+    filled = getattr(stack.router, "proto_filled", None)
+    if filled is not None:
+        active = getattr(stack.router, "active_mask", None)
+        filled_active = (filled & active) if active is not None else filled
+        if not bool(filled_active.any().item()):
+            return None
+    torch = pretrain.torch
+    seq = int(seq_len if seq_len is not None else 1024)
+    raw = np.frombuffer(bytes(data), dtype=np.uint8)
+    if raw.size >= seq:
+        n = min(int(max_windows), max(1, raw.size // seq))
+        chunk = raw[: n * seq].reshape(n, seq)
+    else:
+        chunk = raw[None, :]
+    ids = torch.from_numpy(chunk.astype(np.int64, copy=False)).to(device)
+    prev_idx = getattr(stack.router, "_proto_idx", None)
+    was_training = bool(getattr(model, "training", False))
+    try:
+        with torch.no_grad():
+            if layer is None:
+                keys = stack.extract_keys(model, ids)
+            else:
+                keys = stack.extract_keys(model, ids, layer=int(layer))
+            idx = stack.proto_assign(keys, update=False).reshape(-1).tolist()
+        counts = [0] * max(1, _router_n_experts(stack))
+        for value in idx:
+            counts[int(value)] += 1
+        return int(np.argmax(counts))
+    finally:
+        stack.router._proto_idx = prev_idx
+        if was_training:
+            model.train()
+        else:
+            model.eval()
+
+
+def _record_unpinned_eval_point(
+    adapter,
+    stack,
+    model,
+    corpus,
+    p4b_cfg,
+    device,
+    *,
+    stage_label: str,
+    expected_task_slots: Mapping[str, int | None],
+    expected_fw_slot: int | None,
+    layer: int,
+    seq_len: int,
+    n_experts: int,
+) -> dict[str, Any]:
+    """Evaluate all 7 eval sets with per-slice/query unpinned routing."""
+    expected_task_slots = dict(expected_task_slots or {})
+    max_eval_bytes = int(p4b_cfg.max_eval_bytes)
+    out: dict[str, Any] = {}
+
+    def _call(set_name: str, **kwargs) -> dict[str, Any]:
+        try:
+            return _evaluate_unpinned_per_query(
+                adapter,
+                stack,
+                model,
+                set_name=set_name,
+                device=device,
+                layer=layer,
+                prefix_len=seq_len,
+                n_experts=n_experts,
+                max_eval_bytes=max_eval_bytes,
+                **kwargs,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _unpinned_empty_result(
+                "FAILED",
+                n_experts=n_experts,
+                reason=f"{type(exc).__name__}: {exc}",
+            )
+
+    for task in TASK_ORDER:
+        out[f"{task}_eval"] = _call(
+            f"{task}_eval",
+            data={task: corpus.task_eval_bytes(task)},
+            expected_slot=expected_task_slots.get(task),
+        )
+
+    fw_expected = expected_fw_slot
+    if fw_expected is None:
+        fw_expected = _majority_slot_for_blob(
+            stack,
+            model,
+            corpus.fw_retain_bytes,
+            device=device,
+            layer=layer,
+            seq_len=seq_len,
+        )
+    out["fw_retain_eval"] = _call(
+        "fw_retain_eval",
+        data={"fw_retain_eval": corpus.fw_retain_bytes},
+        expected_slot=fw_expected,
+    )
+
+    for set_name, path in (
+        ("probes_eval", p4b_cfg.eval_dir_path),
+        ("probes_eval_shift", p4b_cfg.eval_shift_dir_path),
+    ):
+        path = Path(path)
+        if not path.exists():
+            out[set_name] = _unpinned_empty_result(
+                "SKIPPED",
+                n_experts=n_experts,
+                reason=f"probe path does not exist: {path}",
+            )
+            continue
+        blobs = phase4a._load_probe_blobs(path, max_eval_bytes)
+        out[set_name] = _call(set_name, data=blobs, expected_slot=None)
+
+    out["synth_fact_eval"] = _call(
+        "synth_fact_eval",
+        cards=corpus.synth_eval_cards,
+        queries=corpus.synth_eval_queries,
+        expected_slot=None,
+    )
+    return out
+
+
+def _expected_fw_slot_for_point(
+    primary_point: Mapping[str, Any] | None,
+    stage_report: Mapping[str, Any] | None,
+) -> int | None:
+    """Resolve the expected fw_retain slot without mutating router state.
+
+    Prefer the primary file-majority slot recorded by ``evaluate_stage_moe``
+    (``fw_retain_eval.routed_expert``), then the stage's dominant
+    ``fw_replay`` training slot; ``_record_unpinned_eval_point`` falls back to
+    a read-only whole-blob proto majority when both are unavailable.
+    """
+    if isinstance(primary_point, Mapping):
+        fw = primary_point.get("fw_retain_eval")
+        if isinstance(fw, Mapping):
+            routed = fw.get("routed_expert")
+            if routed is not None:
+                try:
+                    return int(routed)
+                except (TypeError, ValueError):
+                    pass
+    if isinstance(stage_report, Mapping):
+        router = stage_report.get("router")
+        if isinstance(router, Mapping):
+            source_routing = router.get("source_routing")
+            if isinstance(source_routing, Mapping):
+                counts = source_routing.get("fw_replay")
+                if counts:
+                    try:
+                        fw_counts = [int(v) for v in counts]
+                    except (TypeError, ValueError):
+                        fw_counts = []
+                    if fw_counts and max(fw_counts) > 0:
+                        return int(np.argmax(fw_counts))
+    return None
+
+
+def _unpinned_bpb(eval_points: Mapping[str, Any], stage: str, set_name: str):
+    point = eval_points.get(stage)
+    if not isinstance(point, Mapping):
+        return None
+    unpinned = point.get("unpinned_per_query")
+    if not isinstance(unpinned, Mapping):
+        return None
+    entry = unpinned.get(set_name)
+    if not isinstance(entry, Mapping):
+        return None
+    if entry.get("status", "MEASURED") != "MEASURED":
+        return None
+    value = entry.get("bpb")
+    if value is None:
+        value = entry.get("nats_per_byte")
+        if value is None:
+            return None
+        try:
+            value = cl_eval.bpb_from_nats(float(value))
+        except (TypeError, ValueError):
+            return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _add_unpinned_derived(
+    derived: dict[str, Any], eval_points: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Attach majority-vs-unpinned BWT/pinning deltas and T3 routing summary."""
+    per_task_bwt_unpinned: dict[str, float | None] = {}
+    for task in TASK_ORDER:
+        after_task = _unpinned_bpb(eval_points, f"after_{task}", f"{task}_eval")
+        after_t3 = _unpinned_bpb(eval_points, "after_T3", f"{task}_eval")
+        per_task_bwt_unpinned[task] = (
+            None
+            if after_task is None or after_t3 is None
+            else float(after_t3 - after_task)
+        )
+    vals = [v for v in per_task_bwt_unpinned.values() if v is not None]
+    bwt_unpinned = float(np.mean(vals)) if vals else None
+    bwt_majority = derived.get("BWT")
+    delta_pinning = (
+        None
+        if bwt_unpinned is None or bwt_majority is None
+        else float(bwt_unpinned - float(bwt_majority))
+    )
+    majority_retain = derived.get("RETAIN") or {}
+    per_task_delta_pinning: dict[str, float | None] = {}
+    for task in TASK_ORDER:
+        u = per_task_bwt_unpinned.get(task)
+        m = majority_retain.get(task) if isinstance(majority_retain, Mapping) else None
+        per_task_delta_pinning[task] = (
+            None if u is None or m is None else float(u - float(m))
+        )
+    routing_after_t3: dict[str, Any] = {}
+    t3_point = eval_points.get("after_T3")
+    t3_unpinned = (
+        t3_point.get("unpinned_per_query")
+        if isinstance(t3_point, Mapping)
+        else None
+    )
+    for set_name in (
+        "T1_eval",
+        "T2_eval",
+        "T3_eval",
+        "fw_retain_eval",
+        "probes_eval",
+        "probes_eval_shift",
+        "synth_fact_eval",
+    ):
+        entry = (
+            t3_unpinned.get(set_name)
+            if isinstance(t3_unpinned, Mapping)
+            else None
+        )
+        if isinstance(entry, Mapping):
+            routing_after_t3[set_name] = {
+                "routing_accuracy": entry.get("routing_accuracy"),
+                "dominant_slot": entry.get("dominant_slot"),
+                "purity": entry.get("purity"),
+                "slot_confusion": _jsonable(entry.get("slot_confusion")),
+            }
+        else:
+            routing_after_t3[set_name] = {
+                "routing_accuracy": None,
+                "dominant_slot": None,
+                "purity": None,
+                "slot_confusion": None,
+            }
+    derived["unpinned_per_query"] = {
+        "BWT_majority": bwt_majority,
+        "BWT_unpinned": bwt_unpinned,
+        "delta_pinning": delta_pinning,
+        "per_task_BWT_unpinned": per_task_bwt_unpinned,
+        "per_task_delta_pinning": per_task_delta_pinning,
+        "routing_summary_after_T3": routing_after_t3,
+    }
+    return derived
+
+
 def _resolve_stage_dominant_task_slot(
     source_routing: Mapping[str, Sequence[int]],
 ) -> int | None:
@@ -864,9 +2115,15 @@ def _apply_freeze_step_guard(
 # Mode 1 & 2: upcycle (Core-v2) / cpt (Core-v1-CPT null control)
 # ---------------------------------------------------------------------------
 def run_upcycle_or_cpt(args) -> dict[str, Any]:
+    if getattr(args, "order_free_joint", False):
+        raise ValueError(
+            "--order-free-joint requires --mode cl_eval --cl-arm JOINT"
+        )
     torch = pretrain.torch
     if str(getattr(args, "proto_mean_source", "phase35")) == "cl_train":
         raise ValueError("--proto-mean-source cl_train requires --mode cl_eval --centered-l6-proto")
+    if bool(getattr(args, "centered_l6_proto", False)):
+        raise ValueError("--centered-l6-proto requires --mode cl_eval --cl-arm B2_PROTO")
     if bool(getattr(args, "freeze_locked_slots", False)):
         raise ValueError("--freeze-locked-slots requires --mode cl_eval with a proto router arm")
     t_start = time.perf_counter()
@@ -1275,8 +2532,14 @@ def run_cl_eval(args) -> dict[str, Any]:
     torch = pretrain.torch
     t_start = time.perf_counter()
     cl_arm = str(args.cl_arm).upper()
-    if cl_arm not in ("B0", "B2_COSINE_PROTO", "B2_PROTO"):
-        raise ValueError(f"unsupported --cl-arm {cl_arm!r}; choose B0, B2_COSINE_PROTO, B2_PROTO")
+    if cl_arm not in ("B0", "B2_COSINE_PROTO", "B2_PROTO", "JOINT"):
+        raise ValueError(
+            f"unsupported --cl-arm {cl_arm!r}; choose B0, B2_COSINE_PROTO, B2_PROTO, JOINT"
+        )
+    is_joint = cl_arm == "JOINT"
+    order_free_joint = bool(getattr(args, "order_free_joint", False))
+    if order_free_joint and not is_joint:
+        raise ValueError("--order-free-joint requires --cl-arm JOINT")
     centered_l6 = bool(getattr(args, "centered_l6_proto", False))
     proto_mean_source = str(getattr(args, "proto_mean_source", "phase35"))
     freeze_locked_slots = bool(getattr(args, "freeze_locked_slots", False))
@@ -1284,8 +2547,27 @@ def run_cl_eval(args) -> dict[str, Any]:
         raise ValueError("--proto-mean-source cl_train requires --centered-l6-proto")
     if centered_l6 and cl_arm != "B2_PROTO":
         raise ValueError("--centered-l6-proto requires --cl-arm B2_PROTO")
+    if is_joint and freeze_locked_slots:
+        raise ValueError("--freeze-locked-slots is not compatible with --cl-arm JOINT")
+    if order_free_joint and freeze_locked_slots:
+        raise ValueError("--freeze-locked-slots is not compatible with --order-free-joint")
     if freeze_locked_slots and cl_arm not in ("B2_PROTO", "B2_COSINE_PROTO"):
         raise ValueError("--freeze-locked-slots requires --cl-arm B2_PROTO or B2_COSINE_PROTO")
+
+    # Adapter bundle save / guarded HF upload CLI validation (before dry-run/model load).
+    save_adapter = bool(getattr(args, "save_adapter", False))
+    save_adapter_dir_arg = getattr(args, "save_adapter_dir", None)
+    hf_repo = getattr(args, "hf_upload_repo", None)
+    hf_prefix = getattr(args, "hf_upload_prefix", None)
+    hf_requested = hf_repo is not None or hf_prefix is not None
+    if hf_requested:
+        if not save_adapter:
+            raise ValueError("--hf-upload-repo/--hf-upload-prefix require --save-adapter")
+        if not hf_repo or not hf_prefix:
+            raise ValueError(
+                "Hugging Face upload requires both --hf-upload-repo and --hf-upload-prefix"
+            )
+        _validate_hf_upload_target(hf_repo, hf_prefix)
 
     corpus = cl_data.load_corpus(Path(args.cl_data_dir), verify_disjoint=True)
     prereg = _prereg_dict(args, mode=f"cl_eval:{cl_arm}", data_identity=corpus.file_identity())
@@ -1334,6 +2616,11 @@ def run_cl_eval(args) -> dict[str, Any]:
             "claim_block_mode": "consecutive",
             "lock_at_stage_end": True,
         }
+    elif cl_arm == "JOINT":
+        n_experts = 1
+        max_experts = 1
+        routing = "oracle"
+        proto_kwargs = {}
     else:  # B2_PROTO (matched null control on Core-v1-CPT)
         n_experts = 4
         max_experts = 4
@@ -1364,6 +2651,11 @@ def run_cl_eval(args) -> dict[str, Any]:
         **proto_kwargs,
     )
     stack = moe_experts.attach_adapter_moe(model, cfg)
+    if is_joint:
+        # JOINT is a single trainable LoRA expert; the oracle router's linear
+        # projection is allocated but frozen and excluded from the optimizer.
+        for param in stack.router_parameters():
+            param.requires_grad_(False)
 
     if cl_arm == "B2_COSINE_PROTO":
         k_pre = int(pkg_meta["k_pre"])
@@ -1476,6 +2768,25 @@ def run_cl_eval(args) -> dict[str, Any]:
     optimizer = torch.optim.AdamW(
         groups, betas=(0.9, 0.95), fused=True
     ) if all_cuda else torch.optim.AdamW(groups, betas=(0.9, 0.95))
+    optimizer_report = {
+        "name": "AdamW",
+        "betas": [0.9, 0.95],
+        "grad_clip": float(args.grad_clip),
+        "groups": [
+            {
+                "role": str(group.get("role", "")),
+                "n_tensors": int(len(group["params"])),
+                "n_elements": int(sum(int(p.numel()) for p in group["params"])),
+                "lr": float(group["lr"]),
+                "weight_decay": float(group["weight_decay"]),
+            }
+            for group in groups
+        ],
+        "n_tensors": int(sum(int(len(group["params"])) for group in groups)),
+        "n_elements": int(
+            sum(int(p.numel()) for group in groups for p in group["params"])
+        ),
+    }
 
     use_amp = bool(args.precision == "fp16-amp" and device.type == "cuda")
     scaler = phase4a.torch_amp_grad_scaler() if use_amp else None
@@ -1557,6 +2868,17 @@ def run_cl_eval(args) -> dict[str, Any]:
 
     is_proto = bool(getattr(stack.router, "is_proto", False))
     seq_len = int(substrate["seq_len"])
+    expected_task_slots: dict[str, int | None] = {
+        task: None for task in TASK_ORDER
+    }
+    eval_amp = bool(args.precision == "fp16-amp" and device.type == "cuda")
+    unpinned_adapter = (
+        cl_eval.ArmLogprobs(
+            model, block=max(seq_len, 256), device=device, amp=eval_amp
+        )
+        if is_proto
+        else None
+    )
     eval_points: dict[str, Any] = {}
     eval_points["T0"] = phase4b.evaluate_stage_moe(
         p4b_cfg, corpus, model, stack, device,
@@ -1565,6 +2887,20 @@ def run_cl_eval(args) -> dict[str, Any]:
     if is_proto:
         eval_points["T0"]["eval_routing"] = _record_proto_eval_routing(
             stack, model, corpus, p4b_cfg, device, layer=split_layer, seq_len=seq_len
+        )
+        eval_points["T0"]["unpinned_per_query"] = _record_unpinned_eval_point(
+            unpinned_adapter,
+            stack,
+            model,
+            corpus,
+            p4b_cfg,
+            device,
+            stage_label="T0",
+            expected_task_slots=expected_task_slots,
+            expected_fw_slot=None,
+            layer=split_layer,
+            seq_len=seq_len,
+            n_experts=n_experts,
         )
 
     stages_done: dict[str, Any] = {}
@@ -1584,6 +2920,25 @@ def run_cl_eval(args) -> dict[str, Any]:
     frozen_skipped_stages: dict[str, Any] = {}
     training_seconds = 0.0
     previous_label = "T0"
+    order_free_stream = None
+    if is_joint and order_free_joint:
+        order_free_stream = cl_data.OrderFreeJointStream(
+            corpus,
+            steps_per_task=int(args.steps_per_task),
+            batch_size=int(args.batch_size),
+            grad_accum=int(args.grad_accum),
+            seq_len=seq_len,
+            seed=int(args.seed),
+            replay_ratio=0.25,
+            prior_replay_ratio=0.0,
+            synth_ratio=cl_data.SYNTH_TRAIN_MIX,
+        )
+    joint_source_counts = {name: 0 for name in cl_data.SOURCE_ORDER}
+    joint_stage_source_counts: dict[str, dict[str, int]] = {
+        task_name: {name: 0 for name in cl_data.SOURCE_ORDER}
+        for task_name in cl_data.TASK_NAMES
+    }
+    joint_stage_counts = {task_name: 0 for task_name in cl_data.TASK_NAMES}
 
     for stage_index, stage_name in enumerate(TASK_ORDER):
         stage_label = f"after_{stage_name}"
@@ -1604,18 +2959,34 @@ def run_cl_eval(args) -> dict[str, Any]:
             previous_label = stage_label
             continue
 
-        stream = cl_data.StageStream(
-            corpus,
-            stage_index=stage_index,
-            steps=stage_steps,
-            batch_size=int(args.batch_size),
-            grad_accum=int(args.grad_accum),
-            seq_len=seq_len,
-            seed=int(args.seed),
-            replay_ratio=0.25,
-            prior_replay_ratio=0.0,
-            synth_ratio=cl_data.SYNTH_TRAIN_MIX,
-        )
+        if order_free_stream is not None:
+            stream = order_free_stream
+        else:
+            stream = cl_data.StageStream(
+                corpus,
+                stage_index=stage_index,
+                steps=stage_steps,
+                batch_size=int(args.batch_size),
+                grad_accum=int(args.grad_accum),
+                seq_len=seq_len,
+                seed=int(args.seed),
+                replay_ratio=0.25,
+                prior_replay_ratio=0.0,
+                synth_ratio=cl_data.SYNTH_TRAIN_MIX,
+            )
+        if is_joint and order_free_stream is None:
+            stage_source_counts = {
+                name: int(stream.source_counts.get(name, 0))
+                for name in cl_data.SOURCE_ORDER
+            }
+            joint_stage_source_counts[stage_name] = stage_source_counts
+            for name, value in stage_source_counts.items():
+                joint_source_counts[name] += int(value)
+            joint_stage_counts[stage_name] = (
+                int(stream.steps)
+                * int(args.batch_size)
+                * int(args.grad_accum)
+            )
         losses: list[float] = []
         skipped_stage = 0
         all_locked_steps_stage = 0
@@ -1633,11 +3004,25 @@ def run_cl_eval(args) -> dict[str, Any]:
         tokens_stage = 0
         model.train()
 
+        slots_per_step = int(args.batch_size) * int(args.grad_accum)
         for local_step in range(stage_steps):
-            inputs, targets = stream.batch_for_step(local_step)
-            labels = phase4b.document_labels(
-                p4b_cfg, stream, corpus, step=local_step, stage_index=stage_index
-            )
+            stream_step = global_step if order_free_joint else local_step
+            inputs, targets = stream.batch_for_step(stream_step)
+            if is_joint:
+                # JOINT is a single trainable adapter with oracle routing to
+                # expert 0; labels are all zeros (never file-majority policy).
+                labels = np.zeros(slots_per_step, dtype=np.int64)
+            else:
+                labels = phase4b.document_labels(
+                    p4b_cfg, stream, corpus, step=local_step, stage_index=stage_index
+                )
+            if order_free_joint:
+                step_choices = stream.choices_for_step(stream_step)
+            else:
+                choice_base = stream_step * slots_per_step
+                step_choices = stream.choices[
+                    choice_base : choice_base + slots_per_step
+                ]
             stack.set_step(global_step)
             optimizer.zero_grad(set_to_none=True)
             step_loss = 0.0
@@ -1649,14 +3034,13 @@ def run_cl_eval(args) -> dict[str, Any]:
             for micro in range(int(args.grad_accum)):
                 lo = micro * int(args.batch_size)
                 hi = lo + int(args.batch_size)
-                slot_base = local_step * int(args.batch_size) * int(args.grad_accum) + lo
+                micro_choices = step_choices[lo:hi]
                 if is_proto:
                     ids = torch.from_numpy(
                         np.asarray(inputs[lo:hi]).astype(np.int64, copy=False)
                     ).to(device)
                     micro_sources = [
-                        cl_data.SOURCE_ORDER[int(c)]
-                        for c in stream.choices[slot_base : slot_base + int(args.batch_size)]
+                        cl_data.SOURCE_ORDER[int(c)] for c in micro_choices
                     ]
                     keys = stack.extract_keys(model, ids, layer=split_layer)
                     stack.proto_assign(
@@ -1682,7 +3066,7 @@ def run_cl_eval(args) -> dict[str, Any]:
                     for idx_in_micro, e in enumerate(top):
                         ei = int(e)
                         routing_counts[ei] += 1
-                        src_name = cl_data.SOURCE_ORDER[int(stream.choices[slot_base + idx_in_micro])]
+                        src_name = cl_data.SOURCE_ORDER[int(micro_choices[idx_in_micro])]
                         source_routing[src_name][ei] += 1
                         selected_union.add(ei)
                         if freeze_locked_slots and ei in frozen_slots:
@@ -1797,10 +3181,12 @@ def run_cl_eval(args) -> dict[str, Any]:
                     f"max_abs_diff={frozen_check['max_abs_diff']}"
                 )
         stack.end_proto_stage(stage_name)
+        dom_task_slot = _resolve_stage_dominant_task_slot(source_routing)
+        expected_task_slots[stage_name] = dom_task_slot
         newly_frozen_slot = None
         already_frozen = False
         if freeze_locked_slots:
-            dom_slot = _resolve_stage_dominant_task_slot(source_routing)
+            dom_slot = dom_task_slot
             if dom_slot is not None:
                 newly_frozen_slot = int(dom_slot)
                 already_frozen = newly_frozen_slot in frozen_slots
@@ -1864,9 +3250,27 @@ def run_cl_eval(args) -> dict[str, Any]:
             eval_points[stage_label]["eval_routing"] = _record_proto_eval_routing(
                 stack, model, corpus, p4b_cfg, device, layer=split_layer, seq_len=seq_len
             )
+            eval_points[stage_label]["unpinned_per_query"] = _record_unpinned_eval_point(
+                unpinned_adapter,
+                stack,
+                model,
+                corpus,
+                p4b_cfg,
+                device,
+                stage_label=stage_label,
+                expected_task_slots=expected_task_slots,
+                expected_fw_slot=_expected_fw_slot_for_point(
+                    eval_points[stage_label], stage_report
+                ),
+                layer=split_layer,
+                seq_len=seq_len,
+                n_experts=n_experts,
+            )
         previous_label = stage_label
 
     derived = cl_eval.compute_derived_metrics(eval_points)
+    if is_proto:
+        _add_unpinned_derived(derived, eval_points)
     peak_vram = (
         float(torch.cuda.max_memory_allocated()) / (1024.0 * 1024.0)
         if cuda_active else 0.0
@@ -1879,6 +3283,109 @@ def run_cl_eval(args) -> dict[str, Any]:
         int(stack.router.proto_filled.sum().item()) if is_proto else n_experts
     )
     per_expert = int(stack.expert_parameter_count() // max(1, stack.n_experts))
+    router_all_params = int(stack.router.num_parameters())
+    trainable_router_params = int(
+        sum(int(p.numel()) for p in stack.router_parameters() if p.requires_grad)
+    )
+    trainable_adapter_params = int(
+        sum(int(p.numel()) for p in stack.expert_parameters() if p.requires_grad)
+    )
+
+    joint_param_accounting: dict[str, Any] | None = None
+    joint_stream_identity: dict[str, Any] | None = None
+    joint_meta: dict[str, Any] | None = None
+    if is_joint:
+        joint_param_accounting = compute_joint_param_accounting(
+            d_model=int(substrate["d_model"]),
+            d_ff=int(substrate["d_ff"]),
+            n_layers=int(substrate["n_layers"]),
+            split_layer=split_layer,
+            rank=int(args.rank),
+            alpha=float(args.alpha),
+            core_params=core_count,
+        )
+        if order_free_stream is not None:
+            joint_stream_identity = order_free_stream.identity()
+        else:
+            slots_per_step = int(args.batch_size) * int(args.grad_accum)
+            total_slots = int(sum(int(v) for v in joint_stage_counts.values()))
+            total_steps = (
+                int(total_slots // slots_per_step)
+                if slots_per_step > 0 else 0
+            )
+            joint_stream_identity = {
+                "kind": "sequential_joint",
+                "perm_seed": None,
+                "steps_per_task": int(args.steps_per_task),
+                "total_steps": int(total_steps),
+                "total_slots": int(total_slots),
+                "slots_per_step": int(slots_per_step),
+                "total_tokens": int(total_slots * int(seq_len)),
+                "seq_len": int(seq_len),
+                "batch_size": int(args.batch_size),
+                "grad_accum": int(args.grad_accum),
+                "seed": int(args.seed),
+                "replay_ratio": 0.25,
+                "prior_replay_ratio": 0.0,
+                "synth_ratio": float(cl_data.SYNTH_TRAIN_MIX),
+                "source_counts": {
+                    name: int(joint_source_counts.get(name, 0))
+                    for name in cl_data.SOURCE_ORDER
+                },
+                "stage_counts": {
+                    name: int(joint_stage_counts.get(name, 0))
+                    for name in TASK_ORDER
+                },
+                "stage_source_counts": {
+                    task_name: {
+                        name: int(joint_stage_source_counts[task_name].get(name, 0))
+                        for name in cl_data.SOURCE_ORDER
+                    }
+                    for task_name in TASK_ORDER
+                },
+            }
+        flattened_identity_keys = (
+            "steps_per_task", "total_steps", "total_slots", "slots_per_step",
+            "total_tokens", "seq_len", "batch_size", "grad_accum", "seed",
+            "perm_seed", "replay_ratio", "prior_replay_ratio", "synth_ratio",
+            "source_counts", "stage_counts", "stage_source_counts",
+        )
+        joint_meta = {
+            "enabled": bool(order_free_joint),
+            "order_free": bool(order_free_joint),
+            "rank": int(args.rank),
+            "alpha": float(args.alpha),
+            "scale": float(args.alpha) / float(args.rank),
+            "n_experts": int(n_experts),
+            "max_experts": int(max_experts),
+            "routing": str(routing),
+            "use_shared_expert": False,
+            "adapter_params": int(trainable_adapter_params),
+            "router_params": 0,
+            "router_all_params": int(router_all_params),
+            **{
+                key: _jsonable(joint_stream_identity.get(key))
+                for key in flattened_identity_keys
+            },
+            "stream_identity": _jsonable(joint_stream_identity),
+        }
+
+    param_accounting = {
+        "core_params": core_count,
+        "per_expert_params": per_expert,
+        "allocated_experts": stack.n_experts,
+        "allocated_adapter_params": int(stack.expert_parameter_count()),
+        "allocated_pct_of_core": round(100.0 * stack.expert_parameter_count() / max(1, core_count), 2),
+        "active_filled_experts": active_cl_count,
+        "active_adapter_params": int(active_cl_count * per_expert),
+        "active_pct_of_core": round(100.0 * (active_cl_count * per_expert) / max(1, core_count), 2),
+        "active_within_adr0027_15pct": bool(active_cl_count * per_expert <= ADR0027_CAP * core_count),
+        "router_params": int(trainable_router_params),
+        "router_all_params": int(router_all_params),
+    }
+    if is_joint:
+        param_accounting["joint_param_accounting"] = _jsonable(joint_param_accounting)
+        param_accounting["trainable_adapter_params"] = int(trainable_adapter_params)
 
     artifact = {
         "schema": ARTIFACT_SCHEMA,
@@ -1905,18 +3412,8 @@ def run_cl_eval(args) -> dict[str, Any]:
             "locked_slot_skipped_by_stage": frozen_skipped_stages,
         },
         "sim_diagnostics": sim_diagnostics,
-        "param_accounting": {
-            "core_params": core_count,
-            "per_expert_params": per_expert,
-            "allocated_experts": stack.n_experts,
-            "allocated_adapter_params": int(stack.expert_parameter_count()),
-            "allocated_pct_of_core": round(100.0 * stack.expert_parameter_count() / max(1, core_count), 2),
-            "active_filled_experts": active_cl_count,
-            "active_adapter_params": int(active_cl_count * per_expert),
-            "active_pct_of_core": round(100.0 * (active_cl_count * per_expert) / max(1, core_count), 2),
-            "active_within_adr0027_15pct": bool(active_cl_count * per_expert <= ADR0027_CAP * core_count),
-            "router_params": int(stack.router.num_parameters()),
-        },
+        "param_accounting": param_accounting,
+        "optimizer": _jsonable(optimizer_report),
         "training": {
             "global_step": global_step,
             "tokens_trained": tokens_trained,
@@ -1947,10 +3444,60 @@ def run_cl_eval(args) -> dict[str, Any]:
         "derived": _jsonable(derived),
         "elapsed_seconds": float(time.perf_counter() - t_start),
     }
+    if is_joint:
+        artifact["joint_param_accounting"] = _jsonable(joint_param_accounting)
+        artifact["trainable_adapter_params"] = int(trainable_adapter_params)
+        artifact["order_free_joint"] = _jsonable(joint_meta)
+        artifact["stream_identity"] = _jsonable(joint_stream_identity)
 
-    out_path = Path(args.out) if args.out else (Path(args.out_dir) / f"cl_{cl_arm.lower()}.json")
+    out_path = (
+        Path(args.out)
+        if getattr(args, "out", None)
+        else (Path(args.out_dir) / f"cl_{cl_arm.lower()}.json")
+    )
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(_jsonable(artifact), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if save_adapter:
+        bundle_dir = (
+            Path(save_adapter_dir_arg)
+            if save_adapter_dir_arg
+            else (Path(args.out_dir) / "adapters" / out_path.stem)
+        )
+        bundle_metadata = {
+            "arm": cl_arm,
+            "cl_arm": cl_arm,
+            "order_free_joint": bool(order_free_joint),
+            "rank": int(args.rank),
+            "alpha": float(args.alpha),
+            "split_layer": int(split_layer),
+            "n_experts": int(n_experts),
+            "max_experts": int(max_experts),
+            "routing": str(routing),
+            "sim_threshold": float(args.sim_threshold),
+            "resolved_sim_threshold": float(resolved_sim_threshold),
+            "centered_l6_proto": bool(centered_l6),
+            "freeze_locked_slots": bool(freeze_locked_slots),
+            "locked_pretrain_slots": sorted(int(v) for v in locked_slots),
+            "frozen_slots_final": sorted(
+                int(v) for v in (frozen_slots if freeze_locked_slots else locked_slots)
+            ),
+            "core_version_hash": str(core_hash),
+            "seed": int(args.seed),
+            "prereg_hash": str(prereg_hash),
+            "git_sha": artifact["git_sha"],
+        }
+        bundle = save_adapter_bundle(
+            bundle_dir, model, stack, metadata=bundle_metadata
+        )
+        artifact["adapter_bundle"] = _jsonable(bundle)
+        if hf_requested:
+            upload = upload_adapter_bundle_to_hf(
+                bundle_dir, repo_id=hf_repo, prefix=hf_prefix
+            )
+            artifact["hf_upload"] = _jsonable(upload)
+    out_path.write_text(
+        json.dumps(_jsonable(artifact), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
     return artifact
 
 
@@ -1960,7 +3507,17 @@ def run_cl_eval(args) -> dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--mode", required=True, choices=("upcycle", "cpt", "cl_eval"))
-    p.add_argument("--cl-arm", default="B0", choices=("B0", "B2_COSINE_PROTO", "B2_PROTO"))
+    p.add_argument(
+        "--cl-arm", default="B0",
+        choices=("B0", "B2_COSINE_PROTO", "B2_PROTO", "JOINT"),
+    )
+    p.add_argument(
+        "--order-free-joint", action="store_true", default=False,
+        help=(
+            "JOINT only: deterministically permute all T1/T2/T3 slots into an "
+            "order-free joint stream (requires --mode cl_eval --cl-arm JOINT)"
+        ),
+    )
     p.add_argument("--base-checkpoint", default=None)
     p.add_argument("--core-v2-package", default=None)
     p.add_argument("--data-dir", default="results/phase35/data")
@@ -2017,6 +3574,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--log-every", type=int, default=250)
     p.add_argument("--tiny-model", action="store_true")
+    p.add_argument(
+        "--save-adapter", action="store_true", default=False,
+        help="cl_eval: save a compact checksummed adapter bundle (params + proto buffers)",
+    )
+    p.add_argument(
+        "--save-adapter-dir", default=None,
+        help="cl_eval: adapter bundle directory (default: <out-dir>/adapters/<out-stem>)",
+    )
+    p.add_argument(
+        "--hf-upload-repo", default=None,
+        help="cl_eval: Hugging Face repo id for guarded adapter bundle upload",
+    )
+    p.add_argument(
+        "--hf-upload-prefix", default=None,
+        help="cl_eval: upload prefix under adr0006_gap_to_joint/",
+    )
     p.add_argument("--no-save", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--print-prereg-hash", action="store_true")
