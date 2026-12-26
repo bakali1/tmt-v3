@@ -914,6 +914,32 @@ def test_freeze_locked_slots_end_to_end_tiny_cl_and_prereg(tmp_path: Path):
         chk = fls["stage_checks"][st]
         assert chk["all_bit_equal"] is True
         assert chk["max_abs_diff"] == 0.0
+    for st in ("T1", "T2", "T3"):
+        stage = res["training"]["stages"][st]
+        skipped = stage["locked_slot_skipped_by_source"]
+        slot1 = stage["locked_slot_skipped_slot1_by_source"]
+        assert set(skipped) == {"task", "synth", "fw_replay", "prior"}
+        for source_name, entry in skipped.items():
+            assert len(entry["docs_by_slot"]) == 4
+            assert len(entry["tokens_by_slot"]) == 4
+            assert entry["docs"] == sum(entry["docs_by_slot"])
+            assert entry["tokens"] == entry["docs"] * 32
+            assert entry["tokens_by_slot"] == [
+                v * 32 for v in entry["docs_by_slot"]
+            ]
+            assert slot1[source_name]["docs"] == entry["docs_by_slot"][1]
+            assert slot1[source_name]["tokens"] == entry["tokens_by_slot"][1]
+            routed = stage["router"]["source_routing"][source_name]
+            for slot, count in enumerate(entry["docs_by_slot"]):
+                assert count <= routed[slot]
+                if slot not in stage["frozen_slots_before"]:
+                    assert count == 0
+        assert (
+            fls["locked_slot_skipped_by_stage"][st]["by_source"] == skipped
+        )
+        assert (
+            fls["locked_slot_skipped_by_stage"][st]["slot1_by_source"] == slot1
+        )
 
     # Validation guards
     with pytest.raises(ValueError, match="B2_PROTO"):

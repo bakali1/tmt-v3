@@ -1581,6 +1581,7 @@ def run_cl_eval(args) -> dict[str, Any]:
     )
     freeze_stage_events: list[dict[str, Any]] = []
     freeze_stage_checks: dict[str, Any] = {}
+    frozen_skipped_stages: dict[str, Any] = {}
     training_seconds = 0.0
     previous_label = "T0"
 
@@ -1623,6 +1624,10 @@ def run_cl_eval(args) -> dict[str, Any]:
         dropped_micros = 0
         routing_counts = [0] * stack.n_experts
         source_routing = {name: [0] * stack.n_experts for name in cl_data.SOURCE_ORDER}
+        locked_skipped_docs = (
+            {name: [0] * stack.n_experts for name in cl_data.SOURCE_ORDER}
+            if freeze_locked_slots else {}
+        )
         frozen_before_stage = sorted(frozen_slots)
         t_stage = time.perf_counter()
         tokens_stage = 0
@@ -1637,6 +1642,7 @@ def run_cl_eval(args) -> dict[str, Any]:
             optimizer.zero_grad(set_to_none=True)
             step_loss = 0.0
             selected_union: set[int] = set()
+            step_frozen_docs: list[tuple[str, int]] = []
             finite = True
             unscaled = False
 
@@ -1679,6 +1685,8 @@ def run_cl_eval(args) -> dict[str, Any]:
                         src_name = cl_data.SOURCE_ORDER[int(stream.choices[slot_base + idx_in_micro])]
                         source_routing[src_name][ei] += 1
                         selected_union.add(ei)
+                        if freeze_locked_slots and ei in frozen_slots:
+                            step_frozen_docs.append((src_name, ei))
 
             if not finite:
                 skipped_stage += 1
@@ -1712,6 +1720,8 @@ def run_cl_eval(args) -> dict[str, Any]:
                     all_locked_steps_total += 1
                 else:
                     zeroed_grad_rows_stage += zeroed
+                for src_name, ei in step_frozen_docs:
+                    locked_skipped_docs[src_name][ei] += 1
             else:
                 if scaler is not None:
                     scaler.unscale_(optimizer)
@@ -1742,6 +1752,41 @@ def run_cl_eval(args) -> dict[str, Any]:
         stage_elapsed = time.perf_counter() - t_stage
         training_seconds += stage_elapsed
         tokens_trained += tokens_stage
+        stage_locked_skipped = None
+        if freeze_locked_slots:
+            locked_by_source = {}
+            for source_name in cl_data.SOURCE_ORDER:
+                docs_by_slot = [int(v) for v in locked_skipped_docs[source_name]]
+                locked_by_source[source_name] = {
+                    "docs_by_slot": docs_by_slot,
+                    "tokens_by_slot": [int(v) * int(seq_len) for v in docs_by_slot],
+                    "docs": int(sum(docs_by_slot)),
+                    "tokens": int(sum(docs_by_slot)) * int(seq_len),
+                }
+            locked_slot1_by_source = {
+                source_name: {
+                    "docs": (
+                        locked_by_source[source_name]["docs_by_slot"][1]
+                        if stack.n_experts > 1 else 0
+                    ),
+                    "tokens": (
+                        locked_by_source[source_name]["tokens_by_slot"][1]
+                        if stack.n_experts > 1 else 0
+                    ),
+                }
+                for source_name in cl_data.SOURCE_ORDER
+            }
+            stage_locked_skipped = {
+                "frozen_slots": list(frozen_before_stage),
+                "seq_len": int(seq_len),
+                "by_source": locked_by_source,
+                "slot1_by_source": locked_slot1_by_source,
+                "totals": {
+                    "docs": int(sum(v["docs"] for v in locked_by_source.values())),
+                    "tokens": int(sum(v["tokens"] for v in locked_by_source.values())),
+                },
+            }
+            frozen_skipped_stages[stage_name] = stage_locked_skipped
         frozen_check = None
         if freeze_locked_slots and frozen_snapshots:
             frozen_check = _verify_frozen_slots_unchanged(stack, frozen_snapshots)
@@ -1777,9 +1822,12 @@ def run_cl_eval(args) -> dict[str, Any]:
                     ),
                     "all_locked_steps": all_locked_steps_stage,
                     "zeroed_grad_rows": zeroed_grad_rows_stage,
+                    "locked_slot_skipped_docs": stage_locked_skipped["totals"]["docs"],
+                    "locked_slot_skipped_tokens": stage_locked_skipped["totals"]["tokens"],
+                    "locked_slot_skipped_slot1_by_source": locked_slot1_by_source,
                 }
             )
-        stages_done[stage_name] = {
+        stage_report = {
             "stage": stage_name,
             "steps": stage_steps,
             "steps_completed": stage_steps - skipped_stage,
@@ -1803,6 +1851,11 @@ def run_cl_eval(args) -> dict[str, Any]:
                 "proto": stack.proto_report() if is_proto else None,
             },
         }
+        if freeze_locked_slots:
+            stage_report["locked_slot_skipped_by_source"] = locked_by_source
+            stage_report["locked_slot_skipped_slot1_by_source"] = locked_slot1_by_source
+            stage_report["locked_slot_skipped_totals"] = stage_locked_skipped["totals"]
+        stages_done[stage_name] = stage_report
         eval_points[stage_label] = phase4b.evaluate_stage_moe(
             p4b_cfg, corpus, model, stack, device,
             all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
@@ -1849,6 +1902,7 @@ def run_cl_eval(args) -> dict[str, Any]:
             "all_locked_steps_total": all_locked_steps_total,
             "stage_events": freeze_stage_events,
             "stage_checks": freeze_stage_checks,
+            "locked_slot_skipped_by_stage": frozen_skipped_stages,
         },
         "sim_diagnostics": sim_diagnostics,
         "param_accounting": {
