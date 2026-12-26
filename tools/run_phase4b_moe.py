@@ -1453,6 +1453,7 @@ def evaluate_stage_moe(
     def policy(expert: int) -> None:
         stack.set_label_policy(expert if oracle else -1)
 
+    probe_blobs: dict[str, dict[str, bytes]] = {}
     for set_name, path in (
         ("probes_eval", cfg.eval_dir_path),
         ("probes_eval_shift", cfg.eval_shift_dir_path),
@@ -1466,6 +1467,7 @@ def evaluate_stage_moe(
             continue
         policy(0)
         blobs = phase4a._load_probe_blobs(Path(path), cfg.max_eval_bytes)
+        probe_blobs[set_name] = blobs
         routed = _proto_eval_policy(
             cfg, stack, model, b"".join(blobs.values()), device,
             timing=eval_proto_timing,
@@ -1522,10 +1524,12 @@ def evaluate_stage_moe(
             }
 
     policy(0)
-    routed = _proto_eval_policy(
+    fw_retain_routed = _proto_eval_policy(
         cfg, stack, model, corpus.fw_retain_bytes, device,
         timing=eval_proto_timing,
     )
+    is_proto = bool(getattr(stack.router, "is_proto", False))
+    fw_retain_idx = stack.router._proto_idx if is_proto else None
     retention_result = phase4a._eval_ce_for_set(
         adapter,
         {"fw_retain_eval": corpus.fw_retain_bytes},
@@ -1534,29 +1538,71 @@ def evaluate_stage_moe(
         max_eval_bytes=cfg.max_eval_bytes,
     )
     retention_result["files"] = ["fw_retain_eval.txt"]
-    retention_result["routed_expert"] = routed
+    retention_result["routed_expert"] = fw_retain_routed
     point["fw_retain_eval"] = retention_result
 
+    # Eval-only secondary diagnostics: score the probe sets through the
+    # fw_retain slot without changing the primary probes_eval routing above.
+    if is_proto:
+        for set_name, path in (
+            ("probes_eval", cfg.eval_dir_path),
+            ("probes_eval_shift", cfg.eval_shift_dir_path),
+        ):
+            if not Path(path).exists() or set_name not in probe_blobs:
+                continue
+            prev_idx = stack.router._proto_idx
+            try:
+                stack.router._proto_idx = fw_retain_idx
+                try:
+                    diagnostic = phase4a._eval_ce_for_set(
+                        adapter,
+                        probe_blobs[set_name],
+                        all_train_bytes=all_train_bytes,
+                        ngram_sample=ngram_sample,
+                        max_eval_bytes=cfg.max_eval_bytes,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    diagnostic = {
+                        "status": "FAILED",
+                        "reason": f"{type(exc).__name__}: {exc}",
+                    }
+            finally:
+                stack.router._proto_idx = prev_idx
+            diagnostic["path_name"] = Path(path).name
+            diagnostic["files"] = sorted(probe_blobs[set_name])
+            diagnostic["routed_expert"] = fw_retain_routed
+            diagnostic["routing_policy"] = "fw_retain_slot_diagnostic"
+            point[f"{set_name}_fw_slot"] = diagnostic
+
+    # Route synth_fact_eval through its own proto slot *before* scoring (the
+    # previous code scored with fw_retain's stale _proto_idx and only logged
+    # the synth slot afterwards).  Restore _proto_idx even if scoring fails.
+    synth_prev_idx = stack.router._proto_idx if is_proto else None
+    synth_routed = None
     try:
-        point["synth_fact_eval"] = cl_eval.score_synth_fact_eval(
-            adapter,
-            corpus.synth_eval_cards,
-            corpus.synth_eval_queries,
-            train_data=all_train_bytes,
-            check_overlap=True,
-        )
-    except Exception as exc:  # noqa: BLE001
-        point["synth_fact_eval"] = {
-            "status": "FAILED",
-            "reason": f"{type(exc).__name__}: {exc}",
-        }
-    if isinstance(point.get("synth_fact_eval"), dict) and getattr(
-        stack.router, "is_proto", False
-    ):
-        idx = stack.router._proto_idx
-        point["synth_fact_eval"]["routed_expert"] = (
-            int(idx.reshape(-1)[0]) if idx is not None else None
-        )
+        if is_proto:
+            synth_routed = _proto_eval_policy(
+                cfg, stack, model, corpus.synth_eval_file_bytes, device,
+                timing=eval_proto_timing,
+            )
+        try:
+            point["synth_fact_eval"] = cl_eval.score_synth_fact_eval(
+                adapter,
+                corpus.synth_eval_cards,
+                corpus.synth_eval_queries,
+                train_data=all_train_bytes,
+                check_overlap=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            point["synth_fact_eval"] = {
+                "status": "FAILED",
+                "reason": f"{type(exc).__name__}: {exc}",
+            }
+    finally:
+        if is_proto:
+            stack.router._proto_idx = synth_prev_idx
+    if is_proto and isinstance(point.get("synth_fact_eval"), dict):
+        point["synth_fact_eval"]["routed_expert"] = synth_routed
 
     if cfg.generation_recall:
         try:

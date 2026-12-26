@@ -1058,6 +1058,154 @@ def test_b2_proto_stage_logs_per_source_histograms(fixture_corpus):
 
 
 @requires_torch
+def test_eval_routes_synth_and_fw_slot_probes_before_scoring_and_restores(
+    monkeypatch, tmp_path
+):
+    class _FakeCorpus:
+        fw_retain_bytes = b"fw retain eval bytes"
+        synth_eval_file_bytes = b"synth fact eval bytes"
+        synth_eval_cards = {}
+        synth_eval_queries = []
+        task_bytes = {
+            "T1": b"T1 eval bytes",
+            "T2": b"T2 eval bytes",
+            "T3": b"T3 eval bytes",
+        }
+
+        def task_eval_bytes(self, task):
+            return self.task_bytes[task]
+
+    eval_dir = tmp_path / "eval"
+    shift_dir = tmp_path / "eval_shift"
+    eval_dir.mkdir()
+    shift_dir.mkdir()
+    (eval_dir / "probe.txt").write_bytes(b"probe eval bytes")
+    (shift_dir / "probe.json").write_bytes(b"probe shift bytes")
+    cfg = phase4b.Phase4bConfig(
+        arm="B2_PROTO",
+        seed=0,
+        device="cpu",
+        precision="fp32",
+        tiny_model=True,
+        data_dir=str(tmp_path),
+        eval_dir=str(eval_dir),
+        eval_shift_dir=str(shift_dir),
+    )
+    corpus = _FakeCorpus()
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = moe_arms.build_arm_stack(model, "B2_PROTO", seed=0)
+    stack.router._proto_idx = torch.tensor([[1]], dtype=torch.long)
+
+    task_values = set(corpus.task_bytes.values())
+
+    def fake_policy(cfg_, stack_, model_, data, device_, *, timing=None):
+        if data == corpus.synth_eval_file_bytes:
+            slot = 2
+        elif data == corpus.fw_retain_bytes:
+            slot = 3
+        elif data in task_values:
+            slot = 1
+        else:
+            slot = 0
+        stack_.router._proto_idx = torch.tensor(
+            [[slot]], dtype=torch.long, device=device_
+        )
+        return slot
+
+    eval_calls: list[tuple[tuple[str, ...], int]] = []
+
+    def fake_eval(adapter, blobs, *, all_train_bytes, ngram_sample, max_eval_bytes):
+        names = tuple(sorted(blobs))
+        active = int(stack.router._proto_idx.reshape(-1)[0].item())
+        eval_calls.append((names, active))
+        if len(names) == 1 and names[0] in corpus.task_bytes:
+            task = names[0]
+            return {
+                "status": "MEASURED",
+                "per_domain_bpb": {task: 1.0},
+                "per_domain_se_bpb": {task: 0.1},
+                "per_domain_nats_per_byte": {task: 0.7},
+                "per_domain_se_nats_per_byte": {task: 0.07},
+                "n_slices": 1,
+                "n_bytes": len(blobs[task]),
+                "bounds": {task: None},
+            }
+        return {
+            "status": "MEASURED",
+            "bpb": 1.0,
+            "se_bpb": 0.1,
+            "nats_per_byte": 0.7,
+            "se": 0.07,
+            "n_slices": 1,
+            "n_bytes": sum(len(value) for value in blobs.values()),
+        }
+
+    score_state: dict[str, int] = {}
+
+    def fake_score(adapter, cards, queries, *, train_data=None, check_overlap=True):
+        score_state["active_slot"] = int(
+            stack.router._proto_idx.reshape(-1)[0].item()
+        )
+        return {"status": "MEASURED", "n_queries": 0}
+
+    monkeypatch.setattr(phase4b, "_proto_eval_policy", fake_policy)
+    monkeypatch.setattr(phase4b.phase4a, "_eval_ce_for_set", fake_eval)
+    monkeypatch.setattr(phase4b.cl_eval, "score_synth_fact_eval", fake_score)
+
+    point = phase4b.evaluate_stage_moe(
+        cfg,
+        corpus,
+        model,
+        stack,
+        torch.device("cpu"),
+        all_train_bytes=b"all train bytes",
+        ngram_sample=b"ngram sample",
+    )
+
+    # Primary probe routing is unchanged (probe-set slot 0).
+    assert point["probes_eval"]["routed_expert"] == 0
+    assert point["probes_eval_shift"]["routed_expert"] == 0
+    # Diagnostics score the same probe blobs through fw_retain's slot 3.
+    for name in ("probes_eval_fw_slot", "probes_eval_shift_fw_slot"):
+        diagnostic = point[name]
+        assert diagnostic["status"] == "MEASURED"
+        assert diagnostic["routed_expert"] == 3
+        assert diagnostic["routing_policy"] == "fw_retain_slot_diagnostic"
+    probe_calls = [
+        active for names, active in eval_calls
+        if names in (("probe.txt",), ("probe.json",))
+    ]
+    assert probe_calls.count(0) == 2
+    assert probe_calls.count(3) == 2
+    # synth_fact_eval is routed before scoring, logged accurately, then
+    # _proto_idx is restored to the pre-synth value (fw_retain slot 3).
+    assert point["synth_fact_eval"]["routed_expert"] == 2
+    assert score_state["active_slot"] == 2
+    assert int(stack.router._proto_idx.reshape(-1)[0].item()) == 3
+
+    # Scoring errors keep the FAILED payload, log the routed slot and still
+    # restore _proto_idx.
+    stack.router._proto_idx = torch.tensor([[1]], dtype=torch.long)
+
+    def failing_score(adapter, cards, queries, *, train_data=None, check_overlap=True):
+        raise RuntimeError("synth scoring failed")
+
+    monkeypatch.setattr(phase4b.cl_eval, "score_synth_fact_eval", failing_score)
+    failed = phase4b.evaluate_stage_moe(
+        cfg,
+        corpus,
+        model,
+        stack,
+        torch.device("cpu"),
+        all_train_bytes=b"all train bytes",
+        ngram_sample=b"ngram sample",
+    )
+    assert failed["synth_fact_eval"]["status"] == "FAILED"
+    assert failed["synth_fact_eval"]["routed_expert"] == 2
+    assert int(stack.router._proto_idx.reshape(-1)[0].item()) == 3
+
+
+@requires_torch
 def test_b3_fixed_spawn_seeds_probation_stores_evidence_and_sleeps():
     import hashlib
 
