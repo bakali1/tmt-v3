@@ -594,3 +594,90 @@ def test_tiny_cl_eval_centered_l6_proto_end_to_end(tmp_path: Path):
     )
     with pytest.raises(ValueError, match="B2_PROTO"):
         p35.run_cl_eval(bad_args)
+
+
+@requires_torch
+def test_cl_train_mean_determinism_finite_and_distinct_from_phase35(tmp_path: Path):
+    up_dir = _make_fake_upcycle_dir(tmp_path)
+    cl_dir, _ev_dir, _ev_s_dir = _make_fake_cl_dirs(tmp_path)
+    model = pretrain.ArmModel(_tiny_cfg(n_layers=4, seed=7))
+    kw = dict(layer=2, seed=0, seq_len=32, batch_size=4)
+    a = p35_calib.compute_cl_train_l6_mean(
+        model, cl_dir, windows_per_source=8, **kw
+    )
+    b = p35_calib.compute_cl_train_l6_mean(
+        model, cl_dir, windows_per_source=8, **kw
+    )
+    assert a["proto_mean_source"] == "cl_train"
+    assert a["windows_per_source"] == 8
+    assert a["n_windows_total"] == 4 * 8
+    assert set(a["per_source_windows"]) == {"T1", "T2", "T3", "fw_replay"}
+    assert all(v == 8 for v in a["per_source_windows"].values())
+    assert np.isfinite(a["proto_mean"]).all()
+    assert a["proto_mean_norm"] > 0.0
+    assert len(a["proto_mean_sha256"]) == 64
+    assert a["proto_mean_sha256"] == b["proto_mean_sha256"]
+    assert np.array_equal(a["proto_mean"], b["proto_mean"])
+    assert set(a["cl_train_data_identity"]["files"]) == {"T1", "T2", "T3", "fw_replay"}
+    for info in a["cl_train_data_identity"]["files"].values():
+        assert info["bytes"] > 0 and len(info["sha256"]) == 64
+
+    p35 = p35_calib.compute_phase35_l6_mean(
+        model, up_dir, n_windows_per_file=8, **kw
+    )
+    assert a["proto_mean_sha256"] != p35["proto_mean_sha256"]
+    assert not np.allclose(a["proto_mean"], p35["proto_mean"])
+
+
+@requires_torch
+def test_cl_train_mean_leakage_guard_rejects_bad_paths(tmp_path: Path):
+    model = pretrain.ArmModel(_tiny_cfg(n_layers=4, seed=8))
+    for token in ("eval", "probe", "shift"):
+        bad_dir = tmp_path / f"bad_{token}_dir"
+        with pytest.raises(ValueError, match="zero-leakage"):
+            p35_calib.compute_cl_train_l6_mean(
+                model, bad_dir, layer=2, windows_per_source=4, seq_len=32
+            )
+
+
+@requires_torch
+def test_proto_mean_source_prereg_hashes(tmp_path: Path):
+    up_dir = _make_fake_upcycle_dir(tmp_path)
+    cl_dir, ev_dir, ev_s_dir = _make_fake_cl_dirs(tmp_path)
+    base = [
+        "--mode", "cl_eval", "--cl-arm", "B2_PROTO",
+        "--data-dir", str(up_dir),
+        "--cl-data-dir", str(cl_dir),
+        "--eval-dir", str(ev_dir),
+        "--eval-shift-dir", str(ev_s_dir),
+        "--out-dir", str(tmp_path / "out"),
+        "--split-layer", "1", "--rank", "4", "--alpha", "8.0",
+        "--sim-threshold", "0.20",
+        "--centroid-windows-per-file", "8", "--centroid-seed", "0",
+        "--batch-size", "2", "--grad-accum", "1",
+        "--steps-per-task", "1", "--max-steps", "1",
+        "--max-eval-bytes", "80100",
+        "--device", "cpu", "--precision", "fp32", "--tiny-model",
+        "--centered-l6-proto", "--print-prereg-hash",
+    ]
+    h_default = p35.run_cl_eval(p35.build_parser().parse_args(base))["prereg_hash"]
+    a_explicit = p35.build_parser().parse_args(base + ["--proto-mean-source", "phase35"])
+    h_explicit = p35.run_cl_eval(a_explicit)["prereg_hash"]
+    assert h_default == h_explicit
+
+    # cl_train does not require --data-dir
+    cl_base = [x for x in base if x != "--data-dir" and x != str(up_dir)]
+    cl_argv = cl_base + ["--proto-mean-source", "cl_train"]
+    h_c1 = p35.run_cl_eval(p35.build_parser().parse_args(cl_argv))["prereg_hash"]
+    h_c2 = p35.run_cl_eval(p35.build_parser().parse_args(cl_argv))["prereg_hash"]
+    assert h_c1 == h_c2 and len(h_c1) == 64
+    assert h_c1 != h_default
+
+
+def test_proto_mean_source_cl_train_requires_centered_l6():
+    args = p35.build_parser().parse_args([
+        "--mode", "cl_eval", "--cl-arm", "B2_PROTO",
+        "--proto-mean-source", "cl_train", "--tiny-model",
+    ])
+    with pytest.raises(ValueError, match="centered-l6-proto"):
+        p35.run_cl_eval(args)
