@@ -3058,11 +3058,11 @@ def run_cl_eval(args) -> dict[str, Any]:
                 else:
                     loss.backward()
                 step_loss += float(loss.detach().cpu().item())
-                routing = stack.last_router_output()
-                if routing is not None:
-                    dropped_sum += float(routing.dropped_fraction.detach().cpu().item())
+                router_out = stack.last_router_output()
+                if router_out is not None:
+                    dropped_sum += float(router_out.dropped_fraction.detach().cpu().item())
                     dropped_micros += 1
-                    top = routing.top_idx[:, 0].detach().cpu().tolist()
+                    top = router_out.top_idx[:, 0].detach().cpu().tolist()
                     for idx_in_micro, e in enumerate(top):
                         ei = int(e)
                         routing_counts[ei] += 1
