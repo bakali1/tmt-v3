@@ -22,11 +22,13 @@
 
 ## 2. Main Results (`after_T3`, `bpb ± SE`)
 
-| Arm | Status | Active / Max Share | `RETAIN[T1]` / `RETAIN[T2]` | `BWT` | `FW_RET` (`s1`) | `SYNTH` (`s1`, fixed) | `probes_eval` (`s3` / `fw_slot s1`) | `probes_shift` (`s3` / `fw_slot s1`) |
+| Arm | Status | Active / Max Share | `RETAIN[T1]` / `RETAIN[T2]` | `BWT`* | `FW_RET` (`s1`) | `SYNTH` (`s1`, fixed) | `probes_eval` (`s3` / `fw_slot s1`) | `probes_shift` (`s3` / `fw_slot s1`) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `core_v2` | COMPLETED (`2132s`) | `4/4` / `0.5665` | `+0.0000` / `+0.0000` | `+0.0000` | `1.3962 ± 0.0386` | `6.0447 ± 0.0496` | `1.2408 ± 0.0076` / `1.2248 ± 0.0071` | `1.2541 ± 0.0165` / `1.2450 ± 0.0179` |
 | `core_v1_cpt` | COMPLETED (`1985s`) | `4/4` / `0.5697` | `+0.0000` / `+0.0000` | `+0.0000` | `1.3920 ± 0.0394` | `6.4468 ± 0.0511` | `1.2344 ± 0.0078` / `1.2261 ± 0.0078` | `1.2482 ± 0.0168` / `1.2465 ± 0.0178` |
 | `raw_base` (`step061035`) | UNMEASURED | — | — | — | — | — | — | — |
+
+*`BWT` uses file-majority `_proto_eval_policy`, **NOT** unpinned per-query eval.
 
 ### Stability & Anti-Collapse
 - Both completed arms: `4/4` active slots, `max_share < 0.70`, distinct `T1(s0) != T2(s1) != T3(s3)`, `graph_breaks=0`, `recompiles=0`, `overflow_skips=0`, `frozen_slots_final=[0, 1, 3]`, bit-exact immutability (`all_bit_equal=true`, `max_abs_diff=0.0` on `T2=[0]` and `T3=[0, 1]`).
@@ -40,7 +42,9 @@ Freezing `slot 1` at the end of `T2` silently dropped **100% of `synth_train`** 
 | Arm | `fw_replay` on `s1` (skipped) | `synth` on `s1` (skipped) | `task` on `s1` (skipped) | Total `s1` skipped |
 | --- | --- | --- | --- | --- |
 | `core_v2` | `1,082 / 1,179` (`91.8%`, `1,107,968` tok) | `499 / 499` (`100.0%`, `510,976` tok) | `47 / 3,122` (`1.5%`, `48,128` tok) | `1,628` docs (`1,667,072` tok) |
-| `core_v1_cpt` | `1,053 / 1,179` (`89.3%`, `1,078,272` tok) | `499 / 499` (`100.0%`, `510,976` tok) | `91 / 3,122` (`2.9%`, `93,184` tok) | `1,644` docs (`1,683,456` tok) |
+| `core_v1_cpt` | `1,053 / 1,179` (`89.3%`, `1,078,272` tok) | `499 / 499` (`100.0%`, `510,976` tok) | `91 / 3,122` (`2.9%`, `93,184` tok) | `1,643` docs (`1,682,432` tok)† |
+
+† Additionally, `1` `fw_replay` doc (`1,024` tok) was skipped on frozen `s0` (`1,644` docs / `1,683,456` tok total across `s0 + s1`).
 
 - **Consequence:** `SYNTH` literally froze flat from `after_T2` to `after_T3` (`6.0447 → 6.0447` on `core_v2`, `6.4468 → 6.4468` on `core_v1_cpt`). Compared to `r3b` (`5.899 / 6.174 / 6.117`), freezing `slot 1` degraded `SYNTH` by **`+0.146`** on `core_v2` and **`+0.273`** on `core_v1_cpt`.
 

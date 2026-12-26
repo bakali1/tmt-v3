@@ -99,11 +99,13 @@ Therefore, `--freeze-locked-slots` implements **dominant-task-slot freezing at s
 
 #### Exact Wave 2a Results Table (vs `W1` unfrozen and `r3b` unfrozen references)
 
-| Arm | `AGG` Counts (`max_share`) | `after_T3` Eval Routing (`purity`) | `BWT` (vs `W1` / `r3b`) | `RETAIN` (`T1 / T2 / T3`) | `ACQUIRE` (`T1 / T2 / T3`) | `T1_eval` / `T2_eval` / `T3_eval` (`bpb ± se_bpb`) | `fw_retain` / `probes` / `shift` (`bpb ± se_bpb`, `ΔT0`) | `SYNTH` (`bpb ± se_bpb`, logged slot) | Gate 1 / 2 / 3 |
+| Arm | `AGG` Counts (`max_share`) | `after_T3` Eval Routing (`purity`) | `BWT`* (vs `W1` / `r3b`) | `RETAIN` (`T1 / T2 / T3`) | `ACQUIRE` (`T1 / T2 / T3`) | `T1_eval` / `T2_eval` / `T3_eval` (`bpb ± se_bpb`) | `fw_retain` / `probes` / `shift` (`bpb ± se_bpb`, `ΔT0`) | `SYNTH` (`bpb ± se_bpb`, logged slot) | Gate 1 / 2 / 3 |
 |---|---|---|---:|---|---|---|---|---|---|
 | `W2a` `core_v2` | `[3224,5022,3015,3139]` (`0.3488`) | `T1→0 (1.0)`, `T2→2 (.9375)`, `T3→3 (1.0)`, `fw→1 (.8125)` | **`+0.000000`** (`+0.0339` / `+0.0226`) | **`0.0 / 0.0 / 0.0`** | `-0.1913 / -0.1924 / -0.0901` | `1.1929±0.0313` / `1.4146±0.0658` / `1.4156±0.0513` | `1.3871±0.0381 (-0.0027)` / `1.2439±0.0075 (+0.0348)` / `1.2569±0.0167 (+0.0313)` | `5.8188±0.0555` (`1`) | **PASS / PASS / NULL** |
 | `W2a` `core_v1_cpt` | `[3762,4001,3553,3084]` (`0.2778`) | `T1→0 (1.0)`, `T2→2 (.875)`, `T3→3 (1.0)`, `fw→1 (.8125)` | **`+0.000000`** (`+0.0499` / `+0.0241`) | **`0.0 / 0.0 / 0.0`** | `-0.1886 / -0.1791 / -0.0952` | `1.2060±0.0327` / `1.4230±0.0659` / `1.4166±0.0510` | `1.3756±0.0404 (-0.0063)` / `1.2393±0.0077 (+0.0298)` / `1.2530±0.0171 (+0.0263)` | `6.6527±0.0455` (`2`, scored on `1`!) | **PASS / PASS** (null) |
 | `W2a` `raw_base` | `[3159,5980,2407,2854]` (`0.4153`) | `T1→0 (.9375)`, `T2→2 (1.0)`, `T3→3 (1.0)`, `fw→1 (.875)` | **`+0.000000`** (`+0.0739` / `+0.0319`) | **`0.0 / 0.0 / 0.0`** | `-0.6650 / -0.1995 / -0.2244` | `1.3144±0.0427` / `1.4240±0.0679` / `1.4901±0.0538` | `1.3808±0.0406 (-0.0060)` / `1.3240±0.0084 (+0.0298)` / `1.3327±0.0136 (+0.0199)` | `5.8428±0.0624` (`1`) | **PASS / PASS** (anchor) |
+
+*`BWT` uses file-majority `_proto_eval_policy`, **NOT** unpinned per-query eval.
 
 #### Wave 2a Pairwise `after_T3` Significance (`SE = sqrt(se_a² + se_b²)`)
 
@@ -117,7 +119,7 @@ Therefore, `--freeze-locked-slots` implements **dominant-task-slot freezing at s
 
 #### Pre-Registered Gate Verdicts (Wave 2a)
 - **Gate 1 (Stability & Anti-Collapse): PASS** — `4/4` active slots, `AGG max_share = 0.2778–0.4153 < 0.70`, distinct dominant slots (`T1→0`, `T2→2`, `T3→3`, `fw→1`), `0` graph breaks / recompiles / overflow skips / dropped tokens, and locked-slot weights verified bit-for-bit immutable (`max_abs_diff = 0.0`) at both `T2` and `T3`.
-- **Gate 2 (Forgetting Mechanism): PASS** — `RETAIN[T1] = 0.0`, `RETAIN[T2] = 0.0`, `RETAIN[T3] = 0.0`, `BWT = +0.000000` on ALL 3 arms (beating `r3b` `+0.0226/+0.0241/+0.0319` and `W1` `+0.0339/+0.0499/+0.0739`), with zero `ACQUIRE` or `FW_RET` regression (`fw_retain ΔT0 = -0.0027 / -0.0063 / -0.0060`).
+- **Gate 2 (Forgetting Mechanism): PASS** — `RETAIN[T1] = 0.0`, `RETAIN[T2] = 0.0`, `RETAIN[T3] = 0.0`, `BWT* = +0.000000` (file-majority `_proto_eval_policy`, **NOT** unpinned per-query eval) on ALL 3 arms (beating `r3b` `+0.0226/+0.0241/+0.0319` and `W1` `+0.0339/+0.0499/+0.0739`), with zero `ACQUIRE` or `FW_RET` regression (`fw_retain ΔT0 = -0.0027 / -0.0063 / -0.0060`).
 - **Gate 3 (Matched-Null `core_v2` vs `core_v1_cpt`): STRICT `NULL`** — With cross-stage forgetting eliminated, `W1`'s tentative `-1.10σ` `T1_eval` difference (`-0.0460`) **vanished** to `-0.29σ` (`-0.0131`), confirming it was purely leakage-driven (`180` vs `39` leaked docs in `W1`). All 6 unconfounded `after_T3` metrics lie within `[-0.29σ, +0.43σ]`. `SYNTH` remains confounded by the unchanged eval-side `_proto_idx` bug (Stage 0).
 
 ### Wave 2b (`p35-w2b-frozen-s0`, `phase35`, `th=0.50`, `--freeze-locked-slots`, `seed=0`) — **SKIPPED**
