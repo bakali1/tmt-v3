@@ -657,8 +657,13 @@ if torch is not None:
             self.down = torch.nn.Linear(int(d_ff), int(d_model), bias=False)
 
         def forward(self, x):
+            # Keep the hook-visible eager path when any projection carries forward
+            # hooks (e.g. LoRA/AdapterMoE adapters), matching WindowAttention._linear.
             if (
-                x.is_cuda
+                not getattr(self.gate, "_forward_hooks", None)
+                and not getattr(self.up, "_forward_hooks", None)
+                and not getattr(self.down, "_forward_hooks", None)
+                and x.is_cuda
                 and x.dtype == torch.float32
                 and not torch.is_autocast_enabled()
                 and torch.is_grad_enabled()
