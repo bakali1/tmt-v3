@@ -11,8 +11,9 @@
 | Batch | Commit | Start UTC | End UTC | Balance Before → After | Spent (CU) | VM Stop Proof |
 |---|---|---|---|---|---:|---|
 | Batch 1 (`s2`) | `e55c323d` | `2026-12-27T05:41:05Z` | `2026-12-27T06:40:03Z` | `214.43 → 213.23` | `1.20` | `STOP_VERIFIED` (`Active assignments: 0` on `agroaudit` & `archlinux`) |
+| Batch 2 (`T1` ablation) | `16a67fc1` | `2026-12-27T06:46:07Z` | `2026-12-27T07:42:15Z` | `213.23 → 212.02` | `1.21` | `STOP_VERIFIED` (`Active assignments: 0` on `agroaudit` & `archlinux`) |
 
-*(Remaining sprint cap after Batch 1: `6.80 / 8.00 CU`.)*
+*(Cumulative sprint spend: **`2.41 / 8.00 CU`**; remaining sprint cap: **`5.59 CU`**.)*
 
 ---
 
@@ -73,6 +74,50 @@ Reporting both conservative correlated-eval `comb_se = sqrt(mean(se_cl)^2 + mean
 | `joint_4x_s2` | `adapter.npz` | 16,737,446 | `6d3ea790d94735b8d1088da12cf6075f52e82653ae84ee76f268c4e5bbd45200` |
 | `joint_4x_s2` | `config.json` | 609 | `a29310c43f0109b67c523f8cd44143dbf08ad4575bbdbdb2462a775aed4a007` |
 | `joint_4x_s2` | `manifest.json` | 366 | `3765929803f3d8805f0def743d3009541681bd4c73336adc71b38a9c89b69048` |
+
+---
+
+## Batch 2 — Stage-1-Only `T1` Rank-vs-Horizon Ablation (`16a67fc109e1e97794b603a7b2b17e76eb34ece7`)
+
+- **Supervisor:** `phase5-b2-driver.service` on `agroaudit` (session `phase5-b2-t4`, Tesla T4, `exit_reason=completed_all_processed_arms`, `vm_stop_ok=true`, `vm_stop_verified=true`, `Active assignments: 0` verified on both `agroaudit` and `archlinux`, settled balance `212.02 CU`).
+- **Config parity:** exact `CL_frozen_s2` geometry/hyperparameters (`B2_PROTO`, `--centered-l6-proto --proto-mean-source cl_train --sim-threshold 0.20 --freeze-locked-slots --split-layer 6 --adapter-lr 3e-4 --batch-size 8 --grad-accum 1 --centroid-windows-per-file 256 --centroid-seed 0 --max-eval-bytes 120000 --precision fp16-amp --compile`), with `--max-stage 1 --seed 0`.
+- **Stability:** all 3 arms `COMPLETED`, `graph_breaks=0`, `recompiles=0`, `overflow_skips=0`, `skipped_steps=0`, `dropped_fraction=0.0`, `has_nonfinite=false`.
+- **Shared `T0` baseline:** `T1=1.9794 ± 0.0175`, `T2=1.6235 ± 0.0650`, `T3=1.7145 ± 0.0457`, `FW_RET=1.3869 ± 0.0416`, `SYNTH=6.8049 ± 0.0641`, `probes_eval=1.2942 ± 0.0075`, `probes_shift=1.3128 ± 0.0139`.
+
+### 1. `T1` Rank-vs-Horizon Table (`after_T1`, `bpb ± se_bpb`)
+
+| Arm | Rank (`α`) | Steps | Active / Allocated (% core) | ADR-0027 15% cap | `T1` | `ΔT1` vs `CL_s0` | `ACQUIRE.T1` | `SYNTH` | `FW_RET` | `probes_eval` | `probes_shift` | `elapsed_s` |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `CL_frozen_s0` (ref) | 16 (32) | 600 | `2.12%` / `8.46%` (4-slot) | PASS | `1.3143 ± 0.0427` | `0.0000` | — | `5.8429` | `1.3808` | `1.3240` | `1.3327` | — |
+| `joint_4x` (ref, `n=3`) | 16 (32) | 1800 | `8.46%` / `8.46%` | PASS | `1.2414 ± 0.0431` | `-0.0729` | — | `5.7250` | `1.4013` | `1.2750` | `1.2971` | — |
+| `T1_r16_1200_s0` | 16 (32) | 1200 | `4.23%` / `8.46%` | **PASS** | `1.2558 ± 0.0440` | **`-0.0585`** | `-0.7236` | `5.9458 ± 0.0599` | `1.3831 ± 0.0447` | **`1.2764 ± 0.0069`** | **`1.3002 ± 0.0142`** | 1195.9 |
+| `T1_r32_600_s0` | 32 (64) | 600 | `8.46%` / `16.93%` | alloc FAIL (2-slot active PASS) | `1.2726 ± 0.0429` | **`-0.0417`** | `-0.7068` | `5.8733 ± 0.0558` | `1.3856 ± 0.0420` | `1.2877 ± 0.0066` | `1.3102 ± 0.0147` | 983.3 |
+| `T1_r64_600_s0` | 64 (128) | 600 | `16.93%` / `33.85%` | **FAIL (ceiling)** | **`1.2341 ± 0.0413`** | **`-0.0802`** | **`-0.7453`** | **`5.7433 ± 0.0568`** | `1.3846 ± 0.0421` | `1.2870 ± 0.0067` | `1.3098 ± 0.0151` | 992.1 |
+
+*(Note: `CL_frozen_s0` `T1=1.3143` is at `after_T3` and equals `after_T1` because `slot 0` is frozen with `BWT_T1=0.0`; `SYNTH`/`probes` references are at `after_T3`. `T1_r64_600_s0` explicitly exceeds the ADR-0027 15% cap at both 2-slot active `16.93%` and 4-slot allocated `33.85%`. `T1_r32_600_s0` and `T1_r64_600_s0` produced identical `assignment_counts=[3105, 1695, 0, 0]`; `T1_r16_1200_s0` had `[6145, 3455, 0, 0]`.)*
+
+### 2. Honest Verdict
+- **Both step horizon AND LoRA rank close the `T1` gap** — the `CL_frozen - joint_4x` `T1` deficit (`+0.0700` pooled `n=3`) is **under-training + capacity**, not purely a rank ceiling.
+- **`T1_r16_1200_s0` (2× steps, ADR-0027 PASS)** closes **~80%** of the `T1` gap (`1.3143 → 1.2558`, `-0.0585 bpb`) with zero extra parameters and achieves the best `probes_eval` (`1.2764`) and `probes_shift` (`1.3002`).
+- **`T1_r32_600_s0` (2× rank)** closes ~57% (`-0.0417 bpb`), while **`T1_r64_600_s0` (4× rank ceiling, ADR-0027 FAIL)** closes **110%** (`-0.0802 bpb`, beats `joint_4x` in 600 steps, `ACQUIRE_synth = -1.0616`).
+- Both `r=32` and `r=64` exceeded the `> 0.03 bpb` trigger; optional `T1_r64_600_s1` is deferred to the Leader's Midpoint order (remaining: `5.59 CU`, ~`76m` before `09:01:12Z` cutoff).
+
+### 3. Batch 2 HF Verification (`bakali1/p4b-verify-scratch/phase5_sprint_dec27/batch2_t1_ablation/`)
+
+| Arm | File | Bytes | SHA-256 |
+|---|---|---:|---|
+| `T1_r64_600_s0` | `T1_r64_600_s0.json` | 456,140 | `44b4609bf3bc25dc38999e543f7caeaf9dc6953f032f00aa31de4b7c0cf618cc` |
+| `T1_r64_600_s0` | `adapter.npz` | 66,883,606 | `f6dd332c575d22a5fec0c71736f978b82816b7f23948c888a0cf780a26e66944` |
+| `T1_r64_600_s0` | `config.json` | 620 | `7db0e993bc51fe7b19f2a438d87938ba98ce9fc1460bdd3ac6a6569d6a94cda` |
+| `T1_r64_600_s0` | `manifest.json` | 367 | `bc4a304b03f4caf3e711b196323d710924240f355df333eb03fb0c2e13e70792` |
+| `T1_r16_1200_s0` | `T1_r16_1200_s0.json` | 456,116 | `c3620a95eb8db5e13323c80799a8f86dea8e76e3aef1fa3d6e5b7d3b906eda1f` |
+| `T1_r16_1200_s0` | `adapter.npz` | 16,748,566 | `90be7b7e77c7bf03922d3a6b812254d35454041b02682474986d61638dd3f4fb` |
+| `T1_r16_1200_s0` | `config.json` | 619 | `030122223e12ed9ac56dd9f60e06fb6c6d15e092fa84ea83bcac970b4775a827` |
+| `T1_r16_1200_s0` | `manifest.json` | 366 | `43f1b4c6f02476dc512f12ddd00534191fd0a17a17d45556f03b81e2b2542a6e` |
+| `T1_r32_600_s0` | `T1_r32_600_s0.json` | 456,122 | `71a0f848a2ab5a005a9514b6fc7d056cc19ae1f5fbfcf8a585a9587f8dcaad8b` |
+| `T1_r32_600_s0` | `adapter.npz` | 33,460,246 | `a8e4f8e2bde4da8b92f89f467b561a16748420f03fd89d5bff23dec0d8980486` |
+| `T1_r32_600_s0` | `config.json` | 619 | `7820476ec0d30a20116cfee551a863f3dbb52b6df3e0d1df54aee0d4aa7b685f` |
+| `T1_r32_600_s0` | `manifest.json` | 366 | `4f801ddbcb6c235b97583a822792fc5ab1015fda77d550d2930fab88769298e1` |
 
 ---
 
