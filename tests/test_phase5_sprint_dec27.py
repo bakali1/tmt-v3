@@ -209,3 +209,147 @@ def test_tiny_stage1_only_cl_eval_end_to_end(tmp_path: Path):
     assert art["derived"]["BWT"] is None
     assert "unpinned_per_query" in art["eval"]["after_T1"]
     assert out_path.is_file()
+
+
+def test_task_order_validation_and_prereg_invariance(tmp_path: Path):
+    assert p35._parse_task_order(None) == ("T1", "T2", "T3")
+    assert p35._parse_task_order("T1,T2,T3") == ("T1", "T2", "T3")
+    assert p35._parse_task_order("t3, t2, t1") == ("T3", "T2", "T1")
+    for bad in ("T1,T2", "T1,T1,T2", "T1,T2,T4", "T3,T2,T1,T0"):
+        with pytest.raises(ValueError, match="permutation"):
+            p35._parse_task_order(bad)
+
+    cl_dir, ev_dir, ev_s_dir = _make_fake_cl_dirs(tmp_path)
+    base_argv = [
+        "--mode", "cl_eval",
+        "--cl-arm", "B2_PROTO",
+        "--tiny-model",
+        "--cl-data-dir", str(cl_dir),
+        "--eval-dir", str(ev_dir),
+        "--eval-shift-dir", str(ev_s_dir),
+        "--dry-run",
+    ]
+    parser = p35.build_parser()
+    r_def = p35.run_cl_eval(parser.parse_args(base_argv))
+    r_fwd = p35.run_cl_eval(parser.parse_args(base_argv + ["--task-order", "T1,T2,T3"]))
+    r_rev = p35.run_cl_eval(parser.parse_args(base_argv + ["--task-order", "T3,T2,T1"]))
+    assert "task_order" not in r_def["prereg"]
+    assert r_fwd["prereg_hash"] == r_def["prereg_hash"]
+    assert r_rev["prereg"]["task_order"] == ["T3", "T2", "T1"]
+    assert r_rev["prereg_hash"] != r_def["prereg_hash"]
+
+    joint_argv = [
+        "--mode", "cl_eval",
+        "--cl-arm", "JOINT",
+        "--order-free-joint",
+        "--tiny-model",
+        "--cl-data-dir", str(cl_dir),
+        "--eval-dir", str(ev_dir),
+        "--eval-shift-dir", str(ev_s_dir),
+        "--dry-run",
+        "--task-order", "T3,T2,T1",
+    ]
+    with pytest.raises(ValueError, match="cannot be combined with --order-free-joint"):
+        p35.run_cl_eval(parser.parse_args(joint_argv))
+
+
+def test_reverse_task_order_derived_metrics_and_stage_stream(tmp_path: Path):
+    from tmt3.cl import data as cl_data
+    from tmt3.cl import eval as cl_eval
+
+    cl_dir, _, _ = _make_fake_cl_dirs(tmp_path)
+    corpus = cl_data.load_corpus(cl_dir, verify_disjoint=True)
+    s0 = cl_data.StageStream(
+        corpus,
+        stage_index=0,
+        steps=2,
+        batch_size=2,
+        grad_accum=1,
+        seq_len=32,
+        seed=0,
+        replay_ratio=0.25,
+        task_order=("T3", "T2", "T1"),
+    )
+    assert s0.task_order == ("T3", "T2", "T1")
+    assert s0.sources["task"] == corpus.tasks["T3"].train_bytes
+    assert s0.sources["prior"] == b""
+
+    with pytest.raises(ValueError, match="permutation"):
+        cl_data.StageStream(
+            corpus,
+            stage_index=0,
+            steps=1,
+            batch_size=2,
+            grad_accum=1,
+            seq_len=32,
+            seed=0,
+            task_order=("T3", "T3", "T1"),
+        )
+
+    def _pt(t1: float, t2: float, t3: float, fw: float) -> dict:
+        return {
+            "T1_eval": {"status": "MEASURED", "bpb": t1},
+            "T2_eval": {"status": "MEASURED", "bpb": t2},
+            "T3_eval": {"status": "MEASURED", "bpb": t3},
+            "fw_retain_eval": {"status": "MEASURED", "bpb": fw},
+            "probes_eval": {"status": "MEASURED", "bpb": fw},
+            "probes_eval_shift": {"status": "MEASURED", "bpb": fw},
+        }
+
+    eval_points = {
+        "T0": _pt(2.0, 2.0, 2.0, 1.5),
+        "after_T3": _pt(2.1, 2.0, 1.0, 1.5),
+        "after_T2": _pt(2.2, 1.2, 1.3, 1.6),
+        "after_T1": _pt(1.1, 1.5, 1.6, 1.7),
+    }
+    derived = cl_eval.compute_derived_metrics(eval_points, task_order=("T3", "T2", "T1"))
+    assert derived["task_order"] == ["T3", "T2", "T1"]
+    assert derived["final_stage"] == "after_T1"
+    assert derived["ACQUIRE"]["T3"] == pytest.approx(-1.0)
+    assert derived["ACQUIRE"]["T2"] == pytest.approx(-0.8)
+    assert derived["ACQUIRE"]["T1"] == pytest.approx(-0.9)
+    assert derived["RETAIN"]["T3"] == pytest.approx(0.6)
+    assert derived["RETAIN"]["T2"] == pytest.approx(0.3)
+    assert derived["RETAIN"]["T1"] == pytest.approx(0.0)
+    assert derived["BWT"] == pytest.approx(0.3)
+    assert derived["NO_REGRESSION"]["fw_retain_eval"]["bpb_after_T1"] == pytest.approx(1.7)
+    assert derived["NO_REGRESSION"]["fw_retain_eval"]["delta_bpb"] == pytest.approx(0.2)
+
+
+@requires_torch
+def test_tiny_reverse_task_order_cl_eval_end_to_end(tmp_path: Path):
+    cl_dir, ev_dir, ev_s_dir = _make_fake_cl_dirs(tmp_path)
+    out_path = tmp_path / "rev_order.json"
+    argv = [
+        "--mode", "cl_eval",
+        "--cl-arm", "B2_PROTO",
+        "--centered-l6-proto",
+        "--proto-mean-source", "cl_train",
+        "--freeze-locked-slots",
+        "--sim-threshold", "0.20",
+        "--task-order", "T3,T2,T1",
+        "--tiny-model",
+        "--split-layer", "2",
+        "--rank", "4",
+        "--alpha", "8.0",
+        "--centroid-windows-per-file", "2",
+        "--batch-size", "2",
+        "--grad-accum", "1",
+        "--steps-per-task", "1",
+        "--max-eval-bytes", "1024",
+        "--device", "cpu",
+        "--precision", "fp32",
+        "--cl-data-dir", str(cl_dir),
+        "--eval-dir", str(ev_dir),
+        "--eval-shift-dir", str(ev_s_dir),
+        "--out", str(out_path),
+    ]
+    art = p35.run_cl_eval(p35.build_parser().parse_args(argv))
+    assert art["status"] == "COMPLETED"
+    assert art["task_order"] == ["T3", "T2", "T1"]
+    assert list(art["eval"].keys()) == ["T0", "after_T3", "after_T2", "after_T1"]
+    assert list(art["training"]["stages"].keys()) == ["T3", "T2", "T1"]
+    assert art["derived"]["unpinned_per_query"]["final_stage_label"] == "after_T1"
+    assert "routing_summary_final" in art["derived"]["unpinned_per_query"]
+    assert art["derived"]["RETAIN"]["T1"] == pytest.approx(0.0)
+    assert out_path.is_file()

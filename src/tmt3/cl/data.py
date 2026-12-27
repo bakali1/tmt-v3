@@ -539,6 +539,7 @@ class StageStream:
         replay_ratio: float = 0.0,
         prior_replay_ratio: float = 0.0,
         synth_ratio: float = SYNTH_TRAIN_MIX,
+        task_order: Sequence[str] | None = None,
     ) -> None:
         self.stage_index = int(stage_index)
         self.steps = int(steps)
@@ -548,15 +549,24 @@ class StageStream:
         self.seed = int(seed)
         self.window_len = self.seq_len + 1
         self.total_slots = self.steps * self.batch_size * self.grad_accum
+        if task_order is None:
+            resolved_order = TASK_NAMES
+        else:
+            resolved_order = tuple(str(t).strip().upper() for t in task_order)
+            if len(resolved_order) != len(TASK_NAMES) or set(resolved_order) != set(TASK_NAMES):
+                raise ValueError(
+                    f"task_order must be a permutation of {TASK_NAMES!r}, got {task_order!r}"
+                )
+        self.task_order = resolved_order
         self.mix = effective_mix(
             stage_index=self.stage_index,
             replay_ratio=replay_ratio,
             prior_replay_ratio=prior_replay_ratio,
             synth_ratio=synth_ratio,
         )
-        task_name = TASK_NAMES[self.stage_index]
+        task_name = self.task_order[self.stage_index]
         prior_parts = [
-            corpus.tasks[TASK_NAMES[i]].train_bytes
+            corpus.tasks[self.task_order[i]].train_bytes
             for i in range(self.stage_index)
         ]
         prior_bytes = b"\n\n".join(part for part in prior_parts if part)
