@@ -181,7 +181,12 @@ class UpcycleStream:
         }
 
     def batch_for_step(self, step: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        lo = int(step) * self.slots_per_step
+        step_idx = int(step)
+        if not (0 <= step_idx < self.steps):
+            raise IndexError(
+                f"step {step} outside this stream's {self.steps} steps"
+            )
+        lo = step_idx * self.slots_per_step
         hi = lo + self.slots_per_step
         choices = self.choices[lo:hi]
         starts = self.starts[lo:hi]
@@ -843,11 +848,121 @@ def save_adapter_bundle(
     }
 
 
+def _validate_adapter_bundle_config(
+    config: Mapping[str, Any],
+    model,
+    stack,
+    *,
+    expected_config: Mapping[str, Any] | None = None,
+) -> None:
+    """Validate persisted bundle config fields against live stack/router state.
+
+    Fields absent from older bundles are skipped so pre-existing bundles remain
+    loadable. Callers requiring strict checks on run-identity fields such as
+    ``core_version_hash``, ``arm``, ``prereg_hash``, or ``order_free_joint``
+    may pass ``expected_config``.
+    """
+    cfg = getattr(stack, "config", None) if stack is not None else None
+    router = getattr(stack, "router", None) if stack is not None else None
+    router_cfg = getattr(router, "config", None) if router is not None else None
+
+    def _check_eq(field: str, saved: Any, live: Any) -> None:
+        if saved is None or live is None:
+            return
+        if isinstance(saved, float) or isinstance(live, float):
+            if not math.isclose(float(saved), float(live), rel_tol=1e-6, abs_tol=1e-9):
+                raise ValueError(
+                    f"adapter bundle config mismatch for {field}: "
+                    f"bundle {saved!r} != target {live!r}"
+                )
+        elif saved != live:
+            raise ValueError(
+                f"adapter bundle config mismatch for {field}: "
+                f"bundle {saved!r} != target {live!r}"
+            )
+
+    if cfg is not None:
+        if config.get("rank") is not None:
+            _check_eq("rank", int(config["rank"]), getattr(cfg, "rank", None))
+        if config.get("alpha") is not None:
+            _check_eq("alpha", float(config["alpha"]), getattr(cfg, "alpha", None))
+        if config.get("n_experts") is not None:
+            _check_eq(
+                "n_experts",
+                int(config["n_experts"]),
+                getattr(cfg, "n_experts", getattr(stack, "n_experts", None)),
+            )
+        if config.get("max_experts") is not None:
+            _check_eq(
+                "max_experts",
+                int(config["max_experts"]),
+                getattr(cfg, "max_experts", None),
+            )
+        if config.get("routing") is not None:
+            _check_eq("routing", str(config["routing"]), getattr(cfg, "routing", None))
+        if config.get("expert_ranks") is not None:
+            live_ranks = getattr(cfg, "resolved_ranks", None)
+            if live_ranks is not None:
+                _check_eq(
+                    "expert_ranks",
+                    [int(r) for r in config["expert_ranks"]],
+                    [int(r) for r in live_ranks],
+                )
+    if stack is not None and config.get("split_layer") is not None:
+        live_split = getattr(stack, "split_layer", getattr(cfg, "split_layer", None))
+        _check_eq("split_layer", int(config["split_layer"]), live_split)
+    if router_cfg is not None:
+        live_sim = getattr(router_cfg, "sim_threshold", None)
+        if live_sim is not None:
+            if config.get("resolved_sim_threshold") is not None:
+                _check_eq(
+                    "resolved_sim_threshold",
+                    float(config["resolved_sim_threshold"]),
+                    float(live_sim),
+                )
+            elif config.get("sim_threshold") is not None:
+                _check_eq(
+                    "sim_threshold",
+                    float(config["sim_threshold"]),
+                    float(live_sim),
+                )
+        if "reserve_replay_slot" in config and hasattr(router_cfg, "reserve_replay_slot"):
+            saved_slot = config["reserve_replay_slot"]
+            live_slot = getattr(router_cfg, "reserve_replay_slot", None)
+            if saved_slot != live_slot:
+                raise ValueError(
+                    "adapter bundle config mismatch for reserve_replay_slot: "
+                    f"bundle {saved_slot!r} != target {live_slot!r}"
+                )
+
+    if expected_config:
+        for key, expected_val in expected_config.items():
+            if key not in config:
+                raise ValueError(
+                    f"adapter bundle config missing expected field {key!r}"
+                )
+            saved_val = config[key]
+            if isinstance(expected_val, float) or isinstance(saved_val, float):
+                if saved_val is None or expected_val is None or not math.isclose(
+                    float(saved_val), float(expected_val), rel_tol=1e-6, abs_tol=1e-9
+                ):
+                    raise ValueError(
+                        f"adapter bundle config mismatch for {key}: "
+                        f"bundle {saved_val!r} != expected {expected_val!r}"
+                    )
+            elif saved_val != expected_val:
+                raise ValueError(
+                    f"adapter bundle config mismatch for {key}: "
+                    f"bundle {saved_val!r} != expected {expected_val!r}"
+                )
+
+
 def load_adapter_bundle(
     adapter_dir: str | Path,
     model,
     stack,
     device=None,
+    expected_config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify and restore a saved adapter bundle in place (data_ptr stable)."""
     torch = pretrain.torch
@@ -855,6 +970,9 @@ def load_adapter_bundle(
         raise RuntimeError("adapter bundle loading needs torch; set TMT_TORCH_SITE")
     bundle_dir = Path(adapter_dir)
     manifest, config, paths = _verify_adapter_bundle(bundle_dir)
+    _validate_adapter_bundle_config(
+        config, model, stack, expected_config=expected_config
+    )
     adapter_path = Path(paths["adapter.npz"])
     params = _adapter_bundle_params(model, stack)
     required_buffers: dict[str, Any] = {}
@@ -1134,7 +1252,7 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
     centered_l6 = bool(getattr(args, "centered_l6_proto", False))
     if args.tiny_model:
         base_sha = "tiny-fresh-init"
-    elif centered_l6 and args.base_checkpoint and Path(args.base_checkpoint).is_file():
+    elif args.base_checkpoint and Path(args.base_checkpoint).is_file():
         base_sha = _sha256_file(Path(args.base_checkpoint))
     elif args.base_checkpoint and str(args.base_checkpoint) not in cl_upload.BASE_ALIASES:
         base_sha = str(args.base_checkpoint)
@@ -1210,7 +1328,13 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
     return payload
 
 
-def _build_base_model(args, device, *, verify_sha: bool = True):
+def _build_base_model(
+    args,
+    device,
+    *,
+    verify_sha: bool = True,
+    expected_sha256: str | None = None,
+):
     substrate = cl_train.TINY_SUBSTRATE if args.tiny_model else cl_train.BASE_SUBSTRATE
     pretrain_cfg = cl_train.build_pretrain_config(
         substrate=substrate,
@@ -1237,18 +1361,23 @@ def _build_base_model(args, device, *, verify_sha: bool = True):
             base_ref = cl_upload.BASE_TAG
         if Path(str(base_ref)).is_file():
             resolved_path = str(base_ref)
-            expected = (
-                cl_upload.BASE_SHA256
-                if verify_sha and not args.tiny_model and args.mode in ("upcycle", "cpt")
-                else None
-            )
+            if expected_sha256 is not None:
+                expected = expected_sha256
+            elif verify_sha and not args.tiny_model and args.mode in ("upcycle", "cpt"):
+                expected = cl_upload.BASE_SHA256
+            else:
+                expected = None
             resolve_source = "local_path"
         else:
             pinned_ref = str(base_ref) in cl_upload.BASE_ALIASES
             expected_resolve = (
-                cl_upload.BASE_SHA256
-                if (verify_sha or args.mode == "cl_eval") and pinned_ref and not args.tiny_model
-                else None
+                expected_sha256
+                if expected_sha256 is not None
+                else (
+                    cl_upload.BASE_SHA256
+                    if (verify_sha or args.mode == "cl_eval") and pinned_ref and not args.tiny_model
+                    else None
+                )
             )
             resolved = cl_upload.resolve_base_checkpoint(
                 str(base_ref),
@@ -1609,6 +1738,7 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
     slots: list[int] = []
     expected_per_unit: list[int | None] = []
+    skip_reason: str | None = None
     try:
         is_synth = queries is not None and data is None
         if is_synth:
@@ -1731,17 +1861,9 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
             for domain, value in raw_domains:
                 if isinstance(value, (bytes, bytearray, memoryview, np.ndarray)):
                     bounded = cl_eval.bounded_blob(bytes(value), max_eval_bytes)
-                    try:
-                        slice_list = ce_ruler._split_slices(
-                            bounded, n_slices, slice_bytes
-                        )
-                    except ValueError as exc:
-                        print(
-                            f"[unpinned_eval] warning: domain {domain!r} ({len(bounded)} B) "
-                            f"fell back to single-slice eval ({exc})",
-                            flush=True,
-                        )
-                        slice_list = [bounded] if bounded else []
+                    slice_list = ce_ruler._split_slices(
+                        bounded, n_slices, slice_bytes
+                    )
                 elif isinstance(value, Sequence) and not isinstance(value, str):
                     slice_list = []
                     for item in value:
@@ -1807,7 +1929,11 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
             bpb = float(cl_eval.bpb_from_nats(nats)) if math.isfinite(nats) else float("nan")
             se_bpb = float(cl_eval.bpb_from_nats(se)) if math.isfinite(se) else float("nan")
             n_bytes = int(n_bytes_total)
-            status = "MEASURED" if records else "SKIPPED"
+            if len(records) >= 2 and all(len(ces) >= 2 for ces in per_domain_ces.values()):
+                status = "MEASURED"
+            else:
+                status = "SKIPPED"
+                skip_reason = "insufficient_slices" if records else "insufficient_bytes"
 
         if isinstance(expected_slots, (list, tuple, np.ndarray)) and not isinstance(
             expected_slots, (str, bytes, bytearray)
@@ -1837,7 +1963,7 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
             model.eval()
 
     routing = _unpinned_routing_fields(slots, expected_per_unit, int(n_experts))
-    return {
+    out = {
         "status": status,
         "mode": "unpinned_per_query",
         "bpb": float(bpb),
@@ -1849,6 +1975,9 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
         **routing,
         "per_query": records,
     }
+    if skip_reason is not None:
+        out["reason"] = skip_reason
+    return out
 
 
 def _majority_slot_for_blob(
@@ -2758,7 +2887,17 @@ def run_cl_eval(args) -> dict[str, Any]:
 
     device = _resolve_device(args.device)
 
-    model, substrate, base_info = _build_base_model(args, device, verify_sha=False)
+    recorded_base_sha = prereg.get("base_checkpoint_sha256")
+    expected_base_sha = (
+        recorded_base_sha.lower()
+        if isinstance(recorded_base_sha, str)
+        and len(recorded_base_sha) == 64
+        and all(c in "0123456789abcdef" for c in recorded_base_sha.lower())
+        else None
+    )
+    model, substrate, base_info = _build_base_model(
+        args, device, verify_sha=True, expected_sha256=expected_base_sha
+    )
     core_hash = moe_experts.compute_core_version_hash(model)
     split_layer = int(args.split_layer)
     pkg_meta = None
@@ -3551,6 +3690,45 @@ def run_cl_eval(args) -> dict[str, Any]:
         )
         if order_free_stream is not None:
             joint_stream_identity = order_free_stream.identity()
+            executed_steps = int(global_step)
+            if executed_steps < int(order_free_stream.total_steps):
+                slots_per_step = int(order_free_stream.slots_per_step)
+                executed_slots = executed_steps * slots_per_step
+                joint_stream_identity["planned_total_steps"] = int(
+                    order_free_stream.total_steps
+                )
+                joint_stream_identity["planned_total_slots"] = int(
+                    order_free_stream.total_slots
+                )
+                joint_stream_identity["planned_total_tokens"] = int(
+                    order_free_stream.total_tokens
+                )
+                joint_stream_identity["total_steps"] = executed_steps
+                joint_stream_identity["total_slots"] = executed_slots
+                joint_stream_identity["total_tokens"] = executed_slots * int(seq_len)
+                joint_stream_identity["source_counts"] = (
+                    order_free_stream.counts_for_steps(0, executed_steps)
+                )
+                joint_stream_identity["stage_counts"] = {
+                    task_name: (
+                        int(stages_done.get(task_name, {}).get("steps_completed", 0))
+                        * slots_per_step
+                    )
+                    for task_name in TASK_ORDER
+                }
+                step_cursor = 0
+                stage_source_counts: dict[str, dict[str, int]] = {}
+                for task_name in TASK_ORDER:
+                    s_steps = int(
+                        stages_done.get(task_name, {}).get("steps_completed", 0)
+                    )
+                    stage_source_counts[task_name] = (
+                        order_free_stream.counts_for_steps(
+                            step_cursor, step_cursor + s_steps
+                        )
+                    )
+                    step_cursor += s_steps
+                joint_stream_identity["stage_source_counts"] = stage_source_counts
         else:
             slots_per_step = int(args.batch_size) * int(args.grad_accum)
             total_slots = int(sum(int(v) for v in joint_stage_counts.values()))
