@@ -1,14 +1,14 @@
 # Phase 5 Readiness Blueprint (`wip/phase5-prep-0cu`)
 
-- **Date:** 2026-12-27 (initial draft prior to Batch 3 completion; Batch 3 appendix placeholder in §1.5)
+- **Date:** 2026-12-27 (finalized with Batch 3 `STOP_VERIFIED` results in §1.5)
 - **Branch:** `wip/phase5-prep-0cu` (merges Mission C `4ecc13b` + Mission A `1fe3971`)
 - **Sprint Cost of This Blueprint + Prototypes:** **`0.00 CU`** (zero Paid or Free Colab GPU launches)
 - **Immutable Anchor:** `phase3-window-final-step061035.npz` (`595,332,396` B, `sha256: 3003b015c73cc62e341d6933c1570c504f31b6ffa05cf34b19a9f2675e09dd7f`)
-- **Grounding Note:** Grounded strictly in verified repo files (`README.md`, `docs/adr/*`, `docs/notes/*`, `src/tmt3/*`, `tools/*`), open GitHub issues (`#19–#29`), PR `#18` (`173aaae`), Mission C diagnostics (`docs/diagnostics/adr0006_*.json`), and live `origin/wip/phase5-sprint-dec27` results (`0f4961f`). Note that `TMT-3-VISION.md` and `TMT-3-MASTER-PLAN.md` are **not** present in this repo checkout; ADR references below cite `docs/adr/0006-goal-continual-learning-gap.md`, `docs/adr/0007-wake-read-only.md`, and `docs/adr/0027-d9-expert-configuration.md` directly.
+- **Grounding Note:** Grounded strictly in verified repo files (`README.md`, `docs/adr/*`, `docs/notes/*`, `src/tmt3/*`, `tools/*`), open GitHub issues (`#19–#29`), PR `#18` (`173aaae`), Mission C diagnostics (`docs/diagnostics/adr0006_*.json`), and live `origin/wip/phase5-sprint-dec27` results (`9d86228`). Note that `TMT-3-VISION.md` and `TMT-3-MASTER-PLAN.md` are **not** present in this repo checkout; ADR references below cite `docs/adr/0006-goal-continual-learning-gap.md`, `docs/adr/0007-wake-read-only.md`, and `docs/adr/0027-d9-expert-configuration.md` directly.
 
 ---
 
-## 1. Honest Sprint Synthesis (`0.00 CU` Prep + Batches 1–2 + Batch 3 Placeholder)
+## 1. Honest Sprint Synthesis (`0.00 CU` Prep + Batches 1–3)
 
 ### 1.1 Mission A — Repo, Worktree, HF & ADR Drift Audit (`1fe3971`, PR `#18 @ 173aaae`)
 - **Unmerged PR `#18`:** `wip/adr0006-gap-to-joint @ 173aaae → main @ cf70d1d0` (`4` commits, run commit `e55c323d`), adding `--order-free-joint`, dual causal eval (`unpinned_per_query`, `prefix_len=1024`), compact checksummed adapter bundles, `+641` `manifest.param_count` reconciliation (`router.py:298` frozen `nn.Linear`), and `+11,120 B` net `adapter.npz` delta (5 saved proto buffers, excluding `proto_probation`). **DO NOT MERGE** until reviewed as a mainline step.
@@ -81,18 +81,27 @@
 
   - **Key takeaway:** Under-training **and** capacity both contribute to the `T1` gap. **`T1_r16_1200_s0`** closes **~80%** inside ADR-0027 with **zero extra parameters** and yields the best `probes_eval` (`1.2764`) and `probes_shift` (`1.3002`), whereas `r=64` hits a `110%` ceiling only by breaching the 15% cap on both active (`16.93%`) and 4-slot allocated (`33.85%`) counts.
 
-### 1.5 Batch 3 — Placeholder Appendix (`IN PROGRESS`, cap `<= 2.50 CU`)
+### 1.5 Batch 3 — Reverse Task-Order & `r=64` Diagnostic Ceiling (`COMPLETE & STOP_VERIFIED`, `9d86228`, run commit `16a67fc1`)
 
-> [!NOTE]
-> Batch 3 (`CL_frozen_rev_s0` + `CL_frozen_r64_s0`) is currently running under `phase5-sprint-dec27` (cap `<= 2.50 CU`, ETA `~09:35–09:45Z`). Do **not** fill values until HF SHA-256 and `VM STOP_VERIFIED` proofs are delivered by the Leader.
+- **Supervisor:** `phase5-b3-driver.service` on `agroaudit` (session `phase5-b3-t4`, Tesla T4, `exit_reason=completed_all_processed_arms` at `2026-12-27T09:19:12Z`, `vm_stop_ok=true`, `vm_stop_verified=true`, `Active assignments: 0` on both `agroaudit` & `archlinux`).
+- **Stability:** both arms `COMPLETED`, `graph_breaks=0`, `recompiles=0`, `overflow_skips=0`, `skipped_steps=0`, `dropped_fraction=0.0`, `max_abs_diff=0.0` (`all_bit_equal=true`), `BWT_maj = BWT_unp = 0.0`, `Δ_pinning = 0.0`.
+- **Note:** Mission C confirmed `CL_frozen_routerfix_s0` is `NO-GO`, so Batch 3 ran without router-fix code. `CL_frozen_r64_s0` is an explicit diagnostic ceiling (**`33.85%` of core, exceeds ADR-0027 `15%` cap**).
 
-| Arm | Commit | `elapsed_s` | `BWT_maj` | `BWT_unp` | `Δ_pin` | `T1` | `T2` | `T3` | `FW_RET` | `SYNTH` | `probes_eval` | `probes_shift` | Frozen Slots / Skips | ADR-0027 Status |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
-| `CL_frozen_rev_s0` (`--task-order T3,T2,T1`) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `PASS` (expected `8.46%`) |
-| `CL_frozen_r64_s0` (`--lora-rank 64`) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `FAIL` (expected `33.85%` 4-slot) |
+| Arm | Order | `r (α)` | Active / % core | ADR-0027 15% | Frozen | `T3`/`final` `synth` skips | `BWT` (`Δ_pin`) | `T1` | `T2` | `T3` | `FW_RET` | `SYNTH` | `probes` (`fw_slot`) | `shift` (`fw_slot`) |
+|---|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `CL_frozen_s0` (ref) | `T1,T2,T3` | 16 (32) | 4 / `8.46%` | PASS | `[0,2,3]` | 0 | `0.0000` (`0.0`) | `1.3143` | `1.4240` | `1.4901` | `1.3808` | `5.8429` | `1.3240` (`1.2754`) | `1.3327` (`1.2984`) |
+| `joint_4x` (ref, `n=3`) | interleaved | 16 (32) | 1 / `8.46%` | PASS | — | — | `-0.0322` | `1.2414` | `1.4289` | `1.4833` | `1.4013` | `5.7250` | `1.2750` | `1.2971` |
+| `CL_frozen_rev_s0` | `T3,T2,T1` | 16 (32) | 3 / `6.35%` | PASS | `[0,1,2]` | `499` (`T1`)* | `0.0000` (`0.0`) | `1.3164 ± 0.0412` | `1.4269 ± 0.0686` | `1.4916 ± 0.0510` | `1.3953 ± 0.0410` | `6.2168 ± 0.0675` | `1.3112` (`1.2887`) | `1.3250` (`1.3102`) |
+| `CL_frozen_r64_s0` | `T1,T2,T3` | 64 (128) | 4 / `33.85%` | **FAIL (ceiling)** | `[0,2,3]` | `0` (`T3`) | `0.0000` (`0.0`) | **`1.2341 ± 0.0413`** | **`1.4113 ± 0.0639`** | **`1.4568 ± 0.0532`** | **`1.3896 ± 0.0408`** | **`5.7238 ± 0.0584`** | `1.3459` (`1.2791`) | `1.3574` (`1.3034`) |
 
-- **Batch 3 CU Ledger Placeholder:** Balance before `212.02 CU` → after `TBD` (spent `TBD`, cap `<= 2.50 CU`, `VM stop`: `TBD`).
-- **Post-Sprint Remaining Headroom Estimate:** `212.02 - (1.80..2.50) = 209.52..210.22 CU` → **`~9.5–10.5 CU` above the `200.00 CU` hard floor**.
+*(\*In `CL_frozen_rev_s0`, `T3` skipped `0` synth docs because nothing was frozen yet; `T2` landed on `slot 1` (`2,715` vs `387`), freezing `slot 1` at `end_T2` and skipping `499` `synth` docs / `510,976` tokens during the final stage `T1`, driving `synth BWT=+0.1543` and `SYNTH=6.2168`. `CL_frozen_r64_s0` had `max_share=0.4153`, `counts=[3159, 5980, 2407, 2854]`, `peak_vram_mib=1734.56`, `elapsed_s=2108.15`.)*
+
+- **Batch 3 Verdicts:**
+  - **Reverse Task-Order (`CL_frozen_rev_s0`):** **PASS on task-order symmetry & `BWT`** (`T1 +0.0021`, `T2 +0.0029`, `T3 +0.0015` vs forward `s0`, `BWT_maj = BWT_unp = Δ_pin = 0.0`); **EXPOSED 2nd instance of `slot 1` premature freeze (`2/4` CL runs: `s2` and `rev_s0`)** skipping `499` `synth` docs (`510,976` tokens) and pushing `SYNTH=6.2168` (`synth BWT=+0.1543`).
+  - **`r=64` Diagnostic Ceiling (`CL_frozen_r64_s0`, ADR-0027 FAIL `33.85% > 15%`):** **beats `joint_4x` (`n=3`) on every task & `FW_RET` and matches `SYNTH`** (`T1 -0.0073`, `T2 -0.0176`, `T3 -0.0265`, `FW_RET -0.0117`, `SYNTH -0.0012`) with `BWT=0.0`, `Δ_pin=0.0`, `0` `T3` `synth` skips, and `probes_fw_slot=1.2791` (unpinned `probes=1.3459` widens as stronger `T3` specialization pulls probes into `slot 3`).
+- **Batch 3 CU Ledger:** `2026-12-27T08:04:55Z` → `09:19:12Z`; balance `212.02 → 210.46 CU` (spent **`1.56 CU`**, `STOP_VERIFIED`).
+- **Final Total Sprint Spend:** **`3.97 / 8.00 CU`** (`214.43 → 210.46 CU`; **`4.03 CU`** remaining under sprint cap; finished `26m 48s` before `09:46:00Z` hard stop).
+- **Post-Sprint Remaining Headroom:** **`10.46 CU` above the `200.00 CU` hard floor** (`210.46 CU` final settled Paid balance).
 
 ---
 
@@ -100,7 +109,7 @@
 
 | Gap | Current State / Verified Evidence | Phase 5 Target / Required Fix | Linked Issues / Prototypes |
 |---|---|---|---|
-| **1. `K>4` scaling & `s2`-style replay-slot freeze protection** | `dominant_task_slot_at_stage_end` froze `slot 1` in `1/3` seeds (`s2`), skipping `451` `synth` / `1,114` `fw_replay` docs (`BWT=+0.0260`, `T2 +0.0960`, `SYNTH +0.1656`). Scaling to `K>4` increases slot-collision probability without explicit replay-role protection. | Reserve dedicated replay/shared slot(s) or exclude dominant `fw_replay`/`synth` slots at freeze time; enforce dynamic birth/merge/prune under ADR-0027 cap before `K>4` runs. | Prototype: `select_freeze_slot_excluding_replay(...)` in `tools/benchmark_causal_router.py` (opt-in; zero change to production defaults). |
+| **1. `K>4` scaling & `s2`-style replay-slot freeze protection** | `dominant_task_slot_at_stage_end` froze `slot 1` in **`2/4` CL runs** (`s2`: skipped `451` `synth` / `1,114` `fw_replay` docs, `BWT=+0.0260`, `T2 +0.0960`, `SYNTH +0.1656`; `rev_s0`: skipped `499` `synth` docs / `510,976` tokens, `SYNTH=6.2168`, `synth BWT=+0.1543`). Scaling to `K>4` increases slot-collision probability without explicit replay-role protection. | Reserve dedicated replay/shared slot(s) or exclude dominant `fw_replay`/`synth` slots at freeze time; enforce dynamic birth/merge/prune under ADR-0027 cap before `K>4` runs. | Prototype: `select_freeze_slot_excluding_replay(...)` in `tools/benchmark_causal_router.py` (opt-in; zero change to production defaults). |
 | **2. `package.py` resumability + per-expert AdamW moments** | Non-freeze path skips `zero_locked_grads` and leaves AdamW moments on locked pretrain rows (`#19`). `apply_adapter_package` writes raw physical rows when `slot_state` is absent and skips base/LoRA/split-layer checks (`#25`). `restore_proto_state_` retains stale nonzero `proto_mean` (`#26`). `load_adapter_bundle` omits `config.json` compatibility checks (`#27`). | Patch `#19` (P0) before any non-freeze run; harden `package.py` to reject/migrate missing `slot_state` and validate base SHA/LoRA/split-layer; persist/restore per-expert AdamW `(m, v)` states for resumable sleep cycles; zero `proto_mean` when omitted. | Issues `#19` (P0), `#25` (P1), `#26` (P2), `#27` (P2). |
 | **3. CE ruler overlap & `n=3` statistical power** | `_split_slices` accepts `60,003 B` (`6,667 B` overlap on `3×20,000 B` instead of `80,003 B` disjoint minimum); `_overlap_guard` catches exact duplicates only (`#20`). Short blobs become 1-slice `SE=0.0` (`#22`). Separability gate samples with replacement (`#24`). With `n=3` slices, `comb_se ≈ 0.056–0.096 bpb` masks real `0.02–0.05 bpb` effects. | Fix `#20` (P0), `#22`, `#24`; move Phase 5 headline CE ruler to `n >= 16` strictly disjoint slices (requires `>= 16 × 20,001 + 20,000 = 340,016 B` at `20 KB/slice`, or `>= 16 × 4,097 + 4,096 = 69,648 B` at `4 KB/slice`) to shrink within-domain SE by `~2.3×` (`√(16/3)`). Also fix `#23` prereg SHA verification. | Issues `#20` (P0), `#22` (P1), `#23` (P1), `#24` (P1); Prototype: `validate_disjoint_slices` / `generate_disjoint_slices` in `tools/benchmark_causal_router.py`. |
 | **4. Causal short-prefix & prose/OOD routing** | At `plen=64`, in-domain accuracy drops to `0.594–0.781` (`plen=512+` hits `1.000` on `T1–T3`). `TinyStories` probes sit deep inside `s3` (`margin=0.482–0.520`, **above** `T3_train=0.459` and `fw_retain_eval=0.181`). Heuristic threshold/centering `routerfix = NO-GO`. | Stop threshold hacking. Test **top-2 soft/residual blending** (e.g., always blend or gate with `fw`/shared expert `s1`, respecting ADR-0007 read-only wake) or a **multi-prefix / learned lightweight gating head** evaluated causally at `plen={64,128,256,512,1024}` on held-out prose/OOD. | Mission C `adr0006_router_anatomy.json`; Prototype: `evaluate_causal_prefixes` + `summarize_router_anatomy_json` in `tools/benchmark_causal_router.py`. |
@@ -115,7 +124,7 @@
 
 Cost model grounded in live Paid-T4 actuals (`~0.75–0.85 CU/CL arm` at `~2,112–2,285 s`, `~0.46–0.49 CU/joint arm` at `~1,246–1,347 s`; Batch 1 pair = `1.20 CU`, Batch 2 3-arm Stage-1 = `1.21 CU`). Note: **`r=16, 1,200 steps/task`** (~`2×` training time on CL) is estimated at `~1.35–1.55 CU/CL arm` on T4.
 
-### (a) Fits Inside Remaining Headroom Above `200.00 CU` Hard Floor (`~9.5–10.5 CU` post-sprint est. headroom)
+### (a) Fits Inside Remaining Headroom Above `200.00 CU` Hard Floor (`10.46 CU` remaining; `210.46 CU` settled)
 
 | ID | Hypothesis / Purpose | Arms | Prereq (0 CU) | Est. CU | Cumulative CU | Primary Pass/Fail Gate |
 |---|---|---|---:|---:|---:|---|
@@ -124,7 +133,7 @@ Cost model grounded in live Paid-T4 actuals (`~0.75–0.85 CU/CL arm` at `~2,112
 | **P5-E3** | **Split-L8 (`696,320/expert`) `K=8` Resident Compliance Check** — verify ADR-0027-compliant `8`-slot allocation (`11.28% <= 15%`) matches L6 retention/acquisition quality on `T1→T2→T3`. | `CL_l8_guard_s0` + `CL_l8_guard_s1` (2 CL arms @ `~0.75 CU`) | `#21` dual-accounting fix | **`1.50 CU`** | `7.30 CU` | `allocated_pct_of_core <= 15.0%` (`11.28%`), `BWT_unp <= 0.005`, `T1–T3` mean within `+0.025 bpb` of L6 `CL_frozen`. |
 | **P5-E4** | **High-Power `n>=16` Disjoint Eval + `E49` OOD Byte Sanity** — re-score existing HF adapters (`0.00 CU` on `rima`/Free T4) + 1 fresh `CL_frozen_guard_600_s2` seed check confirming `s2` fix at `600` steps matched-budget. | `CL_frozen_guard_600_s2` (1 CL arm @ `~0.80 CU`) + `0-CU` re-eval of HF bundles | `#20`, `#22`, `#24` fixed | **`0.80 CU`** | **`8.10 CU`** | `CL_frozen_guard_600_s2`: `BWT=0.0000`, `T2 <= 1.435` (reversing `1.5235`), `SYNTH <= 5.80` (vs `5.8501`). |
 
-*(Total Tier (a) package: **`8.10 CU`**, leaving **`~1.4–2.4 CU` safety buffer** above the `200.00 CU` hard floor!)*
+*(Total Tier (a) package: **`8.10 CU`**, leaving **`2.36 CU` safety buffer** above the `200.00 CU` hard floor!)*
 
 ### (b) Requires Explicit User Relaxation of the `200.00 CU` Floor
 
@@ -191,4 +200,4 @@ Cost model grounded in live Paid-T4 actuals (`~0.75–0.85 CU/CL arm` at `~2,112
 - **Pre-registered Pass/Fail Gates:**
   - **PASS:** `probes_eval <= 1.285` AND `probes_shift <= 1.305` (closing `>= 75%` of the probe gap vs `joint_4x`), `T1/T2/T3/SYNTH` mean regression `<= +0.015 bpb`, `Δ_pinning <= 0.005`, `BWT_unp <= 0.005`.
   - **FAIL:** `probes_eval > 1.300`, OR any in-domain task (`T1/T2/T3`) regresses `> +0.025 bpb`.
-- **Budget check:** `P5-O1 (4.50) + P5-O2 (2.00) = 6.50 CU`, fitting comfortably inside the estimated `~9.5–10.5 CU` post-sprint headroom above the `200.00 CU` hard floor with **`~3.0–4.0 CU` remaining** for `P5-E3` (`split_layer=8`) or `P5-E4` (`n>=16` guard check).
+- **Budget check:** `P5-O1 (4.50) + P5-O2 (2.00) = 6.50 CU`, fitting comfortably inside the settled **`10.46 CU`** remaining headroom (`210.46 CU` settled above `200.00 CU` hard floor) with **`3.96 CU` remaining** for `P5-E3` (`split_layer=8`) or `P5-E4` (`n>=16` guard check).
