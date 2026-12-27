@@ -1035,6 +1035,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             if state:
                 raise ValueError("proto state given but the router is not proto")
             return []
+        torch = _torch()
         names = (
             "proto_centroids", "proto_counts", "proto_filled",
             "proto_locked", "proto_probation",
@@ -1051,7 +1052,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         if unknown:
             raise ValueError(f"unknown proto buffers {unknown}")
         restored: list[str] = []
-        for name in names + optional_names:
+        for name in names:
             if name not in normalised:
                 continue
             self._inplace_buffer_copy_(
@@ -1059,6 +1060,22 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 strict_device=strict_device,
             )
             restored.append(name)
+        for name in optional_names:
+            buffer = getattr(self.router, name, None)
+            if buffer is None:
+                continue
+            if name in normalised:
+                self._inplace_buffer_copy_(
+                    buffer, normalised[name], name,
+                    strict_device=strict_device,
+                )
+                restored.append(name)
+            else:
+                pointer = int(buffer.data_ptr())
+                with torch.no_grad():
+                    buffer.zero_()
+                if int(buffer.data_ptr()) != pointer:
+                    raise RuntimeError(f"{name}: in-place zero changed data_ptr")
         return restored
 
     # -- routing inputs -----------------------------------------------------
