@@ -11,7 +11,6 @@ Covers:
 
 from __future__ import annotations
 
-import json
 import math
 import sys
 from pathlib import Path
@@ -53,32 +52,23 @@ def _make_fake_cl_dirs(tmp_path: Path) -> tuple[Path, Path, Path]:
     (cl_dir / "fw_replay.txt").write_text(docs("fwr", 20), encoding="utf-8")
     (cl_dir / "fw_retain_eval.txt").write_text(docs("fwe", 10), encoding="utf-8")
     train_cards = "\n".join(
-        json.dumps(
-            {
-                "card_id": f"c_{i}",
-                "domain": ("T1", "T2", "T3")[i % 3],
-                "kind": "exact_span" if i % 2 == 0 else "generation",
-                "train_text": f"Fact card {i}: entity_{i} maps to value_{i}.",
-            }
-        )
-        for i in range(12)
+        f"card|t{i}|dom{i%2}|The port of Keln{i} is Varu{i}."
+        for i in range(6)
     )
     eval_cards = "\n".join(
-        json.dumps(
-            {
-                "card_id": f"c_{i}",
-                "domain": ("T1", "T2", "T3")[i % 3],
-                "kind": "exact_span" if i % 2 == 0 else "generation",
-                "prompt": f"Fact card {i}: entity_{i} maps to ",
-                "target": f"value_{i}.",
-            }
-        )
-        for i in range(12)
+        f"card|f{i}|dom{i%2}|The capital of Zorg{i} is Blorp{i}."
+        for i in range(4)
     )
-    (cl_dir / "synth_train.jsonl").write_text(train_cards + "\n", encoding="utf-8")
-    (cl_dir / "synth_eval.jsonl").write_text(eval_cards + "\n", encoding="utf-8")
-    (ev_dir / "probes.txt").write_text(docs("pe", 6), encoding="utf-8")
-    (ev_s_dir / "probes.txt").write_text(docs("pes", 6), encoding="utf-8")
+    (cl_dir / "synth_train.txt").write_text(train_cards + "\n", encoding="utf-8")
+    queries = "\n".join(
+        f"query|q{i}|f{i}|exact_span|What is the capital of Zorg{i}?|Blorp{i}"
+        for i in range(4)
+    )
+    (cl_dir / "synth_fact_eval.txt").write_text(
+        eval_cards + "\n" + queries + "\n", encoding="utf-8"
+    )
+    (ev_dir / "probe_a.txt").write_text(docs("pa", 8), encoding="utf-8")
+    (ev_s_dir / "probe_s.txt").write_text(docs("ps", 8), encoding="utf-8")
     return cl_dir, ev_dir, ev_s_dir
 
 
