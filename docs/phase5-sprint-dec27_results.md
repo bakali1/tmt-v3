@@ -12,8 +12,9 @@
 |---|---|---|---|---|---:|---|
 | Batch 1 (`s2`) | `e55c323d` | `2026-12-27T05:41:05Z` | `2026-12-27T06:40:03Z` | `214.43 → 213.23` | `1.20` | `STOP_VERIFIED` (`Active assignments: 0` on `agroaudit` & `archlinux`) |
 | Batch 2 (`T1` ablation) | `16a67fc1` | `2026-12-27T06:46:07Z` | `2026-12-27T07:42:15Z` | `213.23 → 212.02` | `1.21` | `STOP_VERIFIED` (`Active assignments: 0` on `agroaudit` & `archlinux`) |
+| Batch 3 (`order + r64`) | `16a67fc1` | `2026-12-27T08:04:55Z` | `2026-12-27T09:19:12Z` | `212.02 → 210.46` | `1.56` | `STOP_VERIFIED` (`Active assignments: 0` on `agroaudit` & `archlinux`) |
 
-*(Cumulative sprint spend: **`2.41 / 8.00 CU`**; remaining sprint cap: **`5.59 CU`**.)*
+*(Total sprint spend: **`3.97 / 8.00 CU`** (`214.43 → 210.46 CU`); **`4.03 CU`** remaining under cap; finished `26m 48s` before `09:46:00Z` hard stop.)*
 
 ---
 
@@ -118,6 +119,42 @@ Reporting both conservative correlated-eval `comb_se = sqrt(mean(se_cl)^2 + mean
 | `T1_r32_600_s0` | `adapter.npz` | 33,460,246 | `a8e4f8e2bde4da8b92f89f467b561a16748420f03fd89d5bff23dec0d8980486` |
 | `T1_r32_600_s0` | `config.json` | 619 | `7820476ec0d30a20116cfee551a863f3dbb52b6df3e0d1df54aee0d4aa7b685f` |
 | `T1_r32_600_s0` | `manifest.json` | 366 | `4f801ddbcb6c235b97583a822792fc5ab1015fda77d550d2930fab88769298e1` |
+
+---
+
+## Batch 3 — Reverse Task-Order & `r=64` Diagnostic Ceiling (`16a67fc109e1e97794b603a7b2b17e76eb34ece7`)
+
+- **Supervisor:** `phase5-b3-driver.service` on `agroaudit` (session `phase5-b3-t4`, Tesla T4, `exit_reason=completed_all_processed_arms` at `09:19:12Z`, `vm_stop_ok=true`, `vm_stop_verified=true`, `Active assignments: 0` on both `agroaudit` & `archlinux`, settled balance `210.46 CU`).
+- **Stability:** both arms `COMPLETED`, `graph_breaks=0`, `recompiles=0`, `overflow_skips=0`, `skipped_steps=0`, `dropped_fraction=0.0`, `max_abs_diff=0.0` (`all_bit_equal=true`), `BWT_maj = BWT_unp = 0.0`, `Δ_pinning = 0.0`.
+- **Note:** Mission C confirmed `CL_frozen_routerfix_s0` is `NO-GO`, so Batch 3 ran without router-fix code. `CL_frozen_r64_s0` is an explicit diagnostic ceiling (**`33.85%` of core, exceeds ADR-0027 `15%` cap**).
+
+### 1. Final-Stage Summary (`bpb ± se_bpb`)
+
+| Arm | Order | `r (α)` | Active / % core | ADR-0027 15% | Frozen | `T3`/`final` `synth` skips | `BWT` (`Δ_pin`) | `T1` | `T2` | `T3` | `FW_RET` | `SYNTH` | `probes` (`fw_slot`) | `shift` (`fw_slot`) |
+|---|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `CL_frozen_s0` (ref) | `T1,T2,T3` | 16 (32) | 4 / `8.46%` | PASS | `[0,2,3]` | 0 | `0.0000` (`0.0`) | `1.3143` | `1.4240` | `1.4901` | `1.3808` | `5.8429` | `1.3240` (`1.2754`) | `1.3327` (`1.2984`) |
+| `joint_4x` (ref, `n=3`) | interleaved | 16 (32) | 1 / `8.46%` | PASS | — | — | `-0.0322` | `1.2414` | `1.4289` | `1.4833` | `1.4013` | `5.7250` | `1.2750` | `1.2971` |
+| `CL_frozen_rev_s0` | `T3,T2,T1` | 16 (32) | 3 / `6.35%` | PASS | `[0,1,2]` | `499` (`T1`)* | `0.0000` (`0.0`) | `1.3164 ± 0.0412` | `1.4269 ± 0.0686` | `1.4916 ± 0.0510` | `1.3953 ± 0.0410` | `6.2168 ± 0.0675` | `1.3112` (`1.2887`) | `1.3250` (`1.3102`) |
+| `CL_frozen_r64_s0` | `T1,T2,T3` | 64 (128) | 4 / `33.85%` | **FAIL (ceiling)** | `[0,2,3]` | `0` (`T3`) | `0.0000` (`0.0`) | **`1.2341 ± 0.0413`** | **`1.4113 ± 0.0639`** | **`1.4568 ± 0.0532`** | **`1.3896 ± 0.0408`** | **`5.7238 ± 0.0584`** | `1.3459` (`1.2791`) | `1.3574` (`1.3034`) |
+
+*(\*In `CL_frozen_rev_s0`, `T3` skipped `0` synth docs because nothing was frozen yet; `T2` landed on `slot 1` (`2,715` vs `387`), freezing `slot 1` at `end_T2` and skipping `499` `synth` docs / `510,976` tokens during the final stage `T1`, driving `synth BWT=+0.1543` and `SYNTH=6.2168`. `CL_frozen_r64_s0` had `max_share=0.4153`, `counts=[3159, 5980, 2407, 2854]`, `peak_vram_mib=1734.56`, `elapsed_s=2108.15`.)*
+
+### 2. Verdicts
+- **Reverse Task-Order (`CL_frozen_rev_s0`):** **PASS on task invariance & `BWT`** (`T1 +0.0021`, `T2 +0.0029`, `T3 +0.0015` vs forward `s0`, `BWT_maj = BWT_unp = Δ_pin = 0.0`); **EXPOSED 2nd instance of `slot 1` premature freeze (`2/4` CL runs: `s2` and `rev_s0`)** — protecting the shared `fw_replay`/`synth` slot from `dominant_task_slot_at_stage_end` freezing is the single clear Phase 6 fix.
+- **`r=64` Ceiling (`CL_frozen_r64_s0`, exceeds ADR-0027 15% cap):** **beats `joint_4x` (`n=3`) on every task & `FW_RET` and matches `SYNTH`** (`T1 -0.0073`, `T2 -0.0176`, `T3 -0.0265`, `FW_RET -0.0117`, `SYNTH -0.0012`) with `BWT=0.0`, `Δ_pin=0.0`, `0` `T3` `synth` skips, and `probes_fw_slot=1.2791` (unpinned `probes` `1.3459` widens because stronger `T3` specialization pulls probes into `slot 3`).
+
+### 3. Batch 3 HF Verification (`bakali1/p4b-verify-scratch/phase5_sprint_dec27/batch3_order_followup/`)
+
+| Arm | File | Bytes | SHA-256 |
+|---|---|---:|---|
+| `CL_frozen_rev_s0` | `CL_frozen_rev_s0.json` | 996,879 | `b8a900894f81592c9aafdc00994b8198fc5e948528eec9a1b2fd30b8ff66f555` |
+| `CL_frozen_rev_s0` | `adapter.npz` | 16,748,566 | `59ef3b2377fa5ecc4f59d3cabd825a68dff1f2a62e6f1496781f485d8ebddfb0` |
+| `CL_frozen_rev_s0` | `config.json` | 633 | `1050b8e91dc9fa718c8a3ac79c806621a94e26320a493348e3e8a3b9f86b0193` |
+| `CL_frozen_rev_s0` | `manifest.json` | 366 | `0defc6cdf011a88bd8702fee8a5957a1773d16ddd2c001ff677cc0738a28748a` |
+| `CL_frozen_r64_s0` | `CL_frozen_r64_s0.json` | 1,017,013 | `2dc71a0c8edcf8c4664d89e61684d08f6780f0b37de5b222be73a7c2e6ef6e8c` |
+| `CL_frozen_r64_s0` | `adapter.npz` | 66,883,606 | `1271650503ee8699a7a8edfcd1d0d51982b5ff11befe533ebff25c0e9d85409d` |
+| `CL_frozen_r64_s0` | `config.json` | 634 | `4ef0be7b87a187c8e46a21e36edc49256d9435823553a96abb96370df3a2a06a` |
+| `CL_frozen_r64_s0` | `manifest.json` | 367 | `52955a8f040e8572d8fa43e1f4b777c52b7804d8b32162f4ee1d31f03f6d57e4` |
 
 ---
 
