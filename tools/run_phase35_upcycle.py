@@ -557,6 +557,10 @@ _ADAPTER_BUNDLE_PROTO_BUFFERS = (
 )
 HF_FORBIDDEN_REPO = "bakali1/tmt3-check-points"
 HF_UPLOAD_PREFIX_ROOT = "adr0006_gap_to_joint/"
+HF_UPLOAD_PREFIX_ROOTS = (
+    "adr0006_gap_to_joint/",
+    "phase5_sprint_dec27/",
+)
 
 
 def _bundle_file_entry(path: Path) -> dict[str, Any]:
@@ -895,9 +899,9 @@ def _validate_hf_upload_target(repo_id: Any, prefix: Any) -> tuple[str, str]:
         )
     if not isinstance(prefix, str) or not prefix:
         raise ValueError("Hugging Face upload requires a non-empty prefix")
-    if not prefix.startswith(HF_UPLOAD_PREFIX_ROOT):
+    if not any(prefix.startswith(root) for root in HF_UPLOAD_PREFIX_ROOTS):
         raise ValueError(
-            f"Hugging Face upload prefix must start with {HF_UPLOAD_PREFIX_ROOT!r}, "
+            f"Hugging Face upload prefix must start with one of {HF_UPLOAD_PREFIX_ROOTS!r}, "
             f"got {prefix!r}"
         )
     segments = prefix.replace("\\", "/").split("/")
@@ -1090,6 +1094,12 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
     if bool(getattr(args, "order_free_joint", False)):
         payload["order_free_joint"] = True
         payload["order_free_joint_perm_seed"] = int(args.seed) + 100003
+    max_stage = getattr(args, "max_stage", None)
+    if max_stage is not None:
+        payload["max_stage"] = int(max_stage)
+    stage1_steps = getattr(args, "stage1_steps", None)
+    if stage1_steps is not None:
+        payload["stage1_steps"] = int(stage1_steps)
     return payload
 
 
@@ -2553,6 +2563,24 @@ def run_cl_eval(args) -> dict[str, Any]:
         raise ValueError("--freeze-locked-slots is not compatible with --order-free-joint")
     if freeze_locked_slots and cl_arm not in ("B2_PROTO", "B2_COSINE_PROTO"):
         raise ValueError("--freeze-locked-slots requires --cl-arm B2_PROTO or B2_COSINE_PROTO")
+    max_stage_arg = getattr(args, "max_stage", None)
+    max_stage = int(max_stage_arg) if max_stage_arg is not None else None
+    if max_stage is not None:
+        if max_stage < 1 or max_stage > len(TASK_ORDER):
+            raise ValueError(
+                f"--max-stage must be in 1..{len(TASK_ORDER)}, got {max_stage}"
+            )
+        if order_free_joint:
+            raise ValueError("--max-stage cannot be combined with --order-free-joint")
+    stage1_steps_arg = getattr(args, "stage1_steps", None)
+    stage1_steps = int(stage1_steps_arg) if stage1_steps_arg is not None else None
+    if stage1_steps is not None:
+        if stage1_steps < 1:
+            raise ValueError(f"--stage1-steps must be >= 1, got {stage1_steps}")
+        if order_free_joint:
+            raise ValueError("--stage1-steps cannot be combined with --order-free-joint")
+    if int(args.rank) < 1:
+        raise ValueError(f"--rank / --lora-rank must be >= 1, got {args.rank}")
 
     # Adapter bundle save / guarded HF upload CLI validation (before dry-run/model load).
     save_adapter = bool(getattr(args, "save_adapter", False))
@@ -2941,12 +2969,18 @@ def run_cl_eval(args) -> dict[str, Any]:
     joint_stage_counts = {task_name: 0 for task_name in cl_data.TASK_NAMES}
 
     for stage_index, stage_name in enumerate(TASK_ORDER):
+        if max_stage is not None and stage_index >= max_stage:
+            break
         stage_label = f"after_{stage_name}"
         remaining = (
             None if args.max_steps is None
             else max(0, int(args.max_steps) - global_step)
         )
-        planned = int(args.steps_per_task)
+        planned = (
+            stage1_steps
+            if (stage_index == 0 and stage1_steps is not None)
+            else int(args.steps_per_task)
+        )
         stage_steps = planned if remaining is None else min(planned, remaining)
         if stage_steps <= 0:
             stages_done[stage_name] = {
@@ -3449,6 +3483,12 @@ def run_cl_eval(args) -> dict[str, Any]:
         artifact["trainable_adapter_params"] = int(trainable_adapter_params)
         artifact["order_free_joint"] = _jsonable(joint_meta)
         artifact["stream_identity"] = _jsonable(joint_stream_identity)
+    if max_stage is not None:
+        artifact["max_stage"] = int(max_stage)
+    if stage1_steps is not None:
+        artifact["stage1_steps"] = int(stage1_steps)
+    if max_stage is not None or stage1_steps is not None:
+        artifact["stages_executed"] = list(stages_done.keys())
 
     out_path = (
         Path(args.out)
@@ -3530,6 +3570,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--split-layer", type=int, default=6)
     p.add_argument("--k-pre", type=int, default=4)
     p.add_argument("--rank", type=int, default=16)
+    p.add_argument(
+        "--lora-rank",
+        dest="rank",
+        type=int,
+        choices=(16, 32, 64),
+        default=argparse.SUPPRESS,
+        help="alias for --rank restricted to {16, 32, 64} for rank ablations",
+    )
     p.add_argument("--alpha", type=float, default=32.0)
     p.add_argument("--cosine-scale", type=float, default=16.0)
     p.add_argument("--aux-loss-free", action="store_true", default=True)
@@ -3566,6 +3614,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--steps", type=int, default=6104)
     p.add_argument("--steps-per-task", type=int, default=600)
+    p.add_argument(
+        "--stage1-steps",
+        type=int,
+        default=None,
+        help="cl_eval: optional step count override for stage 1 (T1) only",
+    )
+    p.add_argument(
+        "--max-stage",
+        type=int,
+        default=None,
+        help="cl_eval: stop cleanly after this many stages (1..3, e.g. 1 for T1-only ablation)",
+    )
     p.add_argument("--max-steps", type=int, default=None)
     p.add_argument("--max-eval-bytes", type=int, default=120000)
     p.add_argument("--device", default="cpu", choices=("cpu", "cuda", "auto"))
@@ -3588,7 +3648,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--hf-upload-prefix", default=None,
-        help="cl_eval: upload prefix under adr0006_gap_to_joint/",
+        help=(
+            "cl_eval: upload prefix under an allowed scratch root "
+            "(adr0006_gap_to_joint/ or phase5_sprint_dec27/)"
+        ),
     )
     p.add_argument("--no-save", action="store_true")
     p.add_argument("--dry-run", action="store_true")
