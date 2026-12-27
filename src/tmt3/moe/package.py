@@ -203,6 +203,8 @@ class AdapterPackage:
     slot_state: dict[str, Any] | None = None
     router_sha256: str | None = None
     router_config: dict[str, Any] | None = None
+    split_layer: int | None = None
+    core_version_hash: str | None = None
 
     def expert_ids(self) -> list[int]:
         return sorted(self.experts)
@@ -427,6 +429,14 @@ def load_adapter_package(path: str | Any) -> AdapterPackage:
             None if extra.get("router_config") is None
             else dict(extra["router_config"])
         ),
+        split_layer=(
+            None if extra.get("split_layer") is None
+            else int(extra["split_layer"])
+        ),
+        core_version_hash=(
+            None if (extra.get("core_version_hash") or extra.get("core_hash")) is None
+            else str(extra.get("core_version_hash") or extra.get("core_hash"))
+        ),
     )
 
 
@@ -453,10 +463,93 @@ def _validate_router_config(stack: ExpertStack, package: AdapterPackage) -> None
         )
 
 
+def _validate_package_compatibility(
+    stack: ExpertStack, package: AdapterPackage
+) -> None:
+    """Validate optional compatibility metadata when present on both sides."""
+    def _norm(val: Any) -> Any:
+        return list(val) if isinstance(val, tuple) else val
+
+    # 1. base_checkpoint SHA
+    pkg_base_sha = (package.base_checkpoint or {}).get("sha256")
+    stack_base = getattr(stack, "base_checkpoint", None)
+    stack_base_sha = (
+        getattr(stack, "base_checkpoint_sha256", None)
+        or getattr(stack, "base_sha256", None)
+        or (stack_base.get("sha256") if isinstance(stack_base, Mapping) else None)
+    )
+    if pkg_base_sha and stack_base_sha and str(pkg_base_sha) != str(stack_base_sha):
+        raise PackageError(
+            f"package base_checkpoint sha256 {str(pkg_base_sha)[:12]} != "
+            f"stack {str(stack_base_sha)[:12]}"
+        )
+
+    # 2. lora_config fields present on both package and stack.config
+    cfg = getattr(stack, "config", None)
+    pkg_lora = package.lora_config or {}
+    if cfg is not None and pkg_lora:
+        mismatched: dict[str, dict[str, Any]] = {}
+        for key in (
+            "rank",
+            "alpha",
+            "targets",
+            "split_layer",
+            "n_experts",
+            "allocated_experts",
+            "top_k",
+            "routing",
+            "expert_ranks",
+            "expert_alphas",
+        ):
+            if key not in pkg_lora or not hasattr(cfg, key):
+                continue
+            pkg_val = pkg_lora[key]
+            stack_val = getattr(cfg, key)
+            if pkg_val is None or stack_val is None:
+                continue
+            if _norm(pkg_val) != _norm(stack_val):
+                mismatched[key] = {"package": pkg_val, "stack": stack_val}
+        if mismatched:
+            raise PackageError(
+                "package lora_config is incompatible with the live stack: "
+                f"{mismatched}"
+            )
+
+    # 3. split_layer (top-level or in lora_config)
+    pkg_split = (
+        package.split_layer
+        if package.split_layer is not None
+        else pkg_lora.get("split_layer")
+    )
+    stack_split = getattr(stack, "split_layer", None)
+    if pkg_split is not None and stack_split is not None:
+        if int(pkg_split) != int(stack_split):
+            raise PackageError(
+                f"package split_layer {int(pkg_split)} != stack {int(stack_split)}"
+            )
+
+    # 4. core_version_hash
+    pkg_core = package.core_version_hash
+    stack_core = (
+        getattr(stack, "core_version_hash", None)
+        or getattr(stack, "core_hash", None)
+    )
+    if pkg_core and stack_core and str(pkg_core) != str(stack_core):
+        raise PackageError(
+            f"package core_version_hash {str(pkg_core)[:12]} != "
+            f"stack {str(stack_core)[:12]}"
+        )
+
+
 def apply_adapter_package(stack: ExpertStack, package: AdapterPackage) -> None:
     """Hot-swap a loaded package into a live stack (experts + router)."""
     _validate_router_config(stack, package)
+    _validate_package_compatibility(stack, package)
     slots = getattr(stack, "slots", None)
+    if slots is not None and package.slot_state is None:
+        raise PackageError(
+            "cannot apply an adapter package without slot_state to a slot-mode stack"
+        )
     if slots is not None and package.slot_state is not None:
         slots.flush()
         state_tensors = {
@@ -484,12 +577,7 @@ def apply_adapter_package(stack: ExpertStack, package: AdapterPackage) -> None:
     else:
         for expert, state in sorted(package.experts.items()):
             stack.hotswap_expert_(expert, state)
-            if slots is not None:
-                slots.host[int(expert)] = {
-                    name: _as_torch(value) for name, value in state.items()
-                }
-            else:
-                stack.activate_expert(expert)
+            stack.activate_expert(expert)
     stack.hotswap_router_(package.router)
     if package.active_mask is not None:
         stack.restore_active_mask_(
