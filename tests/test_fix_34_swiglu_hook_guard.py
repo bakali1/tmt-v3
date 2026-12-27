@@ -215,7 +215,8 @@ def test_swiglu_adapter_moe_updates_qkv_o_and_mlp_lora_on_cuda(amp: bool):
         seen_grad: dict[str, bool] = {n: False for n, _ in tracked}
         seen_nonzero_grad: dict[str, bool] = {n: False for n, _ in tracked}
 
-        ids = torch.randint(0, cfg.vocab_size, (2, 16), device="cuda")
+        vocab_size = model.frontend.embedding.num_embeddings
+        ids = torch.randint(0, vocab_size, (2, 16), device="cuda")
         model.train()
         for _ in range(3):
             opt.zero_grad(set_to_none=True)
