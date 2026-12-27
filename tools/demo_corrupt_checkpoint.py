@@ -75,7 +75,7 @@ def demo_ce_ruler(tmp):
     model = ce_ruler.load_checkpoint(path)
     print(f"load_checkpoint(valid): OK ({len(model.contexts)} context rows)")
 
-    data = rng.integers(0, 256, size=70_000, dtype=np.uint8).tobytes()
+    data = rng.integers(0, 256, size=ce_ruler.min_disjoint_bytes(ce_ruler.DEFAULT_SLICES, ce_ruler.DEFAULT_SLICE_BYTES), dtype=np.uint8).tobytes()
     result = ce_ruler.evaluate_ce(path, {"demo": data})
     print(f"evaluate_ce(valid): {result.nats_per_byte:.4f} +/- {result.se:.4f} nats/byte "
           f"({result.n_slices} slices, {result.n_bytes} bytes)")

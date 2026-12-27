@@ -101,6 +101,52 @@ def test_adr0027_param_accounting_l6_and_l8():
     assert l6["cl_active_routed_params"] == 7 * 1_044_480
     assert l6["cl_active_routed_within_15pct"] is True
     assert l6["cl_active_routed_pct_of_core"] <= 15.0
+    # Issue #21: resident/allocated 8 x r16 at L6 is 16.93% (> 15% cap).
+    assert l6["cl_allocated_routed_params"] == 8 * 1_044_480
+    assert l6["cl_allocated_pct_of_core"] == 16.93
+    assert l6["cl_allocated_within_15pct"] is False
+    assert l6["adr0027_compliant"] is False
+
+    # 7 resident experts at L6 is 14.81% (<= 15% cap).
+    l6_7 = p35.compute_param_accounting(
+        d_model=640, d_ff=1280, n_layers=12, split_layer=6, rank=16,
+        k_pre=4, k_cl_active=3, k_total_slots=7, use_shared_expert=True,
+    )
+    assert l6_7["cl_allocated_pct_of_core"] == 14.81
+    assert l6_7["cl_allocated_within_15pct"] is True
+    assert l6_7["adr0027_compliant"] is True
+
+    # Heterogeneous rank: T1=r32, others=r16 -> 5 * 1,044,480 / 49,362,560 = 10.58% (PASS).
+    l6_het = p35.compute_param_accounting(
+        d_model=640, d_ff=1280, n_layers=12, split_layer=6, rank=16,
+        k_pre=0, k_cl_active=4, k_total_slots=4, use_shared_expert=False,
+        expert_ranks=(32, 16, 16, 16),
+    )
+    assert l6_het["cl_allocated_routed_params"] == 5_222_400
+    assert l6_het["cl_allocated_pct_of_core"] == 10.58
+    assert l6_het["cl_allocated_within_15pct"] is True
+    assert l6_het["adr0027_compliant"] is True
+    het_check = p35.check_adr0027_allocated_cap(
+        l6_het["cl_allocated_routed_params"], p35.CORE_V1_PARAMS, label="het_t1_r32"
+    )
+    assert het_check["allocated_within_adr0027_15pct"] is True
+    assert het_check["adr0027_compliant"] is True
+
+    # Hard guard rejects 8 x r16 L6 (16.93%) and r=64 diagnostic ceiling unless opted in.
+    with pytest.raises(ValueError, match="ADR-0027 15%"):
+        p35.check_adr0027_allocated_cap(
+            8 * 1_044_480, p35.CORE_V1_PARAMS, label="l6_8x_r16"
+        )
+    over = p35.check_adr0027_allocated_cap(
+        8 * 1_044_480, p35.CORE_V1_PARAMS, allow_diag_over_cap=True, label="l6_8x_r16"
+    )
+    assert over["allocated_within_adr0027_15pct"] is False
+    assert over["adr0027_compliant"] is False
+    assert over["allow_diag_over_cap"] is True
+    with pytest.raises(ValueError, match="ADR-0027 15%"):
+        p35.check_adr0027_allocated_cap(
+            4 * 2_088_960 * 2, p35.CORE_V1_PARAMS, label="l6_4x_r64"
+        )
 
     l8 = p35.compute_param_accounting(
         d_model=640, d_ff=1280, n_layers=12, split_layer=8, rank=16,
@@ -108,6 +154,7 @@ def test_adr0027_param_accounting_l6_and_l8():
     )
     assert l8["per_expert"] == 696_320
     assert l8["cl_allocated_within_15pct"] is True
+    assert l8["adr0027_compliant"] is True
 
 
 @requires_torch
@@ -308,10 +355,13 @@ def test_end_to_end_tiny_upcycle_cpt_cl_handoff_and_prereg(tmp_path: Path):
         "--batch-size", "2", "--grad-accum", "1",
         "--steps-per-task", "1", "--max-steps", "1",
         "--max-eval-bytes", "80100",
+        "--allow-diag-over-cap",
         "--device", "cpu", "--precision", "fp32", "--tiny-model",
     ])
     cl_res = p35.run_cl_eval(cl_args)
     assert cl_res["status"] == "COMPLETED"
+    assert cl_res["param_accounting"]["allow_diag_over_cap"] is True
+    assert cl_res["param_accounting"]["allocated_within_adr0027_15pct"] is False
     assert cl_res["locked_pretrain_slots"] == [0, 1, 2, 3]
     proto_rep = cl_res["training"]["stages"]["T1"]["router"]["proto"]
     assert proto_rep["locked_slots"][:4] == [0, 1, 2, 3]
@@ -329,6 +379,7 @@ def test_end_to_end_tiny_upcycle_cpt_cl_handoff_and_prereg(tmp_path: Path):
         "--batch-size", "2", "--grad-accum", "1",
         "--steps-per-task", "1", "--max-steps", "1",
         "--max-eval-bytes", "80100",
+        "--allow-diag-over-cap",
         "--device", "cpu", "--precision", "fp32", "--tiny-model",
     ])
     cpt_cl_res = p35.run_cl_eval(cpt_cl_args)
@@ -564,7 +615,7 @@ def test_tiny_cl_eval_centered_l6_proto_end_to_end(tmp_path: Path):
     assert h_c1 != h_u
 
     # End-to-end centered B2_PROTO CL eval
-    run_args = p35.build_parser().parse_args(base_argv + ["--centered-l6-proto"])
+    run_args = p35.build_parser().parse_args(base_argv + ["--centered-l6-proto", "--allow-diag-over-cap"])
     res = p35.run_cl_eval(run_args)
     assert res["status"] == "COMPLETED"
     cmeta = res["centered_l6_proto"]
@@ -904,7 +955,7 @@ def test_freeze_locked_slots_end_to_end_tiny_cl_and_prereg(tmp_path: Path):
     h_on2 = p35.run_cl_eval(p35.build_parser().parse_args(base + ["--freeze-locked-slots", "--print-prereg-hash"]))["prereg_hash"]
     assert h_on1 == h_on2 and h_on1 != h_off
 
-    res = p35.run_cl_eval(p35.build_parser().parse_args(base + ["--freeze-locked-slots"]))
+    res = p35.run_cl_eval(p35.build_parser().parse_args(base + ["--freeze-locked-slots", "--allow-diag-over-cap"]))
     assert res["status"] == "COMPLETED"
     fls = res["freeze_locked_slots"]
     assert fls["enabled"] is True
@@ -950,3 +1001,211 @@ def test_freeze_locked_slots_end_to_end_tiny_cl_and_prereg(tmp_path: Path):
         p35.run_upcycle_or_cpt(p35.build_parser().parse_args([
             "--mode", "cpt", "--freeze-locked-slots", "--tiny-model",
         ]))
+
+
+@requires_torch
+def test_non_freeze_step1_locked_slots_bit_exact_and_t4_script_default():
+    """Issue #19: step 1 with fresh AdamW (empty state) keeps locked slots bit-exact."""
+    torch.manual_seed(19)
+    model = pretrain.ArmModel(_tiny_cfg(n_layers=4, seed=19))
+    stack = moe_experts.attach_adapter_moe(
+        model,
+        moe_experts.ExpertConfig(
+            n_experts=4, max_experts=4, rank=4, alpha=8.0,
+            routing="proto", proto_layer=2, sim_threshold=0.5,
+            split_layer=2, seed=19,
+        ),
+    )
+    expert_params = [p for p in stack.expert_parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(
+        [{"params": expert_params, "lr": 1e-2, "weight_decay": 0.1}],
+        betas=(0.9, 0.95),
+    )
+    assert all(opt.state.get(p) is None or len(opt.state.get(p)) == 0 for p in expert_params)
+    locked = {0}
+    snap_0 = stack.export_expert_state(0)
+    snap_1 = stack.export_expert_state(1)
+
+    opt.zero_grad(set_to_none=True)
+    stack.router._proto_idx = torch.tensor([[0], [1]], dtype=torch.long)
+    ids = torch.randint(0, 256, (2, 16))
+    loss = model(ids).mean()
+    loss.backward()
+
+    # Non-freeze path: zero locked grads before clip_grad_norm_, then protect/step/restore.
+    zeroed = stack.zero_locked_grads(locked)
+    assert zeroed > 0
+    for name, p in stack.named_parameters():
+        if name.startswith("blocks.") and p.grad is not None:
+            assert float(p.grad[0].abs().max().item()) == 0.0
+
+    stack.protect_unselected(opt, selected={0, 1}, locked=locked)
+    torch.nn.utils.clip_grad_norm_(expert_params, 1.0)
+    opt.step()
+    stack.restore_unselected(opt)
+
+    after_0 = stack.export_expert_state(0)
+    after_1 = stack.export_expert_state(1)
+    for k in snap_0:
+        assert torch.equal(snap_0[k], after_0[k]), f"locked slot 0 drifted on {k}"
+    assert any(not torch.equal(snap_1[k], after_1[k]) for k in snap_1), "unlocked slot 1 must update"
+    saw_nonzero_unlocked_moment = False
+    for name, p in stack.named_parameters():
+        if name.startswith("blocks."):
+            st = opt.state[p]
+            zeros = torch.zeros_like(st["exp_avg"][0])
+            assert torch.equal(st["exp_avg"][0], zeros), f"step-1 exp_avg leaked on {name}"
+            assert torch.equal(st["exp_avg_sq"][0], zeros), f"step-1 exp_avg_sq leaked on {name}"
+            # LoRA B is zero-initialized, so step-1 grad_A == 0 while grad_B != 0.
+            if "_B" in name:
+                assert float(st["exp_avg"][1].abs().max().item()) > 0.0
+                saw_nonzero_unlocked_moment = True
+    assert saw_nonzero_unlocked_moment
+
+    # Verify default T4 launcher passes --freeze-locked-slots and --allow-diag-over-cap to B2_COSINE_PROTO.
+    script = (REPO_ROOT / "tools" / "phase35_t4_run.sh").read_text(encoding="utf-8")
+    b2_block = script.split("core_v2 B2_COSINE_PROTO")[1].split("core_v1_cpt B0")[0]
+    assert "--freeze-locked-slots" in b2_block
+    assert "--allow-diag-over-cap" in b2_block
+
+
+@requires_torch
+def test_reserve_replay_slot_prevents_s2_and_rev_s0_collisions():
+    """Verify --reserve-replay-slot prevents BOTH s2 and rev_s0 s1 freeze collisions."""
+    # Contrast: exclude-replay-slots-from-freeze ALONE fails on rev_s0 T2 (returns None).
+    rev_s0_t2_routing = {
+        "task": [387, 2715, 0, 0],
+        "fw_replay": [96, 1133, 0, 0],
+        "synth": [0, 469, 0, 0],
+        "prior": [0, 0, 0, 0],
+    }
+    assert (
+        p35._resolve_stage_dominant_task_slot(
+            rev_s0_t2_routing, excluded_slots=[0], exclude_replay_slots=True
+        )
+        is None
+    )
+
+    # Full simulation of BOTH task orders with reserve_replay_slot=1.
+    def make_basis(d: int = 8):
+        e = torch.eye(d, dtype=torch.float32)
+        return {
+            "T1": e[0],
+            "T2": e[1],
+            "T3": e[2],
+            "fw_replay": e[3],
+            "synth": (0.9 * e[3] + 0.1 * e[4]) / float(np.linalg.norm([0.9, 0.1])),
+        }
+
+    basis = make_basis(8)
+    for order_name, order in (("s2", ("T1", "T2", "T3")), ("rev_s0", ("T3", "T2", "T1"))):
+        rcfg = moe_router.RouterConfig(
+            n_experts=4,
+            top_k=1,
+            mode="proto",
+            sim_threshold=0.5,
+            centroid_update="running_mean",
+            claim_block=1,
+            lock_at_stage_end=True,
+            reserve_replay_slot=1,
+            replay_sources=("fw_replay", "synth"),
+        )
+        router = moe_router.MoERouter(8, rcfg)
+        frozen: set[int] = set()
+        replay_skips = {"fw_replay": 0, "synth": 0}
+        task_hits_on_s1 = 0
+        for step_stage, task_name in enumerate(order):
+            src_counts = {k: [0] * 4 for k in ("task", "fw_replay", "synth", "prior")}
+            # Feed fw_replay FIRST (exact rev_s0 trigger at step 0), then synth, then task.
+            seq = (
+                [("fw_replay", basis["fw_replay"])] * 4
+                + [("synth", basis["synth"])] * 4
+                + [("task", basis[task_name])] * 8
+            )
+            for i, (src, vec) in enumerate(seq):
+                idx = router.proto_assign(
+                    vec.unsqueeze(0),
+                    update=True,
+                    stage=task_name,
+                    step=step_stage * 100 + i,
+                    source=[src],
+                )
+                slot = int(idx.item())
+                src_counts[src][slot] += 1
+                if src == "task" and slot == 1:
+                    task_hits_on_s1 += 1
+                if src in replay_skips and slot in frozen:
+                    replay_skips[src] += 1
+            router.end_stage(task_name)
+            assert bool(router.proto_locked[1].item()) is False, f"{order_name}/{task_name} locked s1!"
+            dom = p35._resolve_stage_dominant_task_slot(
+                src_counts, excluded_slots=[1], exclude_replay_slots=True
+            )
+            assert dom is not None and dom != 1, f"{order_name}/{task_name} picked invalid dom={dom}"
+            frozen.add(dom)
+        assert 1 not in frozen, f"{order_name}: s1 must remain unfrozen, got {frozen}"
+        assert task_hits_on_s1 == 0, f"{order_name}: task routed to reserved s1!"
+        assert replay_skips == {"fw_replay": 0, "synth": 0}, f"{order_name}: skips={replay_skips}"
+
+
+@requires_torch
+def test_reserve_replay_slot_cli_end_to_end_and_prereg(tmp_path: Path):
+    up_dir = _make_fake_upcycle_dir(tmp_path)
+    cl_dir, ev_dir, ev_s_dir = _make_fake_cl_dirs(tmp_path)
+    base = [
+        "--mode", "cl_eval", "--cl-arm", "B2_PROTO",
+        "--data-dir", str(up_dir),
+        "--cl-data-dir", str(cl_dir),
+        "--eval-dir", str(ev_dir),
+        "--eval-shift-dir", str(ev_s_dir),
+        "--out-dir", str(tmp_path / "out"),
+        "--split-layer", "1", "--rank", "4", "--alpha", "8.0",
+        "--sim-threshold", "0.50",
+        "--centroid-windows-per-file", "8", "--centroid-seed", "0",
+        "--batch-size", "2", "--grad-accum", "1",
+        "--steps-per-task", "2", "--max-steps", "6",
+        "--max-eval-bytes", "80100",
+        "--allow-diag-over-cap",
+        "--device", "cpu", "--precision", "fp32", "--tiny-model",
+        "--centered-l6-proto",
+        "--freeze-locked-slots",
+    ]
+    h_base = p35.run_cl_eval(p35.build_parser().parse_args(base + ["--print-prereg-hash"]))["prereg_hash"]
+    h_res = p35.run_cl_eval(p35.build_parser().parse_args(
+        base + ["--reserve-replay-slot", "--exclude-replay-slots-from-freeze", "--print-prereg-hash"]
+    ))["prereg_hash"]
+    assert h_res != h_base
+
+    bundle_dir = tmp_path / "replay_bundle"
+    res = p35.run_cl_eval(p35.build_parser().parse_args(
+        base + [
+            "--reserve-replay-slot", "--exclude-replay-slots-from-freeze",
+            "--expert-ranks", "4,4,4,4",
+            "--save-adapter", "--save-adapter-dir", str(bundle_dir),
+        ]
+    ))
+    saved_cfg = json.loads((bundle_dir / "config.json").read_text(encoding="utf-8"))
+    assert saved_cfg["reserve_replay_slot"] == 1
+    assert saved_cfg["exclude_replay_slots_from_freeze"] is True
+    assert saved_cfg["expert_ranks"] == [4, 4, 4, 4]
+    assert saved_cfg["allow_diag_over_cap"] is True
+    assert saved_cfg["adr0027_compliant"] is False
+    fls = res["freeze_locked_slots"]
+    assert fls["reserve_replay_slot"] == 1
+    assert 1 not in fls["frozen_slots_final"]
+    for st in ("T1", "T2", "T3"):
+        stage = res["training"]["stages"][st]
+        skipped = stage["locked_slot_skipped_by_source"]
+        assert skipped["fw_replay"]["docs_by_slot"][1] == 0
+        assert skipped["synth"]["docs_by_slot"][1] == 0
+        assert stage["router"]["source_routing"]["task"][1] == 0
+        assert 1 not in stage["router"]["proto"]["locked_slots"]
+        assert stage["router"]["proto"]["replay_sources"] == ["fw_replay", "synth"]
+    assert res["prereg"]["freeze_locked_slots_policy"] == "dominant_task_slot_excluding_replay"
+
+    # upcycle/cpt reject cl_eval-only flags cleanly
+    for bad_flag in (["--expert-ranks", "4,4,4,4"], ["--reserve-replay-slot"], ["--allow-diag-over-cap"], ["--exclude-replay-slots-from-freeze"]):
+        with pytest.raises(ValueError, match="cl_eval"):
+            p35.run_upcycle_or_cpt(p35.build_parser().parse_args([
+                "--mode", "upcycle", "--tiny-model", *bad_flag,
+            ]))

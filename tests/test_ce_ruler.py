@@ -48,8 +48,8 @@ def draw(rng, p, n_bytes):
 
 
 def blob(rng, p, n_slices=3):
-    """A domain blob that cuts into n_slices windows of SLICE+1 bytes."""
-    return draw(rng, p, n_slices * (SLICE + 1))
+    """A domain blob large enough for n_slices strictly disjoint windows."""
+    return draw(rng, p, n_slices * (SLICE + 1) + SLICE)
 
 
 def four_symbol_probs(p):
@@ -84,7 +84,7 @@ def test_ce_se_shrinks_with_slice_count():
 
     def run(seed, n_slices):
         rng = np.random.default_rng(seed)
-        data = draw(rng, p, n_slices * (SLICE + 1))
+        data = draw(rng, p, n_slices * (SLICE + 1) + SLICE)
         return evaluate_ce(model, {"d": data}, n_slices=n_slices)
 
     ratios = []
@@ -285,11 +285,11 @@ def test_aggregate_is_mean_of_domain_means():
     pB = np.array([0.02, 0.03, 0.05, 0.9])
     slices = {}
     for dom, p in (("in_domain", pA), ("cross_domain", pB)):
-        for s in range(3):
+        for s in range(4):
             data = draw(rng, p, SLICE + 1)
             slices.setdefault(dom, b"")
-            slices[dom] += data  # one blob per domain, cut into 3 by the ruler
-    r = evaluate_ce(model, {d: v[:3 * (SLICE + 1)] for d, v in slices.items()},
+            slices[dom] += data  # one blob per domain, cut into 3 disjoint slices
+    r = evaluate_ce(model, {d: v[:3 * (SLICE + 1) + SLICE] for d, v in slices.items()},
                     n_slices=3)
     assert r.per_domain["cross_domain"] > r.per_domain["in_domain"]
     assert r.nats_per_byte == pytest.approx(
@@ -354,7 +354,10 @@ def test_ngram_baseline_is_the_fork_protocol_with_training_bytes():
     assert frozen != adaptive
     assert prequential != frozen
     model = FixedModel(four_symbol_probs([0.25, 0.25, 0.25, 0.25]))
-    others = [held[::-1], held[1:] + held[:1]]
+    others = [
+        draw(rng, [0.5, 0.3, 0.15, 0.05], SLICE + 1),
+        draw(rng, [0.5, 0.3, 0.15, 0.05], SLICE + 1),
+    ]
     r = evaluate_ce(model, [CESlice("d", held, train=train),
                            CESlice("d", others[0]),
                            CESlice("d", others[1])],
@@ -409,6 +412,117 @@ def test_result_always_carries_an_se():
     r = evaluate_ce(model, {"d": blob(rng, [0.25] * 4)})
     assert isinstance(r, CEResult)
     assert np.isfinite(r.se) and r.se >= 0.0
+    assert r.slice_mode == "disjoint"
+    assert r.as_row()["ce_slice_mode"] == "disjoint"
+
+
+def test_disjoint_rejects_60003_blob_and_reports_80003_minimum():
+    """Issue #20: 3 x 20,000 B strictly disjoint needs 80,003 B, not 60,003 B."""
+    from tmt3.eval.ce_ruler import min_disjoint_bytes
+
+    assert min_disjoint_bytes(3, SLICE) == 80_003
+    rng = np.random.default_rng(20)
+    model = FixedModel(four_symbol_probs([0.25, 0.25, 0.25, 0.25]))
+    short = draw(rng, [0.25] * 4, 60_003)
+    with pytest.raises(ValueError, match="80003"):
+        evaluate_ce(model, {"d": short})
+    # One byte short of 80,003 also fails.
+    with pytest.raises(ValueError, match="80003"):
+        evaluate_ce(model, {"d": draw(rng, [0.25] * 4, 80_002)})
+    # Exactly 80,003 succeeds with strictly non-overlapping slices.
+    ok = evaluate_ce(model, {"d": draw(rng, [0.25] * 4, 80_003)})
+    assert ok.slice_mode == "disjoint"
+    assert ok.n_slices == 3
+    assert ok.n_bytes == 3 * SLICE
+
+
+def test_legacy_overlap_mode_accepts_60003_blob_and_matches_legacy_stride():
+    """Legacy overlapping mode stays selectable for historical RESULTS.md rows."""
+    from tmt3.eval.ce_ruler import _split_slices
+
+    rng = np.random.default_rng(21)
+    model = FixedModel(four_symbol_probs([0.25, 0.25, 0.25, 0.25]))
+    short = draw(rng, [0.25] * 4, 60_003)
+    legacy_windows = _split_slices(short, 3, SLICE, slice_mode="legacy_overlap")
+    assert len(legacy_windows) == 3
+    assert legacy_windows[0] == short[0 : SLICE + 1]
+    assert legacy_windows[1] == short[13_334 : 13_334 + SLICE + 1]
+    assert legacy_windows[2] == short[26_668 : 26_668 + SLICE + 1]
+
+    r = evaluate_ce(model, {"d": short}, slice_mode="legacy_overlap")
+    assert r.slice_mode == "legacy_overlap"
+    assert r.as_row()["ce_slice_mode"] == "legacy_overlap"
+    assert r.n_slices == 3
+    assert r.n_bytes == 3 * SLICE
+
+    with pytest.raises(ValueError, match="unknown slice_mode"):
+        evaluate_ce(model, {"d": short}, slice_mode="bogus_mode")
+
+
+def test_overlap_guard_catches_interval_and_partial_byte_overlap():
+    """Issue #20: disjoint guard catches both span overlap and raw partial overlap."""
+    rng = np.random.default_rng(22)
+    model = FixedModel(four_symbol_probs([0.25, 0.25, 0.25, 0.25]))
+    raw = draw(rng, [0.25] * 4, 80_003)
+    # 1) Explicit half-open interval overlap (even 1 byte shared context!)
+    s0 = CESlice("d", raw[0 : SLICE + 1], start=0, end=SLICE + 1, source_id="d")
+    s1 = CESlice("d", raw[SLICE : 2 * SLICE + 1], start=SLICE, end=2 * SLICE + 1, source_id="d")
+    s2 = CESlice("d", raw[2 * (SLICE + 1) : 2 * (SLICE + 1) + SLICE + 1],
+                 start=2 * (SLICE + 1), end=2 * (SLICE + 1) + SLICE + 1, source_id="d")
+    with pytest.raises(OverlapError, match="overlap by 1 bytes"):
+        evaluate_ce(model, [s0, s1, s2])
+
+    # 2) Offset-less partial byte overlap (e.g. shifted sliding window)
+    a = raw[0 : SLICE + 1]
+    b = raw[13_334 : 13_334 + SLICE + 1]
+    c = raw[2 * (SLICE + 1) : 2 * (SLICE + 1) + SLICE + 1]
+    with pytest.raises(OverlapError, match="partial byte overlap"):
+        evaluate_ce(model, [CESlice("d", a), CESlice("d", b), CESlice("d", c)])
+
+    # 3) Negative start offset rejected; shared 128B header across distinct domains allowed
+    with pytest.raises(OverlapError, match="negative start"):
+        evaluate_ce(model, [
+            CESlice("d", raw[0 : SLICE + 1], start=-1, end=SLICE, source_id="d"),
+            CESlice("d", raw[SLICE + 1 : 2 * (SLICE + 1)], start=SLICE + 1, end=2 * (SLICE + 1), source_id="d"),
+            CESlice("d", raw[2 * (SLICE + 1) : 3 * (SLICE + 1)], start=2 * (SLICE + 1), end=3 * (SLICE + 1), source_id="d"),
+        ])
+    header = draw(rng, [0.25] * 4, 160)
+    body_a = draw(rng, [0.25] * 4, SLICE + 1 - len(header))
+    body_b = draw(rng, [0.25] * 4, SLICE + 1 - len(header))
+    r_cross = evaluate_ce(model, [
+        CESlice("dom_a", header + body_a),
+        CESlice("dom_a", draw(rng, [0.25] * 4, SLICE + 1)),
+        CESlice("dom_a", draw(rng, [0.25] * 4, SLICE + 1)),
+        CESlice("dom_b", header + body_b),
+        CESlice("dom_b", draw(rng, [0.25] * 4, SLICE + 1)),
+        CESlice("dom_b", draw(rng, [0.25] * 4, SLICE + 1)),
+    ])
+    assert r_cross.slice_mode == "disjoint"
+
+    # 4) Legacy mode allows those overlapping slices (for historical repro)
+    r_leg = evaluate_ce(
+        model, [CESlice("d", a), CESlice("d", b), CESlice("d", c)],
+        slice_mode="legacy_overlap",
+    )
+    assert r_leg.slice_mode == "legacy_overlap"
+
+
+def test_cl_data_scored_eval_slices_reuses_disjoint_helper():
+    """cl/data.py:_scored_eval_slices enforces the exact ce_ruler disjoint rule."""
+    from tmt3.cl import data as cl_data
+
+    rng = np.random.default_rng(23)
+    short = draw(rng, [0.25] * 4, 60_003)
+    with pytest.raises(ValueError, match="80003"):
+        cl_data._scored_eval_slices(short)
+    leg = cl_data._scored_eval_slices(short, slice_mode="legacy_overlap")
+    assert len(leg) == 3
+    good = draw(rng, [0.25] * 4, 80_003)
+    disj = cl_data._scored_eval_slices(good)
+    assert len(disj) == 3
+    assert disj[0] == good[0 : SLICE + 1]
+    assert disj[1] == good[SLICE + 1 : 2 * (SLICE + 1)]
+    assert disj[2] == good[2 * (SLICE + 1) : 3 * (SLICE + 1)]
 
 
 # ---------------------------------------------------------------------------

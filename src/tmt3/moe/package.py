@@ -437,10 +437,14 @@ def _validate_router_config(stack: ExpertStack, package: AdapterPackage) -> None
     if not snapshot:
         return
     actual = router_config_snapshot(stack.router)
+
+    def _norm(val: Any) -> Any:
+        return list(val) if isinstance(val, tuple) else val
+
     mismatched = {
         key: {"package": value, "stack": actual.get(key)}
         for key, value in snapshot.items()
-        if actual.get(key) != value
+        if _norm(actual.get(key)) != _norm(value)
     }
     if mismatched:
         raise PackageError(

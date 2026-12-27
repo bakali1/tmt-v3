@@ -89,6 +89,8 @@ class RouterConfig:
     claim_block_mode: str = "consecutive"
     lock_after_updates: int = 0
     lock_at_stage_end: bool = False
+    reserve_replay_slot: int | None = None
+    replay_sources: tuple[str, ...] = ("fw_replay", "synth")
     # -- cosine-linear routing (Phase 3.5 upcycling; ignored by others) ----
     cosine_scale: float = 16.0
     aux_loss_free_balance: bool = False
@@ -116,6 +118,13 @@ class RouterConfig:
             )
         if int(self.proto_layer) < 0:
             raise ValueError(f"proto_layer must be >= 0, got {self.proto_layer!r}")
+        if self.reserve_replay_slot is not None:
+            rslot = int(self.reserve_replay_slot)
+            if isinstance(self.reserve_replay_slot, bool) or not (0 <= rslot < self.n_experts):
+                raise ValueError(
+                    f"reserve_replay_slot must be in [0, {self.n_experts - 1}], "
+                    f"got {self.reserve_replay_slot!r}"
+                )
         if not (0.0 <= float(self.sim_threshold) <= 1.0):
             raise ValueError(
                 f"sim_threshold must be in [0, 1], got {self.sim_threshold!r}"
@@ -351,6 +360,11 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
         return torch.nn.functional.normalize(x, dim=-1)
 
     def _maybe_lock(self, slot: int) -> None:
+        if (
+            self.config.reserve_replay_slot is not None
+            and int(slot) == int(self.config.reserve_replay_slot)
+        ):
+            return
         limit = int(self.config.lock_after_updates)
         if limit > 0 and not bool(self.proto_locked[slot].item()):
             if int(self.proto_counts[slot].item()) >= limit:
@@ -434,12 +448,40 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                     return str(source[index]) if index < len(source) else None
                 return str(source)
 
+            rslot = (
+                int(self.config.reserve_replay_slot)
+                if self.config.reserve_replay_slot is not None
+                else None
+            )
+            replay_src_set = {str(s) for s in self.config.replay_sources}
+            task_mask = self.active_mask
+            if rslot is not None and update:
+                task_mask = self.active_mask.clone()
+                task_mask[rslot] = False
+
             for b in range(int(keys.shape[0])):
                 x = keys[b]
+                src = doc_source(b)
+                if (
+                    rslot is not None
+                    and update
+                    and src is not None
+                    and src in replay_src_set
+                    and bool(self.active_mask[rslot].item())
+                ):
+                    out.append(rslot)
+                    if not bool(self.proto_filled[rslot].item()):
+                        self._claim_slot(
+                            rslot, x, stage=stage, step=step, source=src
+                        )
+                    else:
+                        self._update_slot(rslot, x, beta)
+                    continue
                 sims = self.proto_centroids @ x
-                avail = self.proto_filled & self.active_mask
+                avail = self.proto_filled & (task_mask if update else self.active_mask)
                 neg_inf = torch.finfo(sims.dtype).min
-                free_idx = (self.active_mask & ~self.proto_filled).nonzero()
+                free_mask = (task_mask if update else self.active_mask) & ~self.proto_filled
+                free_idx = free_mask.nonzero()
                 free = int(free_idx[0].item()) if int(free_idx.numel()) else None
                 # probation window: force docs close to a freshly seeded slot
                 prob_sims = sims.masked_fill(~(avail & (self.proto_probation > 0)), neg_inf)
@@ -453,12 +495,24 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                         )
                     continue
                 if not bool(avail.any()):
-                    slot = free if free is not None else 0
+                    if free is not None:
+                        slot = free
+                    else:
+                        alt = task_mask.nonzero()
+                        if int(alt.numel()) == 0:
+                            if rslot is not None and update:
+                                raise ValueError(
+                                    f"no active non-reserved slot available "
+                                    f"(reserve_replay_slot={rslot})"
+                                )
+                            slot = 0
+                        else:
+                            slot = int(alt[0].item())
                     out.append(slot)
                     if update and free is not None:
                         self._claim_slot(
                             free, x, stage=stage, step=step,
-                            source=doc_source(b),
+                            source=src,
                         )
                     continue
                 best = sims.masked_fill(~avail, neg_inf)
@@ -470,7 +524,6 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                     continue
                 best_sim = float(best.max().item())
                 below = bool(best_sim < thresh)
-                src = doc_source(b)
                 if free is not None and block > 1 and mode == "mean":
                     self._proto_recent.append(x.detach().clone())
                     if len(self._proto_recent) > block:
@@ -561,7 +614,11 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
         torch = _torch()
         with torch.no_grad():
             if bool(self.config.lock_at_stage_end):
-                self.proto_locked[self.proto_filled & self.active_mask] = True
+                lock_mask = self.proto_filled & self.active_mask
+                if self.config.reserve_replay_slot is not None:
+                    lock_mask = lock_mask.clone()
+                    lock_mask[int(self.config.reserve_replay_slot)] = False
+                self.proto_locked[lock_mask] = True
         self._proto_streak = 0
         self._proto_pending.clear()
         self._proto_recent.clear()
@@ -599,6 +656,12 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
             "claim_block_mode": str(self.config.claim_block_mode),
             "lock_after_updates": int(self.config.lock_after_updates),
             "lock_at_stage_end": bool(self.config.lock_at_stage_end),
+            "reserve_replay_slot": (
+                None
+                if self.config.reserve_replay_slot is None
+                else int(self.config.reserve_replay_slot)
+            ),
+            "replay_sources": list(self.config.replay_sources),
             "active_slots": int(self.active_mask.sum().item()),
             "filled_slots": int(occupied.sum().item()),
             "proto_mean_norm": float(self.proto_mean.norm().item()),

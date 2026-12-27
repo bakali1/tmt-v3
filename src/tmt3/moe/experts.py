@@ -88,6 +88,8 @@ class ExpertConfig:
     claim_block_mode: str = "consecutive"
     lock_after_updates: int = 0
     lock_at_stage_end: bool = False
+    reserve_replay_slot: int | None = None
+    replay_sources: tuple[str, ...] = ("fw_replay", "synth")
     # -- optional per-expert geometry (mixed-rank arms, e.g. B0_AASYM) -----
     expert_ranks: tuple[int, ...] | None = None
     expert_alphas: tuple[float, ...] | None = None
@@ -201,6 +203,8 @@ class ExpertConfig:
             claim_block_mode=str(self.claim_block_mode),
             lock_after_updates=int(self.lock_after_updates),
             lock_at_stage_end=bool(self.lock_at_stage_end),
+            reserve_replay_slot=self.reserve_replay_slot,
+            replay_sources=tuple(self.replay_sources),
             cosine_scale=float(self.cosine_scale),
             aux_loss_free_balance=bool(self.aux_loss_free_balance),
             bias_update_rate=float(self.bias_update_rate),
@@ -1698,14 +1702,24 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         torch = _torch()
         with torch.no_grad():
             for param, keep, weight, m, v in self._backups:
+                if not keep:
+                    continue
                 param.data[keep] = weight
                 if optimizer is not None:
                     state = optimizer.state.get(param)
                     if state is not None:
-                        if m is not None and state.get("exp_avg") is not None:
-                            state["exp_avg"][keep] = m
-                        if v is not None and state.get("exp_avg_sq") is not None:
-                            state["exp_avg_sq"][keep] = v
+                        exp_avg = state.get("exp_avg")
+                        if exp_avg is not None:
+                            if m is not None:
+                                exp_avg[keep] = m
+                            else:
+                                exp_avg[keep] = 0.0
+                        exp_avg_sq = state.get("exp_avg_sq")
+                        if exp_avg_sq is not None:
+                            if v is not None:
+                                exp_avg_sq[keep] = v
+                            else:
+                                exp_avg_sq[keep] = 0.0
         self._backups = []
 
     # -- slot hot-swap ------------------------------------------------------

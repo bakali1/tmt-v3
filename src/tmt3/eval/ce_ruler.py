@@ -76,6 +76,15 @@ MIN_SLICE_BYTES = 20_000
 #: defaults used when a domain blob is cut internally
 DEFAULT_SLICES = 3
 DEFAULT_SLICE_BYTES = MIN_SLICE_BYTES
+#: versioned slicing modes (disjoint is the Phase 5 default; legacy_overlap
+#: preserves historical RESULTS.md comparability)
+SLICE_MODE_DISJOINT = "disjoint"
+SLICE_MODE_LEGACY_OVERLAP = "legacy_overlap"
+SLICE_MODES = (SLICE_MODE_DISJOINT, SLICE_MODE_LEGACY_OVERLAP)
+DEFAULT_SLICE_MODE = SLICE_MODE_DISJOINT
+#: minimum anchor length for raw-byte partial-overlap detection when CESlice
+#: entries do not carry explicit (start, end) offsets
+OVERLAP_ANCHOR_BYTES = 128
 #: byte vocabulary
 VOCAB = 256
 #: longest context a checkpoint table can address (the order-8 gram)
@@ -114,6 +123,7 @@ class CEResult:
     previous: dict[str, float] = field(default_factory=dict)
     n_slices: int = 0
     n_bytes: int = 0
+    slice_mode: str = DEFAULT_SLICE_MODE
 
     def as_row(self) -> dict[str, Any]:
         """Flat dict for a run_card / RESULTS.md row."""
@@ -122,6 +132,7 @@ class CEResult:
             "ce_se": self.se,
             "ce_n_slices": self.n_slices,
             "ce_n_bytes": self.n_bytes,
+            "ce_slice_mode": self.slice_mode,
         }
         for dom, ce in self.per_domain.items():
             row[f"ce[{dom}]"] = ce
@@ -138,12 +149,17 @@ class CESlice:
 
     ``data`` must hold >= 20,001 bytes (20k scored positions).  ``train`` is
     the bytes the model was trained on for this domain; it feeds both the
-    overlap guard and the n-gram baseline's frozen-table protocol.
+    overlap guard and the n-gram baseline's frozen-table protocol.  Optional
+    half-open offsets ``[start, end)`` and ``source_id`` enable exact
+    interval-overlap checks in ``disjoint`` mode.
     """
 
     domain: str
     data: bytes
     train: bytes | None = None
+    start: int | None = None
+    end: int | None = None
+    source_id: str | None = None
 
 
 def _as_bytes(data: Any) -> bytes:
@@ -347,33 +363,116 @@ def _slice_ce(model: Any, domain: str, data: bytes) -> float:
 # ---------------------------------------------------------------------------
 # slices, overlap guard, aggregation
 # ---------------------------------------------------------------------------
-def _split_slices(raw: bytes, n_slices: int, n_bytes: int) -> list[bytes]:
-    """n_slices disjoint windows spread across raw (fork eval.py:_slices)."""
+def _validate_slice_mode(slice_mode: str) -> str:
+    mode = str(slice_mode)
+    if mode not in SLICE_MODES:
+        raise ValueError(
+            f"unknown slice_mode {slice_mode!r}; expected one of {SLICE_MODES}"
+        )
+    return mode
+
+
+def min_disjoint_bytes(n_slices: int, n_bytes: int) -> int:
+    """Minimum blob length for strictly non-overlapping windows.
+
+    Each slice holds ``n_bytes + 1`` bytes (``n_bytes`` scored targets plus 1
+    leading context byte).  With ``stride = (len(raw) - n_bytes) // n_slices``,
+    requiring ``stride >= n_bytes + 1`` gives
+    ``len(raw) >= n_slices * (n_bytes + 1) + n_bytes``.
+    """
     n_slices, n_bytes = int(n_slices), int(n_bytes)
     if n_slices < 1 or n_bytes < 1:
         raise ValueError("n_slices and slice_bytes must be >= 1")
-    if len(raw) <= n_bytes + 1:
-        raise ValueError(
-            f"domain blob of {len(raw)} bytes is too small: {n_slices} "
-            f"slices of {n_bytes} scored bytes need at least "
-            f"{n_slices * (n_bytes + 1)} bytes")
-    stride = (len(raw) - n_bytes) // n_slices
-    if stride < 1:
-        raise ValueError(
-            f"domain blob of {len(raw)} bytes cannot hold {n_slices} "
-            f"disjoint {n_bytes}-byte windows")
-    return [raw[i * stride: i * stride + n_bytes + 1]
-            for i in range(n_slices)]
+    return n_slices * (n_bytes + 1) + n_bytes
 
 
-def _expand_slices(slices: Any, n_slices: int, slice_bytes: int) -> list[CESlice]:
+def _split_slices_with_spans(
+    raw: bytes,
+    n_slices: int,
+    n_bytes: int,
+    *,
+    slice_mode: str = DEFAULT_SLICE_MODE,
+) -> list[tuple[int, int, bytes]]:
+    """Cut ``n_slices`` windows from ``raw`` returning ``(start, end, data)``."""
+    n_slices, n_bytes = int(n_slices), int(n_bytes)
+    mode = _validate_slice_mode(slice_mode)
+    if n_slices < 1 or n_bytes < 1:
+        raise ValueError("n_slices and slice_bytes must be >= 1")
+    win = n_bytes + 1
+    if mode == SLICE_MODE_DISJOINT:
+        need = min_disjoint_bytes(n_slices, n_bytes)
+        if len(raw) < need:
+            raise ValueError(
+                f"domain blob of {len(raw)} bytes is too small: {n_slices} "
+                f"disjoint slices of {n_bytes} scored bytes need at least "
+                f"{need} bytes (n_slices * (n_bytes + 1) + n_bytes)"
+            )
+        stride = (len(raw) - n_bytes) // n_slices
+        if stride < win:
+            raise ValueError(
+                f"domain blob of {len(raw)} bytes yields stride {stride} < "
+                f"window {win}: cannot hold {n_slices} disjoint {n_bytes}-byte windows"
+            )
+    else:
+        if len(raw) <= win:
+            raise ValueError(
+                f"domain blob of {len(raw)} bytes is too small: {n_slices} "
+                f"legacy_overlap slices of {n_bytes} scored bytes need more than "
+                f"{win} bytes"
+            )
+        stride = (len(raw) - n_bytes) // n_slices
+        if stride < 1:
+            raise ValueError(
+                f"domain blob of {len(raw)} bytes cannot hold {n_slices} "
+                f"legacy_overlap {n_bytes}-byte windows"
+            )
+    return [
+        (i * stride, i * stride + win, raw[i * stride : i * stride + win])
+        for i in range(n_slices)
+    ]
+
+
+def _split_slices(
+    raw: bytes,
+    n_slices: int,
+    n_bytes: int,
+    *,
+    slice_mode: str = DEFAULT_SLICE_MODE,
+) -> list[bytes]:
+    """``n_slices`` windows spread across ``raw`` (default: strictly disjoint)."""
+    return [
+        data
+        for _start, _end, data in _split_slices_with_spans(
+            raw, n_slices, n_bytes, slice_mode=slice_mode
+        )
+    ]
+
+
+def _expand_slices(
+    slices: Any,
+    n_slices: int,
+    slice_bytes: int,
+    *,
+    slice_mode: str = DEFAULT_SLICE_MODE,
+) -> list[CESlice]:
     if isinstance(slices, CESlice):
         return [slices]
     if isinstance(slices, Mapping):
         out: list[CESlice] = []
         for domain, raw in slices.items():
-            for window in _split_slices(_as_bytes(raw), n_slices, slice_bytes):
-                out.append(CESlice(domain=str(domain), data=window))
+            dom = str(domain)
+            for start, end, window in _split_slices_with_spans(
+                _as_bytes(raw), n_slices, slice_bytes, slice_mode=slice_mode
+            ):
+                out.append(
+                    CESlice(
+                        domain=dom,
+                        data=window,
+                        start=start,
+                        end=end,
+                        source_id=dom,
+                    )
+                )
         return out
     if isinstance(slices, Sequence) and not isinstance(slices, (str, bytes)):
         out = []
@@ -381,7 +480,8 @@ def _expand_slices(slices: Any, n_slices: int, slice_bytes: int) -> list[CESlice
             if not isinstance(s, CESlice):
                 raise TypeError(
                     "a slice sequence must contain CESlice objects; "
-                    f"got {type(s).__name__}")
+                    f"got {type(s).__name__}"
+                )
             out.append(s)
         return out
     raise TypeError(
@@ -419,8 +519,29 @@ def _effective_train(s: CESlice, train_data: Any) -> bytes | None:
     return _as_bytes(train_data)
 
 
-def _overlap_guard(sl: list[CESlice], train_data: Any) -> None:
+def _has_partial_byte_overlap(a: bytes, b: bytes, anchor: int = OVERLAP_ANCHOR_BYTES) -> bool:
+    """Return True if ``a`` and ``b`` share a boundary anchor of ``anchor`` bytes."""
+    k = min(int(anchor), len(a), len(b))
+    if k <= 0:
+        return False
+    return (
+        a[:k] in b
+        or a[-k:] in b
+        or b[:k] in a
+        or b[-k:] in a
+    )
+
+
+def _overlap_guard(
+    sl: list[CESlice],
+    train_data: Any,
+    *,
+    slice_mode: str = DEFAULT_SLICE_MODE,
+) -> None:
+    mode = _validate_slice_mode(slice_mode)
     seen: dict[bytes, str] = {}
+    span_groups: dict[tuple[str, str], list[tuple[int, int, str]]] = {}
+    raw_entries: list[tuple[CESlice, bytes]] = []
     for s in sl:
         data = _as_bytes(s.data)
         if data in seen:
@@ -434,6 +555,67 @@ def _overlap_guard(sl: list[CESlice], train_data: Any) -> None:
                 f"slice {s.domain!r} is reachable from the training bytes: "
                 "reserving bytes you also train on measures memorization, "
                 "not generalization")
+        if mode == SLICE_MODE_DISJOINT:
+            has_span = s.start is not None and s.end is not None
+            if has_span:
+                start, end = int(s.start), int(s.end)
+                if start < 0:
+                    raise OverlapError(
+                        f"slice {s.domain!r} has negative start offset {start}"
+                    )
+                if end <= start:
+                    raise OverlapError(
+                        f"slice {s.domain!r} has invalid span [{start}, {end})"
+                    )
+                if end - start != len(data):
+                    raise OverlapError(
+                        f"slice {s.domain!r} span [{start}, {end}) length "
+                        f"({end - start}) != data length ({len(data)})"
+                    )
+                key = (s.domain, s.source_id if s.source_id is not None else s.domain)
+                span_groups.setdefault(key, []).append((start, end, s.domain))
+            raw_entries.append((s, data))
+
+    if mode == SLICE_MODE_DISJOINT:
+        for (domain, source_id), intervals in span_groups.items():
+            ordered = sorted(intervals, key=lambda t: (t[0], t[1]))
+            for prev, cur in zip(ordered, ordered[1:]):
+                if cur[0] < prev[1]:
+                    overlap = prev[1] - cur[0]
+                    raise OverlapError(
+                        f"overlapping held-out slices in domain {domain!r} "
+                        f"(source={source_id!r}): [{prev[0]}, {prev[1]}) and "
+                        f"[{cur[0]}, {cur[1]}) overlap by {overlap} bytes"
+                    )
+        # For offset-less slices within the same domain (or sharing a
+        # non-None source_id), catch partial raw-byte overlap (prefix/suffix/
+        # interior anchors) without false-positiving on shared boilerplate
+        # across distinct domains.
+        for idx in range(len(raw_entries)):
+            sa, da = raw_entries[idx]
+            sa_has_span = sa.start is not None and sa.end is not None
+            for jdx in range(idx + 1, len(raw_entries)):
+                sb, db = raw_entries[jdx]
+                sb_has_span = sb.start is not None and sb.end is not None
+                same_source = (
+                    sa.domain == sb.domain
+                    or (sa.source_id is not None and sa.source_id == sb.source_id)
+                )
+                if not same_source:
+                    continue
+                if (
+                    sa_has_span
+                    and sb_has_span
+                    and (sa.domain, sa.source_id or sa.domain)
+                    == (sb.domain, sb.source_id or sb.domain)
+                ):
+                    continue
+                if _has_partial_byte_overlap(da, db):
+                    raise OverlapError(
+                        f"partial byte overlap detected between held-out slices "
+                        f"{sa.domain!r} and {sb.domain!r}: overlapping slices "
+                        "make the SE dishonest"
+                    )
 
 
 def _mean_se(values: list[float]) -> tuple[float, float]:
@@ -462,7 +644,8 @@ def evaluate_ce(model_or_ckpt: Any, slices: Any, *,
                 previous: Any = None, train_data: Any = None,
                 ngram_train: Any = None,
                 n_slices: int = DEFAULT_SLICES,
-                slice_bytes: int = DEFAULT_SLICE_BYTES) -> CEResult:
+                slice_bytes: int = DEFAULT_SLICE_BYTES,
+                slice_mode: str = DEFAULT_SLICE_MODE) -> CEResult:
     """Score one model on a multi-domain held-out slice set.
 
     ``model_or_ckpt``: a model object or a checkpoint path (see module
@@ -474,11 +657,18 @@ def evaluate_ce(model_or_ckpt: Any, slices: Any, *,
     bytes used ONLY as the order-8 baseline's training table (falls back to
     ``train_data`` when None); it never weakens the overlap guard, which
     always checks the full ``train_data``.
+    ``slice_mode``: ``"disjoint"`` (default for Phase 5; enforces
+    ``len(raw) >= n_slices * (slice_bytes + 1) + slice_bytes`` and full
+    byte-range disjointness) or ``"legacy_overlap"`` (reproduces historical
+    overlapping strides for comparing against pre-Phase-5 ``RESULTS.md`` rows).
     """
+    mode = _validate_slice_mode(slice_mode)
     model = _resolve_model(model_or_ckpt)
-    sl = _expand_slices(slices, n_slices=n_slices, slice_bytes=slice_bytes)
+    sl = _expand_slices(
+        slices, n_slices=n_slices, slice_bytes=slice_bytes, slice_mode=mode
+    )
     _validate_slices(sl)
-    _overlap_guard(sl, train_data)
+    _overlap_guard(sl, train_data, slice_mode=mode)
     baseline_train = ngram_train if ngram_train is not None else train_data
 
     per_domain_ces: dict[str, list[float]] = {}
@@ -512,4 +702,4 @@ def evaluate_ce(model_or_ckpt: Any, slices: Any, *,
     return CEResult(
         nats_per_byte=nats, se=se, per_domain=per_domain,
         ngram_baseline=ngram_baseline, per_domain_se=per_domain_se,
-        previous=prev, n_slices=len(sl), n_bytes=n_bytes)
+        previous=prev, n_slices=len(sl), n_bytes=n_bytes, slice_mode=mode)

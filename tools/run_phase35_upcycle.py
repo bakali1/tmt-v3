@@ -196,6 +196,62 @@ class UpcycleStream:
 # ---------------------------------------------------------------------------
 # Parameter & ADR-0027 accounting
 # ---------------------------------------------------------------------------
+def _per_expert_params(
+    *, d_model: int, d_ff: int, upper_layers: int, rank: int
+) -> int:
+    per_layer = (
+        4 * (int(d_model) * int(rank) + int(rank) * int(d_model))
+        + 3 * (int(d_model) * int(rank) + int(rank) * int(d_ff))
+    )
+    return int(per_layer) * int(upper_layers)
+
+
+def _parse_expert_ranks(spec: str | Sequence[int] | None) -> tuple[int, ...] | None:
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        parts = [p.strip() for p in spec.split(",") if p.strip()]
+        if not parts:
+            return None
+        ranks = tuple(int(p) for p in parts)
+    else:
+        ranks = tuple(int(p) for p in spec)
+    if any(r < 1 for r in ranks):
+        raise ValueError(f"--expert-ranks must contain positive ints, got {ranks}")
+    return ranks
+
+
+def check_adr0027_allocated_cap(
+    allocated_params: int,
+    core_params: int,
+    *,
+    allow_diag_over_cap: bool = False,
+    label: str = "",
+) -> dict[str, Any]:
+    """Enforce the ADR-0027 <=15% cap on resident/allocated adapter parameters."""
+    allocated = int(allocated_params)
+    core = int(core_params)
+    denom = float(core) if core > 0 else 1.0
+    pct = round(100.0 * allocated / denom, 2)
+    cap_bytes = ADR0027_CAP * core
+    within = bool(allocated <= cap_bytes) if core > 0 else False
+    if core > 0 and not within and not allow_diag_over_cap:
+        tag = f" ({label})" if label else ""
+        raise ValueError(
+            f"ADR-0027 15% allocated-expert cap exceeded{tag}: "
+            f"{allocated:,} / {core:,} = {pct:.2f}% (> {ADR0027_CAP * 100:.2f}%). "
+            "Reduce resident experts/ranks or pass --allow-diag-over-cap for "
+            "diagnostic ceilings."
+        )
+    return {
+        "adr0027_cap": float(ADR0027_CAP),
+        "allocated_within_adr0027_15pct": within,
+        "adr0027_compliant": within,
+        "allow_diag_over_cap": bool(allow_diag_over_cap),
+        "allocated_pct_of_core": pct,
+    }
+
+
 def compute_param_accounting(
     *,
     d_model: int,
@@ -208,6 +264,7 @@ def compute_param_accounting(
     k_total_slots: int = 8,
     use_shared_expert: bool = True,
     core_params: int = CORE_V1_PARAMS,
+    expert_ranks: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     upper_layers = int(n_layers) - int(split_layer)
     # 7 targets: qkv_q, qkv_k, qkv_v, o (d->d), gate, up (d->ff), down (ff->d)
@@ -222,8 +279,26 @@ def compute_param_accounting(
     upcycle_trainable = e_shared + routed_pre + router_params
 
     # After folding e_shared into Core-v2 (or keeping it frozen inside Core-v2):
-    cl_active_routed = (k_pre + k_cl_active) * per_expert
-    cl_allocated_routed = k_total_slots * per_expert
+    resolved_ranks: tuple[int, ...] | None = None
+    if expert_ranks is not None:
+        resolved_ranks = _parse_expert_ranks(expert_ranks)
+        if resolved_ranks is None or len(resolved_ranks) != int(k_total_slots):
+            raise ValueError(
+                f"expert_ranks length ({0 if resolved_ranks is None else len(resolved_ranks)}) "
+                f"must equal k_total_slots ({k_total_slots})"
+            )
+        slot_params = [
+            _per_expert_params(
+                d_model=d_model, d_ff=d_ff, upper_layers=upper_layers, rank=r
+            )
+            for r in resolved_ranks
+        ]
+        cl_allocated_routed = sum(slot_params)
+        n_active = min(int(k_pre + k_cl_active), len(slot_params))
+        cl_active_routed = sum(slot_params[:n_active])
+    else:
+        cl_active_routed = (k_pre + k_cl_active) * per_expert
+        cl_allocated_routed = k_total_slots * per_expert
     cl_unfolded_total = e_shared + cl_active_routed
 
     denom = float(core_params) if core_params > 0 else 1.0
@@ -233,6 +308,7 @@ def compute_param_accounting(
         "split_layer": int(split_layer),
         "upper_layers": int(upper_layers),
         "rank": int(rank),
+        "expert_ranks": list(resolved_ranks) if resolved_ranks is not None else None,
         "per_layer_per_expert": int(per_layer),
         "per_expert": int(per_expert),
         "e_shared_params": int(e_shared),
@@ -250,12 +326,13 @@ def compute_param_accounting(
         "cl_allocated_routed_params": int(cl_allocated_routed),
         "cl_allocated_pct_of_core": round(100.0 * cl_allocated_routed / denom, 2),
         "cl_allocated_within_15pct": bool(cl_allocated_routed <= ADR0027_CAP * core_params),
+        "adr0027_compliant": bool(cl_allocated_routed <= ADR0027_CAP * core_params),
         "cl_unfolded_with_shared_params": int(cl_unfolded_total),
         "cl_unfolded_with_shared_pct_of_core": round(100.0 * cl_unfolded_total / denom, 2),
         "note": (
-            "e_shared is algebraically folded into Core-v2 weights at freeze time "
-            "(W' = W + s*B@A); Core-v2 CL runs 4 locked pretrain + 3 active CL "
-            "routed experts (7 total) under the ADR-0027 <=15% live adapter cap."
+            "ADR-0027 <=15% cap is enforced on resident/allocated adapter params "
+            "(not active-only). e_shared is algebraically folded into Core-v2 "
+            "weights at freeze time (W' = W + s*B@A)."
         ),
     }
 
@@ -701,6 +778,27 @@ def save_adapter_bundle(
         ),
         "centered_l6_proto": meta.get("centered_l6_proto", False),
         "freeze_locked_slots": bool(meta.get("freeze_locked_slots", False)),
+        "reserve_replay_slot": (
+            None
+            if meta.get("reserve_replay_slot", getattr(router_cfg, "reserve_replay_slot", None)) is None
+            else int(meta.get("reserve_replay_slot", getattr(router_cfg, "reserve_replay_slot", 0)))
+        ),
+        "exclude_replay_slots_from_freeze": bool(meta.get("exclude_replay_slots_from_freeze", False)),
+        "expert_ranks": (
+            [int(r) for r in meta["expert_ranks"]]
+            if meta.get("expert_ranks") is not None
+            else (
+                [int(r) for r in cfg.resolved_ranks]
+                if cfg is not None and hasattr(cfg, "resolved_ranks")
+                else None
+            )
+        ),
+        "allow_diag_over_cap": bool(meta.get("allow_diag_over_cap", False)),
+        "adr0027_compliant": (
+            None
+            if meta.get("adr0027_compliant") is None
+            else bool(meta.get("adr0027_compliant"))
+        ),
         "locked_pretrain_slots": [int(v) for v in (meta.get("locked_pretrain_slots") or [])],
         "frozen_slots_final": [int(v) for v in (meta.get("frozen_slots_final") or [])],
         "core_version_hash": str(
@@ -1086,10 +1184,29 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
             payload["phase35_data_identity"] = _phase35_data_identity(Path(args.data_dir))
     if bool(getattr(args, "freeze_locked_slots", False)):
         payload["freeze_locked_slots"] = True
-        payload["freeze_locked_slots_policy"] = "dominant_task_slot_at_stage_end"
+        payload["freeze_locked_slots_policy"] = (
+            "dominant_task_slot_excluding_replay"
+            if (
+                bool(getattr(args, "exclude_replay_slots_from_freeze", False))
+                or bool(getattr(args, "reserve_replay_slot", False))
+            )
+            else "dominant_task_slot_at_stage_end"
+        )
     if bool(getattr(args, "order_free_joint", False)):
         payload["order_free_joint"] = True
         payload["order_free_joint_perm_seed"] = int(args.seed) + 100003
+    if str(mode).startswith("cl_eval"):
+        parsed_ranks = _parse_expert_ranks(getattr(args, "expert_ranks", None))
+        if parsed_ranks is not None:
+            payload["expert_ranks"] = list(parsed_ranks)
+        if bool(getattr(args, "allow_diag_over_cap", False)):
+            payload["allow_diag_over_cap"] = True
+        if bool(getattr(args, "exclude_replay_slots_from_freeze", False)):
+            payload["exclude_replay_slots_from_freeze"] = True
+        if bool(getattr(args, "reserve_replay_slot", False)):
+            payload["reserve_replay_slot"] = True
+            if getattr(args, "replay_slot", None) is not None:
+                payload["replay_slot"] = int(args.replay_slot)
     return payload
 
 
@@ -1618,7 +1735,12 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
                         slice_list = ce_ruler._split_slices(
                             bounded, n_slices, slice_bytes
                         )
-                    except ValueError:
+                    except ValueError as exc:
+                        print(
+                            f"[unpinned_eval] warning: domain {domain!r} ({len(bounded)} B) "
+                            f"fell back to single-slice eval ({exc})",
+                            flush=True,
+                        )
                         slice_list = [bounded] if bounded else []
                 elif isinstance(value, Sequence) and not isinstance(value, str):
                     slice_list = []
@@ -2005,21 +2127,60 @@ def _add_unpinned_derived(
     return derived
 
 
+def _replay_protected_slots(
+    source_routing: Mapping[str, Sequence[int]],
+    *,
+    replay_sources: Sequence[str] = ("fw_replay", "synth"),
+    replay_dominance_share: float = 0.25,
+) -> set[int]:
+    """Identify slots carrying dominant replay/synth traffic (defense-in-depth)."""
+    protected: set[int] = set()
+    share_floor = float(replay_dominance_share)
+    for src in replay_sources:
+        counts = [int(v) for v in (source_routing.get(src) or ())]
+        total = sum(counts)
+        if total <= 0:
+            continue
+        argmax = int(np.argmax(counts))
+        protected.add(argmax)
+        for idx, count in enumerate(counts):
+            if count > 0 and (count / float(total)) >= share_floor:
+                protected.add(idx)
+    return protected
+
+
 def _resolve_stage_dominant_task_slot(
     source_routing: Mapping[str, Sequence[int]],
+    *,
+    excluded_slots: Sequence[int] = (),
+    exclude_replay_slots: bool = False,
+    replay_sources: Sequence[str] = ("fw_replay", "synth"),
+    replay_dominance_share: float = 0.25,
 ) -> int | None:
     """Return the slot that received the most ``task`` docs in a stage.
 
-    Used by ``--freeze-locked-slots`` at ``end_proto_stage`` so we freeze each
-    completed task's own dominant slot without prematurely freezing a shared
-    ``fw_replay`` slot (which in ``r3b`` / ``phase35`` ``th=0.50`` is later
-    claimed as ``T2``'s dominant task slot, and in ``W1`` / ``cl_train``
-    ``th=0.20`` continues receiving active ``fw_replay`` docs).
+    When ``exclude_replay_slots`` is True (or ``excluded_slots`` is supplied),
+    protected replay/generalist slots cannot be selected for task freezing.
     """
     task_counts = [int(v) for v in (source_routing.get("task") or ())]
     if not task_counts or max(task_counts) <= 0:
         return None
-    return int(np.argmax(task_counts))
+    blocked = {int(s) for s in excluded_slots}
+    if exclude_replay_slots:
+        blocked |= _replay_protected_slots(
+            source_routing,
+            replay_sources=replay_sources,
+            replay_dominance_share=replay_dominance_share,
+        )
+    candidates = [
+        (task_counts[i], -i, i)
+        for i in range(len(task_counts))
+        if i not in blocked and task_counts[i] > 0
+    ]
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    return int(candidates[0][2])
 
 
 def _snapshot_frozen_slots(stack, frozen_slots: set[int]) -> dict[int, dict[str, Any]]:
@@ -2126,6 +2287,14 @@ def run_upcycle_or_cpt(args) -> dict[str, Any]:
         raise ValueError("--centered-l6-proto requires --mode cl_eval --cl-arm B2_PROTO")
     if bool(getattr(args, "freeze_locked_slots", False)):
         raise ValueError("--freeze-locked-slots requires --mode cl_eval with a proto router arm")
+    if getattr(args, "expert_ranks", None) is not None:
+        raise ValueError("--expert-ranks requires --mode cl_eval")
+    if bool(getattr(args, "allow_diag_over_cap", False)):
+        raise ValueError("--allow-diag-over-cap requires --mode cl_eval")
+    if bool(getattr(args, "reserve_replay_slot", False)) or getattr(args, "replay_slot", None) is not None:
+        raise ValueError("--reserve-replay-slot/--replay-slot require --mode cl_eval")
+    if bool(getattr(args, "exclude_replay_slots_from_freeze", False)):
+        raise ValueError("--exclude-replay-slots-from-freeze requires --mode cl_eval")
     t_start = time.perf_counter()
     device = _resolve_device(args.device)
     is_upcycle = args.mode == "upcycle"
@@ -2543,6 +2712,11 @@ def run_cl_eval(args) -> dict[str, Any]:
     centered_l6 = bool(getattr(args, "centered_l6_proto", False))
     proto_mean_source = str(getattr(args, "proto_mean_source", "phase35"))
     freeze_locked_slots = bool(getattr(args, "freeze_locked_slots", False))
+    exclude_replay_slots_from_freeze = bool(
+        getattr(args, "exclude_replay_slots_from_freeze", False)
+    )
+    reserve_replay_slot_flag = bool(getattr(args, "reserve_replay_slot", False))
+    replay_slot_arg = getattr(args, "replay_slot", None)
     if proto_mean_source == "cl_train" and not centered_l6:
         raise ValueError("--proto-mean-source cl_train requires --centered-l6-proto")
     if centered_l6 and cl_arm != "B2_PROTO":
@@ -2553,6 +2727,8 @@ def run_cl_eval(args) -> dict[str, Any]:
         raise ValueError("--freeze-locked-slots is not compatible with --order-free-joint")
     if freeze_locked_slots and cl_arm not in ("B2_PROTO", "B2_COSINE_PROTO"):
         raise ValueError("--freeze-locked-slots requires --cl-arm B2_PROTO or B2_COSINE_PROTO")
+    if reserve_replay_slot_flag and cl_arm not in ("B2_PROTO", "B2_COSINE_PROTO"):
+        raise ValueError("--reserve-replay-slot requires --cl-arm B2_PROTO or B2_COSINE_PROTO")
 
     # Adapter bundle save / guarded HF upload CLI validation (before dry-run/model load).
     save_adapter = bool(getattr(args, "save_adapter", False))
@@ -2635,11 +2811,44 @@ def run_cl_eval(args) -> dict[str, Any]:
             "lock_at_stage_end": True,
         }
 
+    reserved_replay_slot: int | None = None
+    if reserve_replay_slot_flag:
+        if replay_slot_arg is not None:
+            reserved_replay_slot = int(replay_slot_arg)
+        elif cl_arm == "B2_COSINE_PROTO":
+            reserved_replay_slot = int(pkg_meta["k_pre"])
+        else:
+            reserved_replay_slot = 1 if n_experts > 1 else 0
+        if not (0 <= reserved_replay_slot < n_experts):
+            raise ValueError(
+                f"--replay-slot {reserved_replay_slot} out of range for n_experts={n_experts}"
+            )
+        if cl_arm == "B2_COSINE_PROTO" and reserved_replay_slot < int(pkg_meta["k_pre"]):
+            raise ValueError(
+                f"--replay-slot {reserved_replay_slot} collides with locked "
+                f"pretrain slots 0..{int(pkg_meta['k_pre']) - 1} in B2_COSINE_PROTO"
+            )
+        proto_kwargs["reserve_replay_slot"] = reserved_replay_slot
+        proto_kwargs["replay_sources"] = ("fw_replay", "synth")
+
+    parsed_expert_ranks = _parse_expert_ranks(getattr(args, "expert_ranks", None))
+    expert_alphas_tuple: tuple[float, ...] | None = None
+    if parsed_expert_ranks is not None:
+        if len(parsed_expert_ranks) != n_experts:
+            raise ValueError(
+                f"--expert-ranks has {len(parsed_expert_ranks)} entries, "
+                f"expected {n_experts} for --cl-arm {cl_arm}"
+            )
+        base_scale = float(args.alpha) / float(args.rank)
+        expert_alphas_tuple = tuple(base_scale * float(r) for r in parsed_expert_ranks)
+
     cfg = moe_experts.ExpertConfig(
         n_experts=n_experts,
         max_experts=max_experts,
         rank=int(args.rank),
         alpha=float(args.alpha),
+        expert_ranks=parsed_expert_ranks,
+        expert_alphas=expert_alphas_tuple,
         top_k=1,
         routing=routing,
         warmup_steps=0,
@@ -2651,6 +2860,24 @@ def run_cl_eval(args) -> dict[str, Any]:
         **proto_kwargs,
     )
     stack = moe_experts.attach_adapter_moe(model, cfg)
+    allow_diag_over_cap = bool(getattr(args, "allow_diag_over_cap", False))
+    core_count_init = int(
+        sum(p.numel() for n, p in model.named_parameters() if not n.startswith("moe."))
+    )
+    allocated_init = int(stack.expert_parameter_count())
+    cap_check = check_adr0027_allocated_cap(
+        allocated_init,
+        core_count_init,
+        allow_diag_over_cap=allow_diag_over_cap,
+        label=f"cl_eval:{cl_arm}",
+    )
+    print(
+        f"[cl_eval] ADR-0027 check: allocated={allocated_init:,} "
+        f"({cap_check['allocated_pct_of_core']:.2f}% of {core_count_init:,} core) "
+        f"within_15pct={cap_check['allocated_within_adr0027_15pct']} "
+        f"allow_diag_over_cap={allow_diag_over_cap} ranks={list(cfg.resolved_ranks)}",
+        flush=True,
+    )
     if is_joint:
         # JOINT is a single trainable LoRA expert; the oracle router's linear
         # projection is allocated but frozen and excluded from the optimizer.
@@ -3119,6 +3346,8 @@ def run_cl_eval(args) -> dict[str, Any]:
                     if scaler is not None and unscaled:
                         scaler.update()
                     continue
+                if frozen_slots:
+                    stack.zero_locked_grads(frozen_slots)
                 stack.protect_unselected(
                     optimizer, selected=selected_union, locked=frozen_slots or None
                 )
@@ -3181,13 +3410,27 @@ def run_cl_eval(args) -> dict[str, Any]:
                     f"max_abs_diff={frozen_check['max_abs_diff']}"
                 )
         stack.end_proto_stage(stage_name)
-        dom_task_slot = _resolve_stage_dominant_task_slot(source_routing)
+        excluded_for_stage: list[int] = (
+            [int(reserved_replay_slot)] if reserved_replay_slot is not None else []
+        )
+        replay_protected_stage = (
+            sorted(
+                _replay_protected_slots(source_routing) | set(excluded_for_stage)
+            )
+            if (exclude_replay_slots_from_freeze or reserved_replay_slot is not None)
+            else []
+        )
+        dom_task_slot = _resolve_stage_dominant_task_slot(
+            source_routing,
+            excluded_slots=excluded_for_stage,
+            exclude_replay_slots=exclude_replay_slots_from_freeze,
+        )
         expected_task_slots[stage_name] = dom_task_slot
         newly_frozen_slot = None
         already_frozen = False
         if freeze_locked_slots:
             dom_slot = dom_task_slot
-            if dom_slot is not None:
+            if dom_slot is not None and dom_slot not in excluded_for_stage:
                 newly_frozen_slot = int(dom_slot)
                 already_frozen = newly_frozen_slot in frozen_slots
                 if not already_frozen:
@@ -3202,6 +3445,8 @@ def run_cl_eval(args) -> dict[str, Any]:
                     "dom_task_slot": newly_frozen_slot,
                     "already_frozen": already_frozen,
                     "frozen_after": sorted(frozen_slots),
+                    "reserved_replay_slot": reserved_replay_slot,
+                    "excluded_replay_slots": replay_protected_stage,
                     "router_proto_locked_after": (
                         [i for i, v in enumerate(stack.router.proto_locked.tolist()) if v]
                         if is_proto else []
@@ -3370,19 +3615,58 @@ def run_cl_eval(args) -> dict[str, Any]:
             "stream_identity": _jsonable(joint_stream_identity),
         }
 
+    resolved_ranks = cfg.resolved_ranks
+    per_slot_params = [
+        _per_expert_params(
+            d_model=int(substrate["d_model"]),
+            d_ff=int(substrate["d_ff"]),
+            upper_layers=int(substrate["n_layers"]) - int(split_layer),
+            rank=r,
+        )
+        for r in resolved_ranks
+    ]
+    if is_proto:
+        filled_flags = stack.router.proto_filled.tolist()
+        active_adapter_params = int(
+            sum(p for p, filled in zip(per_slot_params, filled_flags) if filled)
+        )
+    else:
+        active_adapter_params = int(stack.expert_parameter_count())
+    allocated_adapter_params = int(stack.expert_parameter_count())
+    allocated_cap_report = check_adr0027_allocated_cap(
+        allocated_adapter_params,
+        core_count,
+        allow_diag_over_cap=allow_diag_over_cap,
+        label=f"cl_eval:{cl_arm}",
+    )
     param_accounting = {
         "core_params": core_count,
         "per_expert_params": per_expert,
+        "expert_ranks": [int(r) for r in resolved_ranks],
         "allocated_experts": stack.n_experts,
-        "allocated_adapter_params": int(stack.expert_parameter_count()),
-        "allocated_pct_of_core": round(100.0 * stack.expert_parameter_count() / max(1, core_count), 2),
+        "allocated_adapter_params": allocated_adapter_params,
+        "allocated_pct_of_core": allocated_cap_report["allocated_pct_of_core"],
+        "allocated_within_adr0027_15pct": allocated_cap_report["allocated_within_adr0027_15pct"],
+        "adr0027_compliant": allocated_cap_report["adr0027_compliant"],
+        "allow_diag_over_cap": allocated_cap_report["allow_diag_over_cap"],
+        "adr0027_cap": allocated_cap_report["adr0027_cap"],
         "active_filled_experts": active_cl_count,
-        "active_adapter_params": int(active_cl_count * per_expert),
-        "active_pct_of_core": round(100.0 * (active_cl_count * per_expert) / max(1, core_count), 2),
-        "active_within_adr0027_15pct": bool(active_cl_count * per_expert <= ADR0027_CAP * core_count),
+        "active_adapter_params": active_adapter_params,
+        "active_pct_of_core": round(100.0 * active_adapter_params / max(1, core_count), 2),
+        "active_within_adr0027_15pct": bool(active_adapter_params <= ADR0027_CAP * core_count),
         "router_params": int(trainable_router_params),
         "router_all_params": int(router_all_params),
     }
+    print(
+        f"[cl_eval] param_accounting: allocated={allocated_adapter_params:,} "
+        f"({param_accounting['allocated_pct_of_core']:.2f}%, "
+        f"within_15pct={param_accounting['allocated_within_adr0027_15pct']}) vs "
+        f"active={active_adapter_params:,} "
+        f"({param_accounting['active_pct_of_core']:.2f}%, "
+        f"within_15pct={param_accounting['active_within_adr0027_15pct']}) "
+        f"adr0027_compliant={param_accounting['adr0027_compliant']}",
+        flush=True,
+    )
     if is_joint:
         param_accounting["joint_param_accounting"] = _jsonable(joint_param_accounting)
         param_accounting["trainable_adapter_params"] = int(trainable_adapter_params)
@@ -3404,7 +3688,13 @@ def run_cl_eval(args) -> dict[str, Any]:
         "locked_pretrain_slots": sorted(locked_slots),
         "freeze_locked_slots": {
             "enabled": freeze_locked_slots,
-            "policy": "dominant_task_slot_at_stage_end" if freeze_locked_slots else None,
+            "policy": (
+                "dominant_task_slot_excluding_replay"
+                if (freeze_locked_slots and (exclude_replay_slots_from_freeze or reserved_replay_slot is not None))
+                else ("dominant_task_slot_at_stage_end" if freeze_locked_slots else None)
+            ),
+            "reserve_replay_slot": reserved_replay_slot,
+            "exclude_replay_slots_from_freeze": exclude_replay_slots_from_freeze,
             "frozen_slots_final": sorted(frozen_slots) if freeze_locked_slots else sorted(locked_slots),
             "all_locked_steps_total": all_locked_steps_total,
             "stage_events": freeze_stage_events,
@@ -3468,6 +3758,9 @@ def run_cl_eval(args) -> dict[str, Any]:
             "order_free_joint": bool(order_free_joint),
             "rank": int(args.rank),
             "alpha": float(args.alpha),
+            "expert_ranks": [int(r) for r in resolved_ranks],
+            "allow_diag_over_cap": bool(allow_diag_over_cap),
+            "adr0027_compliant": bool(param_accounting["adr0027_compliant"]),
             "split_layer": int(split_layer),
             "n_experts": int(n_experts),
             "max_experts": int(max_experts),
@@ -3476,6 +3769,8 @@ def run_cl_eval(args) -> dict[str, Any]:
             "resolved_sim_threshold": float(resolved_sim_threshold),
             "centered_l6_proto": bool(centered_l6),
             "freeze_locked_slots": bool(freeze_locked_slots),
+            "reserve_replay_slot": reserved_replay_slot,
+            "exclude_replay_slots_from_freeze": bool(exclude_replay_slots_from_freeze),
             "locked_pretrain_slots": sorted(int(v) for v in locked_slots),
             "frozen_slots_final": sorted(
                 int(v) for v in (frozen_slots if freeze_locked_slots else locked_slots)
@@ -3530,6 +3825,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--split-layer", type=int, default=6)
     p.add_argument("--k-pre", type=int, default=4)
     p.add_argument("--rank", type=int, default=16)
+    p.add_argument(
+        "--expert-ranks", default=None,
+        help=(
+            "optional comma-separated per-expert LoRA ranks for heterogeneous "
+            "arms (e.g. '16,32,16,16'); length must match allocated n_experts"
+        ),
+    )
+    p.add_argument(
+        "--allow-diag-over-cap", action="store_true", default=False,
+        help=(
+            "allow resident/allocated adapter params above the ADR-0027 15%% "
+            "cap for explicit diagnostic ceilings (e.g. r=64 or 8-slot L6)"
+        ),
+    )
     p.add_argument("--alpha", type=float, default=32.0)
     p.add_argument("--cosine-scale", type=float, default=16.0)
     p.add_argument("--aux-loss-free", action="store_true", default=True)
@@ -3558,6 +3867,32 @@ def build_parser() -> argparse.ArgumentParser:
             "after each CL stage finishes, freeze LoRA weights and AdamW state "
             "for that stage's dominant task slot (plus any pretrain locked slots) "
             "so leaked docs in later stages are read-only inference"
+        ),
+    )
+    p.add_argument(
+        "--reserve-replay-slot",
+        action="store_true",
+        help=(
+            "reserve an unfrozen generalist/replay slot for fw_replay and synth "
+            "so task routing/claims cannot steal it and stage-end freezing never "
+            "locks it (prevents s2 and rev_s0 collisions)"
+        ),
+    )
+    p.add_argument(
+        "--replay-slot",
+        type=int,
+        default=None,
+        help=(
+            "slot index reserved when --reserve-replay-slot is set "
+            "(default: 1 for B2_PROTO, k_pre for B2_COSINE_PROTO)"
+        ),
+    )
+    p.add_argument(
+        "--exclude-replay-slots-from-freeze",
+        action="store_true",
+        help=(
+            "defense-in-depth: exclude dominant fw_replay/synth slots from "
+            "dominant_task_slot_at_stage_end freezing"
         ),
     )
     p.add_argument("--centroid-windows-per-file", type=int, default=256)
