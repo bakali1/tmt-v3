@@ -479,7 +479,27 @@ def test_overlap_guard_catches_interval_and_partial_byte_overlap():
     with pytest.raises(OverlapError, match="partial byte overlap"):
         evaluate_ce(model, [CESlice("d", a), CESlice("d", b), CESlice("d", c)])
 
-    # 3) Legacy mode allows those overlapping slices (for historical repro)
+    # 3) Negative start offset rejected; shared 128B header across distinct domains allowed
+    with pytest.raises(OverlapError, match="negative start"):
+        evaluate_ce(model, [
+            CESlice("d", raw[0 : SLICE + 1], start=-1, end=SLICE, source_id="d"),
+            CESlice("d", raw[SLICE + 1 : 2 * (SLICE + 1)], start=SLICE + 1, end=2 * (SLICE + 1), source_id="d"),
+            CESlice("d", raw[2 * (SLICE + 1) : 3 * (SLICE + 1)], start=2 * (SLICE + 1), end=3 * (SLICE + 1), source_id="d"),
+        ])
+    header = draw(rng, [0.25] * 4, 160)
+    body_a = draw(rng, [0.25] * 4, SLICE + 1 - len(header))
+    body_b = draw(rng, [0.25] * 4, SLICE + 1 - len(header))
+    r_cross = evaluate_ce(model, [
+        CESlice("dom_a", header + body_a),
+        CESlice("dom_a", draw(rng, [0.25] * 4, SLICE + 1)),
+        CESlice("dom_a", draw(rng, [0.25] * 4, SLICE + 1)),
+        CESlice("dom_b", header + body_b),
+        CESlice("dom_b", draw(rng, [0.25] * 4, SLICE + 1)),
+        CESlice("dom_b", draw(rng, [0.25] * 4, SLICE + 1)),
+    ])
+    assert r_cross.slice_mode == "disjoint"
+
+    # 4) Legacy mode allows those overlapping slices (for historical repro)
     r_leg = evaluate_ce(
         model, [CESlice("d", a), CESlice("d", b), CESlice("d", c)],
         slice_mode="legacy_overlap",

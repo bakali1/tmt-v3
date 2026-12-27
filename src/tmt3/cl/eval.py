@@ -217,6 +217,7 @@ def evaluate_ce_sets(
     n_slices: int = DEFAULT_N_SLICES,
     slice_bytes: int = DEFAULT_SLICE_BYTES,
     max_eval_bytes: int | None = DEFAULT_MAX_EVAL_BYTES,
+    slice_mode: str = ce_ruler.DEFAULT_SLICE_MODE,
 ) -> dict[str, Any]:
     """Score bounded held-out domain blobs through ``tmt3.eval.ce_ruler``.
 
@@ -224,21 +225,21 @@ def evaluate_ce_sets(
     ``ngram_train`` is the bounded deterministic sample for the order-8
     baseline only.
     """
+    mode = ce_ruler._validate_slice_mode(slice_mode)
     bounded: dict[str, bytes] = {}
     bounds: dict[str, dict[str, int]] = {}
     for domain, raw in slices.items():
         raw = bytes(raw)
         blob = bounded_blob(raw, max_eval_bytes)
-        # The CE ruler cuts n_slices windows of (slice_bytes + 1) bytes with
-        # stride (len - slice_bytes) // n_slices.  Require stride >= window
-        # length so the scored slices are genuinely disjoint (honest SE):
-        # len >= n_slices * (slice_bytes + 1) + slice_bytes (80,003 B for the
-        # default 3 x 20,000 B plan).
-        need = n_slices * (slice_bytes + 1) + slice_bytes
+        need = (
+            ce_ruler.min_disjoint_bytes(n_slices, slice_bytes)
+            if mode == ce_ruler.SLICE_MODE_DISJOINT
+            else slice_bytes + 2
+        )
         if len(blob) < need:
             raise ValueError(
                 f"domain {domain!r}: bounded blob has {len(blob)} bytes; "
-                f"the CE ruler needs >= {need} for {n_slices} disjoint slices "
+                f"the CE ruler needs >= {need} for {n_slices} {mode} slices "
                 f"of {slice_bytes} scored bytes"
             )
         bounded[str(domain)] = blob
@@ -256,6 +257,7 @@ def evaluate_ce_sets(
         ngram_train=ngram_train,
         n_slices=n_slices,
         slice_bytes=slice_bytes,
+        slice_mode=mode,
     )
     per_domain_bpb = {d: bpb_from_nats(v) for d, v in result.per_domain.items()}
     per_domain_se_bpb = {

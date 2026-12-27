@@ -1163,21 +1163,29 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
             payload["phase35_data_identity"] = _phase35_data_identity(Path(args.data_dir))
     if bool(getattr(args, "freeze_locked_slots", False)):
         payload["freeze_locked_slots"] = True
-        payload["freeze_locked_slots_policy"] = "dominant_task_slot_at_stage_end"
+        payload["freeze_locked_slots_policy"] = (
+            "dominant_task_slot_excluding_replay"
+            if (
+                bool(getattr(args, "exclude_replay_slots_from_freeze", False))
+                or bool(getattr(args, "reserve_replay_slot", False))
+            )
+            else "dominant_task_slot_at_stage_end"
+        )
     if bool(getattr(args, "order_free_joint", False)):
         payload["order_free_joint"] = True
         payload["order_free_joint_perm_seed"] = int(args.seed) + 100003
-    parsed_ranks = _parse_expert_ranks(getattr(args, "expert_ranks", None))
-    if parsed_ranks is not None:
-        payload["expert_ranks"] = list(parsed_ranks)
-    if bool(getattr(args, "allow_diag_over_cap", False)):
-        payload["allow_diag_over_cap"] = True
-    if bool(getattr(args, "exclude_replay_slots_from_freeze", False)):
-        payload["exclude_replay_slots_from_freeze"] = True
-    if bool(getattr(args, "reserve_replay_slot", False)):
-        payload["reserve_replay_slot"] = True
-        if getattr(args, "replay_slot", None) is not None:
-            payload["replay_slot"] = int(args.replay_slot)
+    if str(mode).startswith("cl_eval"):
+        parsed_ranks = _parse_expert_ranks(getattr(args, "expert_ranks", None))
+        if parsed_ranks is not None:
+            payload["expert_ranks"] = list(parsed_ranks)
+        if bool(getattr(args, "allow_diag_over_cap", False)):
+            payload["allow_diag_over_cap"] = True
+        if bool(getattr(args, "exclude_replay_slots_from_freeze", False)):
+            payload["exclude_replay_slots_from_freeze"] = True
+        if bool(getattr(args, "reserve_replay_slot", False)):
+            payload["reserve_replay_slot"] = True
+            if getattr(args, "replay_slot", None) is not None:
+                payload["replay_slot"] = int(args.replay_slot)
     return payload
 
 
@@ -1706,7 +1714,12 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
                         slice_list = ce_ruler._split_slices(
                             bounded, n_slices, slice_bytes
                         )
-                    except ValueError:
+                    except ValueError as exc:
+                        print(
+                            f"[unpinned_eval] warning: domain {domain!r} ({len(bounded)} B) "
+                            f"fell back to single-slice eval ({exc})",
+                            flush=True,
+                        )
                         slice_list = [bounded] if bounded else []
                 elif isinstance(value, Sequence) and not isinstance(value, str):
                     slice_list = []
@@ -2253,6 +2266,14 @@ def run_upcycle_or_cpt(args) -> dict[str, Any]:
         raise ValueError("--centered-l6-proto requires --mode cl_eval --cl-arm B2_PROTO")
     if bool(getattr(args, "freeze_locked_slots", False)):
         raise ValueError("--freeze-locked-slots requires --mode cl_eval with a proto router arm")
+    if getattr(args, "expert_ranks", None) is not None:
+        raise ValueError("--expert-ranks requires --mode cl_eval")
+    if bool(getattr(args, "allow_diag_over_cap", False)):
+        raise ValueError("--allow-diag-over-cap requires --mode cl_eval")
+    if bool(getattr(args, "reserve_replay_slot", False)) or getattr(args, "replay_slot", None) is not None:
+        raise ValueError("--reserve-replay-slot/--replay-slot require --mode cl_eval")
+    if bool(getattr(args, "exclude_replay_slots_from_freeze", False)):
+        raise ValueError("--exclude-replay-slots-from-freeze requires --mode cl_eval")
     t_start = time.perf_counter()
     device = _resolve_device(args.device)
     is_upcycle = args.mode == "upcycle"
@@ -2780,6 +2801,11 @@ def run_cl_eval(args) -> dict[str, Any]:
         if not (0 <= reserved_replay_slot < n_experts):
             raise ValueError(
                 f"--replay-slot {reserved_replay_slot} out of range for n_experts={n_experts}"
+            )
+        if cl_arm == "B2_COSINE_PROTO" and reserved_replay_slot < int(pkg_meta["k_pre"]):
+            raise ValueError(
+                f"--replay-slot {reserved_replay_slot} collides with locked "
+                f"pretrain slots 0..{int(pkg_meta['k_pre']) - 1} in B2_COSINE_PROTO"
             )
         proto_kwargs["reserve_replay_slot"] = reserved_replay_slot
         proto_kwargs["replay_sources"] = ("fw_replay", "synth")
@@ -3711,6 +3737,9 @@ def run_cl_eval(args) -> dict[str, Any]:
             "order_free_joint": bool(order_free_joint),
             "rank": int(args.rank),
             "alpha": float(args.alpha),
+            "expert_ranks": [int(r) for r in resolved_ranks],
+            "allow_diag_over_cap": bool(allow_diag_over_cap),
+            "adr0027_compliant": bool(param_accounting["adr0027_compliant"]),
             "split_layer": int(split_layer),
             "n_experts": int(n_experts),
             "max_experts": int(max_experts),
@@ -3719,6 +3748,8 @@ def run_cl_eval(args) -> dict[str, Any]:
             "resolved_sim_threshold": float(resolved_sim_threshold),
             "centered_l6_proto": bool(centered_l6),
             "freeze_locked_slots": bool(freeze_locked_slots),
+            "reserve_replay_slot": reserved_replay_slot,
+            "exclude_replay_slots_from_freeze": bool(exclude_replay_slots_from_freeze),
             "locked_pretrain_slots": sorted(int(v) for v in locked_slots),
             "frozen_slots_final": sorted(
                 int(v) for v in (frozen_slots if freeze_locked_slots else locked_slots)

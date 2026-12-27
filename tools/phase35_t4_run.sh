@@ -103,7 +103,7 @@ echo "[p35] 3a. core_v2 B0 start $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   --seed "$SEED" \
   2>&1 | tee "$LOG_ROOT/core_v2_B0.log"
 
-# 3b. CL on Core-v2: B2_COSINE_PROTO (locked pretrain 0..3 + free CL 4..7)
+# 3b. CL on Core-v2: B2_COSINE_PROTO (locked pretrain 0..3 + free CL 4..7; 8x r16 L6 = 16.93% > 15% ADR-0027 diagnostic cap)
 echo "[p35] 3b. core_v2 B2_COSINE_PROTO start $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 "$PYTHON" "$REPO/tools/run_phase35_upcycle.py" \
   --mode cl_eval --cl-arm B2_COSINE_PROTO \
@@ -112,7 +112,7 @@ echo "[p35] 3b. core_v2 B2_COSINE_PROTO start $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   --cl-data-dir "$CL_DATA" --eval-dir "$EVAL_DIR" --eval-shift-dir "$EVAL_SHIFT_DIR" \
   --out-dir "$OUT_ROOT" --out "$OUT_ROOT/core_v2_B2_COSINE_PROTO.json" \
   --split-layer "$SPLIT_LAYER" --sim-threshold "$SIM_THRESHOLD" --auto-sim-threshold \
-  --freeze-locked-slots \
+  --freeze-locked-slots --allow-diag-over-cap \
   --batch-size 8 --grad-accum 1 --steps-per-task "$STEPS_PER_TASK" \
   --max-eval-bytes 120000 \
   --device cuda --precision fp16-amp --compile \

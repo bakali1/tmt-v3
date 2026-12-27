@@ -559,6 +559,10 @@ def _overlap_guard(
             has_span = s.start is not None and s.end is not None
             if has_span:
                 start, end = int(s.start), int(s.end)
+                if start < 0:
+                    raise OverlapError(
+                        f"slice {s.domain!r} has negative start offset {start}"
+                    )
                 if end <= start:
                     raise OverlapError(
                         f"slice {s.domain!r} has invalid span [{start}, {end})"
@@ -583,14 +587,22 @@ def _overlap_guard(
                         f"(source={source_id!r}): [{prev[0]}, {prev[1]}) and "
                         f"[{cur[0]}, {cur[1]}) overlap by {overlap} bytes"
                     )
-        # For slices without declared (start, end) offsets, also catch
-        # partial raw-byte overlap (prefix/suffix/interior anchors).
+        # For offset-less slices within the same domain (or sharing a
+        # non-None source_id), catch partial raw-byte overlap (prefix/suffix/
+        # interior anchors) without false-positiving on shared boilerplate
+        # across distinct domains.
         for idx in range(len(raw_entries)):
             sa, da = raw_entries[idx]
             sa_has_span = sa.start is not None and sa.end is not None
             for jdx in range(idx + 1, len(raw_entries)):
                 sb, db = raw_entries[jdx]
                 sb_has_span = sb.start is not None and sb.end is not None
+                same_source = (
+                    sa.domain == sb.domain
+                    or (sa.source_id is not None and sa.source_id == sb.source_id)
+                )
+                if not same_source:
+                    continue
                 if (
                     sa_has_span
                     and sb_has_span

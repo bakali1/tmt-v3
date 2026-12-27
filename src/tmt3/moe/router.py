@@ -498,10 +498,16 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                     if free is not None:
                         slot = free
                     else:
-                        # All non-reserved slots unavailable; fall back to slot 0
-                        # (or first active non-reserved slot if possible).
                         alt = task_mask.nonzero()
-                        slot = int(alt[0].item()) if int(alt.numel()) else 0
+                        if int(alt.numel()) == 0:
+                            if rslot is not None and update:
+                                raise ValueError(
+                                    f"no active non-reserved slot available "
+                                    f"(reserve_replay_slot={rslot})"
+                                )
+                            slot = 0
+                        else:
+                            slot = int(alt[0].item())
                     out.append(slot)
                     if update and free is not None:
                         self._claim_slot(
@@ -655,6 +661,7 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                 if self.config.reserve_replay_slot is None
                 else int(self.config.reserve_replay_slot)
             ),
+            "replay_sources": list(self.config.replay_sources),
             "active_slots": int(self.active_mask.sum().item()),
             "filled_slots": int(occupied.sum().item()),
             "proto_mean_norm": float(self.proto_mean.norm().item()),

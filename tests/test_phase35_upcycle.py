@@ -1049,18 +1049,24 @@ def test_non_freeze_step1_locked_slots_bit_exact_and_t4_script_default():
     for k in snap_0:
         assert torch.equal(snap_0[k], after_0[k]), f"locked slot 0 drifted on {k}"
     assert any(not torch.equal(snap_1[k], after_1[k]) for k in snap_1), "unlocked slot 1 must update"
+    saw_nonzero_unlocked_moment = False
     for name, p in stack.named_parameters():
         if name.startswith("blocks."):
             st = opt.state[p]
             zeros = torch.zeros_like(st["exp_avg"][0])
             assert torch.equal(st["exp_avg"][0], zeros), f"step-1 exp_avg leaked on {name}"
             assert torch.equal(st["exp_avg_sq"][0], zeros), f"step-1 exp_avg_sq leaked on {name}"
-            assert float(st["exp_avg"][1].abs().max().item()) > 0.0
+            # LoRA B is zero-initialized, so step-1 grad_A == 0 while grad_B != 0.
+            if "_B" in name:
+                assert float(st["exp_avg"][1].abs().max().item()) > 0.0
+                saw_nonzero_unlocked_moment = True
+    assert saw_nonzero_unlocked_moment
 
-    # Verify default T4 launcher passes --freeze-locked-slots to B2_COSINE_PROTO.
+    # Verify default T4 launcher passes --freeze-locked-slots and --allow-diag-over-cap to B2_COSINE_PROTO.
     script = (REPO_ROOT / "tools" / "phase35_t4_run.sh").read_text(encoding="utf-8")
     b2_block = script.split("core_v2 B2_COSINE_PROTO")[1].split("core_v1_cpt B0")[0]
     assert "--freeze-locked-slots" in b2_block
+    assert "--allow-diag-over-cap" in b2_block
 
 
 @requires_torch
@@ -1183,3 +1189,12 @@ def test_reserve_replay_slot_cli_end_to_end_and_prereg(tmp_path: Path):
         assert skipped["synth"]["docs_by_slot"][1] == 0
         assert stage["router"]["source_routing"]["task"][1] == 0
         assert 1 not in stage["router"]["proto"]["locked_slots"]
+        assert stage["router"]["proto"]["replay_sources"] == ["fw_replay", "synth"]
+    assert res["prereg"]["freeze_locked_slots_policy"] == "dominant_task_slot_excluding_replay"
+
+    # upcycle/cpt reject cl_eval-only flags cleanly
+    for bad_flag in (["--expert-ranks", "4,4,4,4"], ["--reserve-replay-slot"], ["--allow-diag-over-cap"], ["--exclude-replay-slots-from-freeze"]):
+        with pytest.raises(ValueError, match="cl_eval"):
+            p35.run_upcycle_or_cpt(p35.build_parser().parse_args([
+                "--mode", "upcycle", "--tiny-model", *bad_flag,
+            ]))
