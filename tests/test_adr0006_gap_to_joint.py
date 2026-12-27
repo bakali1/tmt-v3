@@ -1301,6 +1301,18 @@ def test_tiny_joint_and_order_free_end_to_end_artifact_and_bundle(tmp_path: Path
 def test_tiny_proto_cl_eval_logs_both_file_majority_and_unpinned_per_query(tmp_path: Path):
     up_dir = _make_fake_upcycle_dir(tmp_path)
     cl_dir, ev_dir, ev_s_dir = _make_fake_cl_dirs(tmp_path)
+    # Ensure each task's held-out eval split (last 2 of 20 docs) exceeds
+    # ce_ruler.min_disjoint_bytes(3, 20_000) == 80_003 bytes so #22's short-blob
+    # guard measures T1/T2/T3 without weakening the guard itself.
+    for task in ("t1", "t2", "t3"):
+        task_path = cl_dir / f"{task}.txt"
+        raw_docs = task_path.read_text(encoding="utf-8").split("\n\n")
+        assert len(raw_docs) == 20
+        pad_unit = f" {task}_eval_pad"
+        pad_len = (41_000 // len(pad_unit)) + 1
+        raw_docs[-2] = f"{raw_docs[-2]}{pad_unit * pad_len}_a"
+        raw_docs[-1] = f"{raw_docs[-1]}{pad_unit * pad_len}_b"
+        task_path.write_text("\n\n".join(raw_docs), encoding="utf-8")
     parser = p35.build_parser()
     out_dir = tmp_path / "out_proto_dual"
     res = p35.run_cl_eval(
