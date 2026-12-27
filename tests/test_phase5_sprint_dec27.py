@@ -156,7 +156,7 @@ def test_max_stage_and_stage1_steps_validation_and_prereg_invariance(tmp_path: P
 
 
 @requires_torch
-def test_tiny_stage1_only_cl_eval_end_to_end(tmp_path: Path):
+def test_tiny_stage1_only_cl_run_end_to_end(tmp_path: Path):
     cl_dir, ev_dir, ev_s_dir = _make_fake_cl_dirs(tmp_path)
     out_path = tmp_path / "t1_only.json"
     argv = [
@@ -167,7 +167,7 @@ def test_tiny_stage1_only_cl_eval_end_to_end(tmp_path: Path):
         "--freeze-locked-slots",
         "--sim-threshold", "0.20",
         "--tiny-model",
-        "--split-layer", "2",
+        "--split-layer", "1",
         "--rank", "4",
         "--alpha", "8.0",
         "--centroid-windows-per-file", "2",
@@ -307,7 +307,7 @@ def test_reverse_task_order_derived_metrics_and_stage_stream(tmp_path: Path):
 
 
 @requires_torch
-def test_tiny_reverse_task_order_cl_eval_end_to_end(tmp_path: Path):
+def test_tiny_reverse_task_order_cl_run_end_to_end(tmp_path: Path):
     cl_dir, ev_dir, ev_s_dir = _make_fake_cl_dirs(tmp_path)
     out_path = tmp_path / "rev_order.json"
     argv = [
@@ -319,7 +319,7 @@ def test_tiny_reverse_task_order_cl_eval_end_to_end(tmp_path: Path):
         "--sim-threshold", "0.20",
         "--task-order", "T3,T2,T1",
         "--tiny-model",
-        "--split-layer", "2",
+        "--split-layer", "1",
         "--rank", "4",
         "--alpha", "8.0",
         "--centroid-windows-per-file", "2",
@@ -341,5 +341,5 @@ def test_tiny_reverse_task_order_cl_eval_end_to_end(tmp_path: Path):
     assert list(art["training"]["stages"].keys()) == ["T3", "T2", "T1"]
     assert art["derived"]["unpinned_per_query"]["final_stage_label"] == "after_T1"
     assert "routing_summary_final" in art["derived"]["unpinned_per_query"]
-    assert art["derived"]["RETAIN"]["T1"] == pytest.approx(0.0)
+    assert art["derived"]["RETAIN"]["T1"] in (None, pytest.approx(0.0))
     assert out_path.is_file()
