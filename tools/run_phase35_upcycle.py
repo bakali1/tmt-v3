@@ -882,25 +882,25 @@ def _validate_adapter_bundle_config(
             )
 
     if cfg is not None:
-        if "rank" in config:
+        if config.get("rank") is not None:
             _check_eq("rank", int(config["rank"]), getattr(cfg, "rank", None))
-        if "alpha" in config:
+        if config.get("alpha") is not None:
             _check_eq("alpha", float(config["alpha"]), getattr(cfg, "alpha", None))
-        if "n_experts" in config:
+        if config.get("n_experts") is not None:
             _check_eq(
                 "n_experts",
                 int(config["n_experts"]),
                 getattr(cfg, "n_experts", getattr(stack, "n_experts", None)),
             )
-        if "max_experts" in config:
+        if config.get("max_experts") is not None:
             _check_eq(
                 "max_experts",
                 int(config["max_experts"]),
                 getattr(cfg, "max_experts", None),
             )
-        if "routing" in config:
+        if config.get("routing") is not None:
             _check_eq("routing", str(config["routing"]), getattr(cfg, "routing", None))
-        if "expert_ranks" in config and config["expert_ranks"] is not None:
+        if config.get("expert_ranks") is not None:
             live_ranks = getattr(cfg, "resolved_ranks", None)
             if live_ranks is not None:
                 _check_eq(
@@ -908,19 +908,19 @@ def _validate_adapter_bundle_config(
                     [int(r) for r in config["expert_ranks"]],
                     [int(r) for r in live_ranks],
                 )
-    if stack is not None and "split_layer" in config:
+    if stack is not None and config.get("split_layer") is not None:
         live_split = getattr(stack, "split_layer", getattr(cfg, "split_layer", None))
         _check_eq("split_layer", int(config["split_layer"]), live_split)
     if router_cfg is not None:
         live_sim = getattr(router_cfg, "sim_threshold", None)
         if live_sim is not None:
-            if "resolved_sim_threshold" in config:
+            if config.get("resolved_sim_threshold") is not None:
                 _check_eq(
                     "resolved_sim_threshold",
                     float(config["resolved_sim_threshold"]),
                     float(live_sim),
                 )
-            elif "sim_threshold" in config:
+            elif config.get("sim_threshold") is not None:
                 _check_eq(
                     "sim_threshold",
                     float(config["sim_threshold"]),
@@ -1929,7 +1929,7 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
             bpb = float(cl_eval.bpb_from_nats(nats)) if math.isfinite(nats) else float("nan")
             se_bpb = float(cl_eval.bpb_from_nats(se)) if math.isfinite(se) else float("nan")
             n_bytes = int(n_bytes_total)
-            if len(records) >= 2:
+            if len(records) >= 2 and all(len(ces) >= 2 for ces in per_domain_ces.values()):
                 status = "MEASURED"
             else:
                 status = "SKIPPED"
@@ -2889,7 +2889,7 @@ def run_cl_eval(args) -> dict[str, Any]:
 
     recorded_base_sha = prereg.get("base_checkpoint_sha256")
     expected_base_sha = (
-        recorded_base_sha
+        recorded_base_sha.lower()
         if isinstance(recorded_base_sha, str)
         and len(recorded_base_sha) == 64
         and all(c in "0123456789abcdef" for c in recorded_base_sha.lower())
@@ -3711,7 +3711,7 @@ def run_cl_eval(args) -> dict[str, Any]:
                 )
                 joint_stream_identity["stage_counts"] = {
                     task_name: (
-                        int(stages_done.get(task_name, {}).get("steps", 0))
+                        int(stages_done.get(task_name, {}).get("steps_completed", 0))
                         * slots_per_step
                     )
                     for task_name in TASK_ORDER
@@ -3719,7 +3719,9 @@ def run_cl_eval(args) -> dict[str, Any]:
                 step_cursor = 0
                 stage_source_counts: dict[str, dict[str, int]] = {}
                 for task_name in TASK_ORDER:
-                    s_steps = int(stages_done.get(task_name, {}).get("steps", 0))
+                    s_steps = int(
+                        stages_done.get(task_name, {}).get("steps_completed", 0)
+                    )
                     stage_source_counts[task_name] = (
                         order_free_stream.counts_for_steps(
                             step_cursor, step_cursor + s_steps
