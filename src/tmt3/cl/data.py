@@ -35,6 +35,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from tmt3.eval import ce_ruler
+
 TASK_NAMES = ("T1", "T2", "T3")
 TASK_FILES = {"T1": "t1.txt", "T2": "t2.txt", "T3": "t3.txt"}
 REQUIRED_FILES = (
@@ -420,15 +422,22 @@ def load_corpus(data_dir: str | Path, *, verify_disjoint: bool = True) -> Phase4
     return corpus
 
 
-def _scored_eval_slices(eval_blob: bytes, limit: int = 120_000) -> list[bytes]:
-    """The 3 x 20,001 B interleaved slices the CE ruler will score."""
+def _scored_eval_slices(
+    eval_blob: bytes,
+    limit: int = 120_000,
+    *,
+    slice_mode: str = ce_ruler.DEFAULT_SLICE_MODE,
+) -> list[bytes]:
+    """The 3 x 20,001 B windows the CE ruler will score."""
     raw = eval_blob[: int(limit)]
-    if len(raw) < 20_001:
+    if len(raw) < ce_ruler.MIN_SLICE_BYTES + 1:
         return [raw] if raw else []
-    stride = (len(raw) - 20_000) // 3
-    if stride < 1:
-        stride = 1
-    return [raw[offset : offset + 20_001] for offset in (0, stride, 2 * stride)]
+    return ce_ruler._split_slices(
+        raw,
+        ce_ruler.DEFAULT_SLICES,
+        ce_ruler.DEFAULT_SLICE_BYTES,
+        slice_mode=slice_mode,
+    )
 
 
 def assert_split_disjoint(corpus: Phase4aCorpus) -> None:

@@ -112,6 +112,7 @@ echo "[p35] 3b. core_v2 B2_COSINE_PROTO start $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   --cl-data-dir "$CL_DATA" --eval-dir "$EVAL_DIR" --eval-shift-dir "$EVAL_SHIFT_DIR" \
   --out-dir "$OUT_ROOT" --out "$OUT_ROOT/core_v2_B2_COSINE_PROTO.json" \
   --split-layer "$SPLIT_LAYER" --sim-threshold "$SIM_THRESHOLD" --auto-sim-threshold \
+  --freeze-locked-slots \
   --batch-size 8 --grad-accum 1 --steps-per-task "$STEPS_PER_TASK" \
   --max-eval-bytes 120000 \
   --device cuda --precision fp16-amp --compile \

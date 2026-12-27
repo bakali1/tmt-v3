@@ -1317,6 +1317,7 @@ def test_tiny_proto_cl_eval_logs_both_file_majority_and_unpinned_per_query(tmp_p
                 "--batch-size", "2", "--grad-accum", "1",
                 "--steps-per-task", "1", "--max-steps", "1",
                 "--max-eval-bytes", "80100",
+                "--allow-diag-over-cap",
                 "--device", "cpu", "--precision", "fp32", "--tiny-model",
             ]
         )
