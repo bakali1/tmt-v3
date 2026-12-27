@@ -52,13 +52,25 @@ def _extract_pooled_layer(model, ids, layer: int):
 
 def _sample_windows(data: bytes, n_windows: int, seq_len: int, seed: int) -> np.ndarray:
     arr = np.frombuffer(data, dtype=np.uint8)
+    n_windows = int(n_windows)
+    seq_len = int(seq_len)
+    if n_windows < 1:
+        raise ValueError(f"n_windows must be >= 1, got {n_windows}")
+    if seq_len < 1:
+        raise ValueError(f"seq_len must be >= 1, got {seq_len}")
     if arr.size < seq_len:
         raise ValueError(f"topic file too small ({arr.size} B < seq_len={seq_len})")
+    n_possible = arr.size // seq_len
+    if n_possible < n_windows:
+        raise ValueError(
+            f"topic file too small for {n_windows} non-overlapping windows of "
+            f"seq_len={seq_len} (need >= {n_windows * seq_len} B, got {arr.size} B)"
+        )
     rng = np.random.default_rng(seed)
-    max_start = arr.size - seq_len
-    if max_start <= 0:
-        return np.repeat(arr[None, :seq_len], n_windows, axis=0)
-    starts = rng.integers(0, max_start + 1, size=n_windows)
+    # Sample disjoint block indices without replacement and keep them sorted
+    # so split-half evaluation partitions strictly separated byte spans.
+    block_indices = np.sort(rng.choice(n_possible, size=n_windows, replace=False))
+    starts = block_indices * seq_len
     return np.stack([arr[s : s + seq_len] for s in starts], axis=0)
 
 

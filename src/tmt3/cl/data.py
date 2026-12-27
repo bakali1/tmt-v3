@@ -657,9 +657,14 @@ class StageStream:
         return windows[:, : self.seq_len], windows[:, 1:]
 
     def counts_for_steps(self, step_start: int = 0, step_stop: int | None = None) -> dict[str, int]:
+        start = int(step_start)
         stop = self.steps if step_stop is None else int(step_stop)
+        if start < 0 or start > self.steps or stop < start or stop > self.steps:
+            raise IndexError(
+                f"step range [{start}, {stop}) outside [0, {self.steps})"
+            )
         slots_per_step = self.batch_size * self.grad_accum
-        lo = int(step_start) * slots_per_step
+        lo = start * slots_per_step
         hi = stop * slots_per_step
         sub = self.choices[lo:hi]
         counts = Counter(int(c) for c in sub)
@@ -842,8 +847,13 @@ class OrderFreeJointStream:
         }
 
     def counts_for_steps(self, step_start: int = 0, step_stop: int | None = None) -> dict[str, int]:
+        start = int(step_start)
         stop = self.total_steps if step_stop is None else int(step_stop)
-        lo = int(step_start) * self.slots_per_step
+        if start < 0 or start > self.total_steps or stop < start or stop > self.total_steps:
+            raise IndexError(
+                f"step range [{start}, {stop}) outside [0, {self.total_steps})"
+            )
+        lo = start * self.slots_per_step
         hi = stop * self.slots_per_step
         sub = self._choices[lo:hi]
         counts = Counter(int(c) for c in sub)
