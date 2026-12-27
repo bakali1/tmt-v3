@@ -41,3 +41,10 @@ The expert count is budget-derived, not chosen. Any change to rank, target set o
 
 `tests/test_config.py::test_expert_parameter_checksum_and_cap` (exact arithmetic);
 no trained expert exists yet.
+
+## Amendment Note (2026-12-27, ADR-0006 Gap-to-Joint)
+
+The original draft geometry above (`down_proj` × 12 + window `o_proj` × 3, `r=16`) yields **430,080 params/expert**. Subsequent implemented geometries use all 7 linear targets (`q, k, v, o, gate, up, down`) at `r=16`, `174,080 params/layer`:
+
+- **Full-depth (12 layers, `src/tmt3/moe/arms.py:65` `A3_ADAPTER_PARAMS`):** `12 × 174,080` = **2,088,960 params/expert** (used in Phase 4b `B0`/`B2`/`B3`; `B1_R64_PARAMS = 8,355,840`).
+- **Split-L6 (upper 6 layers, `split_layer=6`, Phase 3.5 & ADR-0006):** `6 × 174,080` = **1,044,480 params/expert** (`CL_frozen`: `4 × 1,044,480 = 4,177,920`, `8.46%` of `49,362,560` core; `joint_4x`: `4,177,920`, `8.46%`; `joint_1x`: `1,044,480`, `2.12%` — all within the 15% cap).

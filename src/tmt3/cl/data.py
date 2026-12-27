@@ -657,10 +657,216 @@ class StageStream:
         return {name: int(counts.get(idx, 0)) for idx, name in enumerate(SOURCE_ORDER)}
 
 
+class OrderFreeJointStream:
+    """Order-free joint ``T1``/``T2``/``T3`` training stream.
+
+    Builds the three standard sequential :class:`StageStream` plans (one per
+    task, each ``steps_per_task`` optimizer steps with the same batch / grad
+    accumulation / sequence geometry, replay ``0.25``, prior replay ``0.0`` and
+    synthetic mix) and then deterministically permutes the union of all
+    ``3 * steps_per_task * batch_size * grad_accum`` slots with
+    ``np.random.default_rng(seed + 100003).permutation(total_slots)``.
+
+    Every stage's per-slot source and byte offset are still produced by that
+    stage's own :class:`StageStream`, so the total source counts, task mix,
+    scored/trained byte windows, token budget and step budget are bit-exact
+    identical to the sequential three-stage stream -- only the order of slots
+    across stages is interleaved.
+    """
+
+    def __init__(
+        self,
+        corpus: Phase4aCorpus,
+        *,
+        steps_per_task: int,
+        batch_size: int,
+        grad_accum: int,
+        seq_len: int,
+        seed: int,
+        replay_ratio: float = 0.25,
+        prior_replay_ratio: float = 0.0,
+        synth_ratio: float = SYNTH_TRAIN_MIX,
+    ) -> None:
+        self.steps_per_task = int(steps_per_task)
+        if self.steps_per_task < 0:
+            raise ValueError(f"steps_per_task must be >= 0, got {steps_per_task!r}")
+        self.batch_size = int(batch_size)
+        self.grad_accum = int(grad_accum)
+        self.seq_len = int(seq_len)
+        self.seed = int(seed)
+        self.replay_ratio = float(replay_ratio)
+        self.prior_replay_ratio = float(prior_replay_ratio)
+        self.synth_ratio = float(synth_ratio)
+        self.window_len = self.seq_len + 1
+        self.slots_per_step = self.batch_size * self.grad_accum
+        self.steps = self.steps_per_task * len(TASK_NAMES)
+        self.total_steps = self.steps
+        self.stage_slots = self.steps_per_task * self.slots_per_step
+        self.total_slots = self.stage_slots * len(TASK_NAMES)
+        self.total_tokens = self.total_slots * self.seq_len
+        self.stages: list[StageStream] = [
+            StageStream(
+                corpus,
+                stage_index=stage_index,
+                steps=self.steps_per_task,
+                batch_size=self.batch_size,
+                grad_accum=self.grad_accum,
+                seq_len=self.seq_len,
+                seed=self.seed,
+                replay_ratio=self.replay_ratio,
+                prior_replay_ratio=self.prior_replay_ratio,
+                synth_ratio=self.synth_ratio,
+            )
+            for stage_index in range(len(TASK_NAMES))
+        ]
+        self.perm_seed = self.seed + 100003
+        rng = np.random.default_rng(self.perm_seed)
+        self.perm = rng.permutation(self.total_slots).astype(np.int64, copy=False)
+        # global slot -> (stage index, local slot in that stage's plan)
+        if self.total_slots:
+            denom = max(1, self.stage_slots)
+            self._stage_of = (self.perm // denom).astype(np.int64, copy=False)
+            self._local_of = (self.perm % denom).astype(np.int64, copy=False)
+        else:
+            self._stage_of = np.zeros(0, dtype=np.int64)
+            self._local_of = np.zeros(0, dtype=np.int64)
+        self._choices = np.zeros(self.total_slots, dtype=np.int8)
+        for stage_index, stage in enumerate(self.stages):
+            mask = self._stage_of == stage_index
+            if bool(mask.any()):
+                self._choices[mask] = stage.choices[self._local_of[mask]]
+
+    # -- slot plan ---------------------------------------------------------
+    def _check_slot(self, slot: int) -> int:
+        slot = int(slot)
+        if slot < 0 or slot >= self.total_slots:
+            raise IndexError(f"slot {slot} outside [0, {self.total_slots})")
+        return slot
+
+    def raw_slot(self, slot: int) -> tuple[int, int]:
+        """Return ``(stage_index, local_slot)`` for a global slot."""
+        slot = self._check_slot(slot)
+        return int(self._stage_of[slot]), int(self._local_of[slot])
+
+    def window_for_slot(self, slot: int) -> np.ndarray:
+        """``seq_len + 1`` uint8 bytes for one global slot."""
+        stage_index, local_slot = self.raw_slot(slot)
+        return self.stages[stage_index].window_for_slot(local_slot)
+
+    def choices_for_step(self, step: int) -> np.ndarray:
+        """Source-choice indices for one optimizer step (``slots_per_step``)."""
+        step = int(step)
+        if step < 0 or step >= self.total_steps:
+            raise IndexError(f"step {step} outside this stream's {self.total_steps} steps")
+        base = step * self.slots_per_step
+        return self._choices[base : base + self.slots_per_step].copy()
+
+    def batch_for_step(self, step: int) -> tuple[np.ndarray, np.ndarray]:
+        """``(inputs, targets)`` arrays ``[B*grad_accum, seq_len]`` for ``step``."""
+        step = int(step)
+        if step < 0 or step >= self.total_steps:
+            raise IndexError(f"step {step} outside this stream's {self.total_steps} steps")
+        base = step * self.slots_per_step
+        stop = base + self.slots_per_step
+        if stop > self.total_slots:
+            raise IndexError(
+                f"step {step} needs slots [{base}, {stop}) outside [0, {self.total_slots})"
+            )
+        if self.slots_per_step == 0:
+            empty = np.zeros((0, self.seq_len), dtype=np.uint8)
+            return empty, empty
+        windows = np.stack(
+            [self.window_for_slot(base + offset) for offset in range(self.slots_per_step)],
+            axis=0,
+        )
+        return windows[:, : self.seq_len], windows[:, 1:]
+
+    def slot_metadata(self, slot_lo: int, slot_hi: int | None = None) -> list[dict[str, Any]]:
+        """Metadata records for global slots ``[slot_lo, slot_hi)``."""
+        lo = int(slot_lo)
+        hi = self.total_slots if slot_hi is None else int(slot_hi)
+        if lo < 0 or lo > self.total_slots or hi < lo or hi > self.total_slots:
+            raise IndexError(f"slot range [{lo}, {hi}) outside [0, {self.total_slots})")
+        out: list[dict[str, Any]] = []
+        for slot in range(lo, hi):
+            stage_index = int(self._stage_of[slot])
+            local_slot = int(self._local_of[slot])
+            stage = self.stages[stage_index]
+            choice = int(stage.choices[local_slot])
+            source = SOURCE_ORDER[choice]
+            ordinal = int(stage.ordinals[local_slot])
+            offset = int(stage.offsets[source][ordinal]) if source in stage.offsets else 0
+            out.append(
+                {
+                    "slot": slot,
+                    "original_slot": int(self.perm[slot]),
+                    "stage_index": stage_index,
+                    "stage": TASK_NAMES[stage_index],
+                    "local_slot": local_slot,
+                    "source": source,
+                    "source_index": choice,
+                    "ordinal": ordinal,
+                    "offset": offset,
+                    "window_start": offset,
+                    "window_len": int(stage.window_len),
+                }
+            )
+        return out
+
+    def source_counts(self) -> dict[str, int]:
+        """Total source-slot counts across all stages."""
+        counts = Counter(int(c) for c in self._choices)
+        return {name: int(counts.get(idx, 0)) for idx, name in enumerate(SOURCE_ORDER)}
+
+    def stage_counts(self) -> dict[str, int]:
+        """Total slots assigned to each task stage."""
+        out = {name: 0 for name in TASK_NAMES}
+        for stage_index in range(len(TASK_NAMES)):
+            out[TASK_NAMES[stage_index]] = int((self._stage_of == stage_index).sum())
+        return out
+
+    def stage_source_counts(self) -> dict[str, dict[str, int]]:
+        """Per-stage source-slot counts (identical to sequential stages)."""
+        return {
+            TASK_NAMES[i]: {name: int(stage.source_counts[name]) for name in SOURCE_ORDER}
+            for i, stage in enumerate(self.stages)
+        }
+
+    def counts_for_steps(self, step_start: int = 0, step_stop: int | None = None) -> dict[str, int]:
+        stop = self.total_steps if step_stop is None else int(step_stop)
+        lo = int(step_start) * self.slots_per_step
+        hi = stop * self.slots_per_step
+        sub = self._choices[lo:hi]
+        counts = Counter(int(c) for c in sub)
+        return {name: int(counts.get(idx, 0)) for idx, name in enumerate(SOURCE_ORDER)}
+
+    def identity(self) -> dict[str, Any]:
+        return {
+            "kind": "order_free_joint",
+            "steps_per_task": int(self.steps_per_task),
+            "total_steps": int(self.total_steps),
+            "total_slots": int(self.total_slots),
+            "slots_per_step": int(self.slots_per_step),
+            "total_tokens": int(self.total_tokens),
+            "seq_len": int(self.seq_len),
+            "batch_size": int(self.batch_size),
+            "grad_accum": int(self.grad_accum),
+            "seed": int(self.seed),
+            "perm_seed": int(self.perm_seed),
+            "replay_ratio": float(self.replay_ratio),
+            "prior_replay_ratio": float(self.prior_replay_ratio),
+            "synth_ratio": float(self.synth_ratio),
+            "source_counts": self.source_counts(),
+            "stage_counts": self.stage_counts(),
+            "stage_source_counts": self.stage_source_counts(),
+        }
+
+
 __all__ = [
     "DEFAULT_REPLAY",
     "DomainSplit",
     "MANIFEST_FILE",
+    "OrderFreeJointStream",
     "Phase4aCorpus",
     "REQUIRED_FILES",
     "SOURCE_ORDER",
