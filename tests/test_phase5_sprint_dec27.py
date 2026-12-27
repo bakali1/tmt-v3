@@ -176,7 +176,7 @@ def test_tiny_stage1_only_cl_run_end_to_end(tmp_path: Path):
         "--steps-per-task", "1",
         "--stage1-steps", "2",
         "--max-stage", "1",
-        "--max-eval-bytes", "1024",
+        "--max-eval-bytes", "80100",
         "--device", "cpu",
         "--precision", "fp32",
         "--cl-data-dir", str(cl_dir),
@@ -326,7 +326,7 @@ def test_tiny_reverse_task_order_cl_run_end_to_end(tmp_path: Path):
         "--batch-size", "2",
         "--grad-accum", "1",
         "--steps-per-task", "1",
-        "--max-eval-bytes", "1024",
+        "--max-eval-bytes", "80100",
         "--device", "cpu",
         "--precision", "fp32",
         "--cl-data-dir", str(cl_dir),
@@ -341,5 +341,5 @@ def test_tiny_reverse_task_order_cl_run_end_to_end(tmp_path: Path):
     assert list(art["training"]["stages"].keys()) == ["T3", "T2", "T1"]
     assert art["derived"]["unpinned_per_query"]["final_stage_label"] == "after_T1"
     assert "routing_summary_final" in art["derived"]["unpinned_per_query"]
-    assert art["derived"]["RETAIN"]["T1"] in (None, pytest.approx(0.0))
+    assert art["derived"]["RETAIN"]["T1"] == pytest.approx(0.0)
     assert out_path.is_file()
