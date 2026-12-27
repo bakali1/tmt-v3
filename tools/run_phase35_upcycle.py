@@ -78,6 +78,18 @@ UPCYCLE_TOPICS = ("coding", "chess", "stories", "math", "fw_replay")
 DEFAULT_UPCYCLE_FILES = tuple(f"{t}.txt" for t in UPCYCLE_TOPICS)
 TASK_ORDER = ("T1", "T2", "T3")
 EVAL_POINTS = ("T0", "after_T1", "after_T2", "after_T3")
+
+
+def _parse_task_order(spec: str | None) -> tuple[str, ...]:
+    """Parse ``--task-order`` into an exact permutation of ``TASK_ORDER``."""
+    if spec is None or not str(spec).strip():
+        return TASK_ORDER
+    parts = tuple(p.strip().upper() for p in str(spec).split(",") if p.strip())
+    if len(parts) != len(TASK_ORDER) or set(parts) != set(TASK_ORDER):
+        raise ValueError(
+            f"--task-order must be a permutation of {','.join(TASK_ORDER)}, got {spec!r}"
+        )
+    return parts
 ADR0027_CAP = 0.15
 CORE_V1_PARAMS = 49_362_560
 LN2 = math.log(2.0)
@@ -639,6 +651,10 @@ _ADAPTER_BUNDLE_PROTO_BUFFERS = (
 )
 HF_FORBIDDEN_REPO = "bakali1/tmt3-check-points"
 HF_UPLOAD_PREFIX_ROOT = "adr0006_gap_to_joint/"
+HF_UPLOAD_PREFIX_ROOTS = (
+    "adr0006_gap_to_joint/",
+    "phase5_o1_reserve_het/",
+)
 
 
 def _bundle_file_entry(path: Path) -> dict[str, Any]:
@@ -1111,9 +1127,9 @@ def _validate_hf_upload_target(repo_id: Any, prefix: Any) -> tuple[str, str]:
         )
     if not isinstance(prefix, str) or not prefix:
         raise ValueError("Hugging Face upload requires a non-empty prefix")
-    if not prefix.startswith(HF_UPLOAD_PREFIX_ROOT):
+    if not any(prefix.startswith(root) for root in HF_UPLOAD_PREFIX_ROOTS):
         raise ValueError(
-            f"Hugging Face upload prefix must start with {HF_UPLOAD_PREFIX_ROOT!r}, "
+            f"Hugging Face upload prefix must start with one of {HF_UPLOAD_PREFIX_ROOTS!r}, "
             f"got {prefix!r}"
         )
     segments = prefix.replace("\\", "/").split("/")
@@ -1325,6 +1341,9 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
             payload["reserve_replay_slot"] = True
             if getattr(args, "replay_slot", None) is not None:
                 payload["replay_slot"] = int(args.replay_slot)
+        task_order = _parse_task_order(getattr(args, "task_order", None))
+        if task_order != TASK_ORDER:
+            payload["task_order"] = list(task_order)
     return payload
 
 
@@ -2181,40 +2200,14 @@ def _unpinned_bpb(eval_points: Mapping[str, Any], stage: str, set_name: str):
     return out if math.isfinite(out) else None
 
 
-def _add_unpinned_derived(
-    derived: dict[str, Any], eval_points: Mapping[str, Any]
+def _routing_summary_for_point(
+    eval_points: Mapping[str, Any], label: str
 ) -> dict[str, Any]:
-    """Attach majority-vs-unpinned BWT/pinning deltas and T3 routing summary."""
-    per_task_bwt_unpinned: dict[str, float | None] = {}
-    for task in TASK_ORDER:
-        after_task = _unpinned_bpb(eval_points, f"after_{task}", f"{task}_eval")
-        after_t3 = _unpinned_bpb(eval_points, "after_T3", f"{task}_eval")
-        per_task_bwt_unpinned[task] = (
-            None
-            if after_task is None or after_t3 is None
-            else float(after_t3 - after_task)
-        )
-    vals = [v for v in per_task_bwt_unpinned.values() if v is not None]
-    bwt_unpinned = float(np.mean(vals)) if vals else None
-    bwt_majority = derived.get("BWT")
-    delta_pinning = (
-        None
-        if bwt_unpinned is None or bwt_majority is None
-        else float(bwt_unpinned - float(bwt_majority))
-    )
-    majority_retain = derived.get("RETAIN") or {}
-    per_task_delta_pinning: dict[str, float | None] = {}
-    for task in TASK_ORDER:
-        u = per_task_bwt_unpinned.get(task)
-        m = majority_retain.get(task) if isinstance(majority_retain, Mapping) else None
-        per_task_delta_pinning[task] = (
-            None if u is None or m is None else float(u - float(m))
-        )
-    routing_after_t3: dict[str, Any] = {}
-    t3_point = eval_points.get("after_T3")
-    t3_unpinned = (
-        t3_point.get("unpinned_per_query")
-        if isinstance(t3_point, Mapping)
+    out: dict[str, Any] = {}
+    point = eval_points.get(label)
+    unpinned = (
+        point.get("unpinned_per_query")
+        if isinstance(point, Mapping)
         else None
     )
     for set_name in (
@@ -2227,25 +2220,63 @@ def _add_unpinned_derived(
         "synth_fact_eval",
     ):
         entry = (
-            t3_unpinned.get(set_name)
-            if isinstance(t3_unpinned, Mapping)
+            unpinned.get(set_name)
+            if isinstance(unpinned, Mapping)
             else None
         )
         if isinstance(entry, Mapping):
-            routing_after_t3[set_name] = {
+            out[set_name] = {
                 "routing_accuracy": entry.get("routing_accuracy"),
                 "dominant_slot": entry.get("dominant_slot"),
                 "purity": entry.get("purity"),
                 "slot_confusion": _jsonable(entry.get("slot_confusion")),
             }
         else:
-            routing_after_t3[set_name] = {
+            out[set_name] = {
                 "routing_accuracy": None,
                 "dominant_slot": None,
                 "purity": None,
                 "slot_confusion": None,
             }
-    derived["unpinned_per_query"] = {
+    return out
+
+
+def _add_unpinned_derived(
+    derived: dict[str, Any],
+    eval_points: Mapping[str, Any],
+    *,
+    task_order: tuple[str, ...] = TASK_ORDER,
+) -> dict[str, Any]:
+    """Attach majority-vs-unpinned BWT/pinning deltas and final routing summary."""
+    order = tuple(task_order)
+    final_label = f"after_{order[-1]}"
+    per_task_bwt_unpinned: dict[str, float | None] = {}
+    for task in order:
+        after_task = _unpinned_bpb(eval_points, f"after_{task}", f"{task}_eval")
+        after_final = _unpinned_bpb(eval_points, final_label, f"{task}_eval")
+        per_task_bwt_unpinned[task] = (
+            None
+            if after_task is None or after_final is None
+            else float(after_final - after_task)
+        )
+    vals = [v for v in per_task_bwt_unpinned.values() if v is not None]
+    bwt_unpinned = float(np.mean(vals)) if vals else None
+    bwt_majority = derived.get("BWT")
+    delta_pinning = (
+        None
+        if bwt_unpinned is None or bwt_majority is None
+        else float(bwt_unpinned - float(bwt_majority))
+    )
+    majority_retain = derived.get("RETAIN") or {}
+    per_task_delta_pinning: dict[str, float | None] = {}
+    for task in order:
+        u = per_task_bwt_unpinned.get(task)
+        m = majority_retain.get(task) if isinstance(majority_retain, Mapping) else None
+        per_task_delta_pinning[task] = (
+            None if u is None or m is None else float(u - float(m))
+        )
+    routing_after_t3 = _routing_summary_for_point(eval_points, "after_T3")
+    unpinned_block: dict[str, Any] = {
         "BWT_majority": bwt_majority,
         "BWT_unpinned": bwt_unpinned,
         "delta_pinning": delta_pinning,
@@ -2253,7 +2284,92 @@ def _add_unpinned_derived(
         "per_task_delta_pinning": per_task_delta_pinning,
         "routing_summary_after_T3": routing_after_t3,
     }
+    if order != TASK_ORDER:
+        unpinned_block["final_stage_label"] = final_label
+        unpinned_block["routing_summary_final"] = _routing_summary_for_point(
+            eval_points, final_label
+        )
+    derived["unpinned_per_query"] = unpinned_block
     return derived
+
+
+def _record_ce_v1_legacy(
+    adapter: cl_eval.ArmLogprobs,
+    stack,
+    corpus: cl_data.Phase4aCorpus,
+    p4b_cfg: phase4b.Phase4bConfig,
+    primary_point: Mapping[str, Any],
+    device,
+    *,
+    all_train_bytes: bytes,
+    ngram_sample: bytes,
+) -> dict[str, Any]:
+    """Read-only secondary CE pass using legacy_overlap slicing (v1 ruler)."""
+    torch = pretrain.torch
+    is_proto = bool(getattr(stack.router, "is_proto", False))
+    oracle = p4b_cfg.arm_norm in ("B0", "B0_R64", "B0_ASYM")
+    prev_idx = stack.router._proto_idx if is_proto else None
+    out: dict[str, Any] = {}
+    sets: list[tuple[str, dict[str, bytes]]] = []
+    for set_name, path in (
+        ("probes_eval", p4b_cfg.eval_dir_path),
+        ("probes_eval_shift", p4b_cfg.eval_shift_dir_path),
+    ):
+        if Path(path).exists():
+            sets.append((set_name, phase4a._load_probe_blobs(Path(path), p4b_cfg.max_eval_bytes)))
+    for task in TASK_ORDER:
+        sets.append((f"{task}_eval", {task: corpus.task_eval_bytes(task)}))
+    sets.append(("fw_retain_eval", {"fw_retain_eval": corpus.fw_retain_bytes}))
+    try:
+        for set_name, blobs in sets:
+            entry = primary_point.get(set_name)
+            if not isinstance(entry, Mapping) or entry.get("status") != "MEASURED":
+                out[set_name] = {"status": "SKIPPED", "ce_slice_mode": ce_ruler.SLICE_MODE_LEGACY_OVERLAP}
+                continue
+            routed = entry.get("routed_expert")
+            if is_proto and routed is not None:
+                stack.router._proto_idx = torch.tensor(
+                    [[int(routed)]], dtype=torch.long, device=device
+                )
+            elif oracle and entry.get("routed_label") is not None:
+                stack.set_label_policy(int(entry["routed_label"]))
+            try:
+                res = cl_eval.evaluate_ce_sets(
+                    adapter,
+                    blobs,
+                    train_data=all_train_bytes,
+                    ngram_train=ngram_sample,
+                    max_eval_bytes=int(p4b_cfg.max_eval_bytes),
+                    slice_mode=ce_ruler.SLICE_MODE_LEGACY_OVERLAP,
+                )
+                row: dict[str, Any] = {
+                    "status": res.get("status"),
+                    "ce_slice_mode": ce_ruler.SLICE_MODE_LEGACY_OVERLAP,
+                    "n_slices": res.get("n_slices"),
+                    "n_bytes": res.get("n_bytes"),
+                    "routed_expert": routed,
+                }
+                if set_name.endswith("_eval") and set_name[:2] in ("T1", "T2", "T3"):
+                    tkey = set_name[:2]
+                    row["bpb"] = (res.get("per_domain_bpb") or {}).get(tkey)
+                    row["se_bpb"] = (res.get("per_domain_se_bpb") or {}).get(tkey)
+                else:
+                    row["bpb"] = res.get("bpb", res.get("mean_bpb"))
+                    row["se_bpb"] = res.get("se_bpb", res.get("se"))
+                    row["per_domain_bpb"] = res.get("per_domain_bpb")
+                out[set_name] = row
+            except Exception as exc:  # noqa: BLE001 - strictly read-only secondary log
+                out[set_name] = {
+                    "status": "FAILED",
+                    "ce_slice_mode": ce_ruler.SLICE_MODE_LEGACY_OVERLAP,
+                    "reason": f"{type(exc).__name__}: {exc}",
+                }
+    finally:
+        if is_proto:
+            stack.router._proto_idx = prev_idx
+        if oracle:
+            stack.set_label_policy(-1)
+    return out
 
 
 def _replay_protected_slots(
@@ -2858,6 +2974,9 @@ def run_cl_eval(args) -> dict[str, Any]:
         raise ValueError("--freeze-locked-slots requires --cl-arm B2_PROTO or B2_COSINE_PROTO")
     if reserve_replay_slot_flag and cl_arm not in ("B2_PROTO", "B2_COSINE_PROTO"):
         raise ValueError("--reserve-replay-slot requires --cl-arm B2_PROTO or B2_COSINE_PROTO")
+    task_order = _parse_task_order(getattr(args, "task_order", None))
+    if task_order != TASK_ORDER and order_free_joint:
+        raise ValueError("--task-order cannot be combined with --order-free-joint")
 
     # Adapter bundle save / guarded HF upload CLI validation (before dry-run/model load).
     save_adapter = bool(getattr(args, "save_adapter", False))
@@ -3250,6 +3369,11 @@ def run_cl_eval(args) -> dict[str, Any]:
         p4b_cfg, corpus, model, stack, device,
         all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
     )
+    eval_points["T0"]["ce_v1_legacy"] = _record_ce_v1_legacy(
+        unpinned_adapter or cl_eval.ArmLogprobs(model, block=max(seq_len, 256), device=device, amp=eval_amp),
+        stack, corpus, p4b_cfg, eval_points["T0"], device,
+        all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
+    )
     if is_proto:
         eval_points["T0"]["eval_routing"] = _record_proto_eval_routing(
             stack, model, corpus, p4b_cfg, device, layer=split_layer, seq_len=seq_len
@@ -3306,7 +3430,7 @@ def run_cl_eval(args) -> dict[str, Any]:
     }
     joint_stage_counts = {task_name: 0 for task_name in cl_data.TASK_NAMES}
 
-    for stage_index, stage_name in enumerate(TASK_ORDER):
+    for stage_index, stage_name in enumerate(task_order):
         stage_label = f"after_{stage_name}"
         remaining = (
             None if args.max_steps is None
@@ -3339,6 +3463,7 @@ def run_cl_eval(args) -> dict[str, Any]:
                 replay_ratio=0.25,
                 prior_replay_ratio=0.0,
                 synth_ratio=cl_data.SYNTH_TRAIN_MIX,
+                task_order=task_order,
             )
         if is_joint and order_free_stream is None:
             stage_source_counts = {
@@ -3630,6 +3755,11 @@ def run_cl_eval(args) -> dict[str, Any]:
             p4b_cfg, corpus, model, stack, device,
             all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
         )
+        eval_points[stage_label]["ce_v1_legacy"] = _record_ce_v1_legacy(
+            unpinned_adapter or cl_eval.ArmLogprobs(model, block=max(seq_len, 256), device=device, amp=eval_amp),
+            stack, corpus, p4b_cfg, eval_points[stage_label], device,
+            all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
+        )
         if is_proto:
             eval_points[stage_label]["eval_routing"] = _record_proto_eval_routing(
                 stack, model, corpus, p4b_cfg, device, layer=split_layer, seq_len=seq_len
@@ -3652,9 +3782,9 @@ def run_cl_eval(args) -> dict[str, Any]:
             )
         previous_label = stage_label
 
-    derived = cl_eval.compute_derived_metrics(eval_points)
+    derived = cl_eval.compute_derived_metrics(eval_points, task_order=task_order)
     if is_proto:
-        _add_unpinned_derived(derived, eval_points)
+        _add_unpinned_derived(derived, eval_points, task_order=task_order)
     peak_vram = (
         float(torch.cuda.max_memory_allocated()) / (1024.0 * 1024.0)
         if cuda_active else 0.0
@@ -3917,6 +4047,8 @@ def run_cl_eval(args) -> dict[str, Any]:
         artifact["trainable_adapter_params"] = int(trainable_adapter_params)
         artifact["order_free_joint"] = _jsonable(joint_meta)
         artifact["stream_identity"] = _jsonable(joint_stream_identity)
+    if task_order != TASK_ORDER:
+        artifact["task_order"] = list(task_order)
 
     out_path = (
         Path(args.out)
@@ -4079,6 +4211,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--steps", type=int, default=6104)
     p.add_argument("--steps-per-task", type=int, default=600)
+    p.add_argument(
+        "--task-order",
+        default=None,
+        help="cl_eval: permutation of T1,T2,T3 (e.g. T3,T2,T1) for task-order stress tests",
+    )
     p.add_argument("--max-steps", type=int, default=None)
     p.add_argument("--max-eval-bytes", type=int, default=120000)
     p.add_argument("--device", default="cpu", choices=("cpu", "cuda", "auto"))
@@ -4101,7 +4238,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--hf-upload-prefix", default=None,
-        help="cl_eval: upload prefix under adr0006_gap_to_joint/",
+        help="cl_eval: upload prefix under adr0006_gap_to_joint/ or phase5_o1_reserve_het/",
     )
     p.add_argument("--no-save", action="store_true")
     p.add_argument("--dry-run", action="store_true")

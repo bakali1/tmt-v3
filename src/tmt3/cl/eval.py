@@ -662,86 +662,102 @@ def _get_synth_bpb(
     return out if math.isfinite(out) else None
 
 
-def _task_derived(points: Mapping[str, Any], getter) -> dict[str, Any]:
+def _task_derived(
+    points: Mapping[str, Any],
+    getter,
+    *,
+    task_order: tuple[str, ...] = ("T1", "T2", "T3"),
+) -> dict[str, Any]:
     acquire: dict[str, float | None] = {}
     retain: dict[str, float | None] = {}
-    for index in range(1, 4):
-        task = f"T{index}"
+    final_stage = f"after_{task_order[-1]}"
+    for task in task_order:
         stage_after = f"after_{task}"
         t0 = getter(points, "T0", task)
         after = getter(points, stage_after, task)
-        after3 = getter(points, "after_T3", task)
+        after_final = getter(points, final_stage, task)
         acquire[task] = None if t0 is None or after is None else after - t0
-        retain[task] = None if after is None or after3 is None else after3 - after
+        retain[task] = None if after is None or after_final is None else after_final - after
     retain_values = [v for v in retain.values() if v is not None]
     bwt = float(np.mean(retain_values)) if retain_values else None
     return {"ACQUIRE": acquire, "RETAIN": retain, "BWT": bwt}
 
 
-def compute_derived_metrics(eval_points: Mapping[str, Any]) -> dict[str, Any]:
+def compute_derived_metrics(
+    eval_points: Mapping[str, Any],
+    *,
+    task_order: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     """ACQUIRE / RETAIN / NO_REGRESSION / BWT from per-stage eval points.
 
     Definitions (bpb, lower is better):
 
     * ``ACQUIRE_i = bpb(T_i_eval after T_i) - bpb(T_i_eval at T0)``
-    * ``RETAIN_i  = bpb(T_i_eval after T3) - bpb(T_i_eval after T_i)``
-    * ``NO_REGRESSION = bpb(after T3) - bpb(T0)`` on ``fw_retain_eval``,
+    * ``RETAIN_i  = bpb(T_i_eval after T_final) - bpb(T_i_eval after T_i)``
+    * ``NO_REGRESSION = bpb(after T_final) - bpb(T0)`` on ``fw_retain_eval``,
       ``probes_eval`` (eval) and ``probes_eval_shift`` (eval_shift)
     * ``BWT = mean_i RETAIN_i``
 
     Synthetic-fact ACQUIRE/RETAIN/BWT are reported on the same stage grid
     (overall, by card domain T1/T2/T3, and by query kind).
     """
+    order = tuple(task_order) if task_order is not None else ("T1", "T2", "T3")
+    final_task = order[-1]
+    final_stage = f"after_{final_task}"
+    stage_labels = ("T0",) + tuple(f"after_{t}" for t in order)
 
     def task_getter(points, stage, task):
         return _get_bpb(points, stage, f"{task}_eval")
 
-    tasks = _task_derived(eval_points, task_getter)
+    tasks = _task_derived(eval_points, task_getter, task_order=order)
     no_regression: dict[str, Any] = {}
     for set_name in ("fw_retain_eval", "probes_eval", "probes_eval_shift"):
         b0 = _get_bpb(eval_points, "T0", set_name)
-        b3 = _get_bpb(eval_points, "after_T3", set_name)
+        b_final = _get_bpb(eval_points, final_stage, set_name)
         no_regression[set_name] = {
             "bpb_T0": b0,
-            "bpb_after_T3": b3,
-            "delta_bpb": None if b0 is None or b3 is None else b3 - b0,
+            f"bpb_{final_stage}": b_final,
+            "delta_bpb": None if b0 is None or b_final is None else b_final - b0,
             "per_stage": {
                 stage: _get_bpb(eval_points, stage, set_name)
-                for stage in STAGE_LABELS
+                for stage in stage_labels
             },
         }
+        if final_stage != "after_T3":
+            no_regression[set_name]["bpb_after_T3"] = _get_bpb(
+                eval_points, "after_T3", set_name
+            )
     # Brief-facing aliases: eval / eval_shift.
     no_regression["eval"] = copy.deepcopy(no_regression["probes_eval"])
     no_regression["eval_shift"] = copy.deepcopy(no_regression["probes_eval_shift"])
 
-    # Synth overall: ACQUIRE_i = after_T_i - T0, RETAIN_i = after_T3 - after_T_i.
+    # Synth overall: ACQUIRE_i = after_T_i - T0, RETAIN_i = after_final - after_T_i.
     synth_acq: dict[str, float | None] = {}
     synth_ret: dict[str, float | None] = {}
-    for index in range(1, 4):
-        task = f"T{index}"
+    for task in order:
         b0 = _get_synth_bpb(eval_points, "T0")
         after = _get_synth_bpb(eval_points, f"after_{task}")
-        after3 = _get_synth_bpb(eval_points, "after_T3")
+        after_final = _get_synth_bpb(eval_points, final_stage)
         synth_acq[task] = None if b0 is None or after is None else after - b0
-        synth_ret[task] = None if after is None or after3 is None else after3 - after
+        synth_ret[task] = None if after is None or after_final is None else after_final - after
     ret_vals = [v for v in synth_ret.values() if v is not None]
     synth_by_domain: dict[str, Any] = {}
     for domain in ("T1", "T2", "T3"):
         def domain_getter(points, stage, task, _d=domain):
             return _get_synth_bpb(points, stage, domain=_d)
-        entry = _task_derived(eval_points, domain_getter)
+        entry = _task_derived(eval_points, domain_getter, task_order=order)
         synth_by_domain[domain] = entry
     synth_by_kind: dict[str, Any] = {}
     for kind in ("exact_span", "generation"):
         def kind_getter(points, stage, task, _k=kind):
             return _get_synth_bpb(points, stage, group=_k)
-        synth_by_kind[kind] = _task_derived(eval_points, kind_getter)
+        synth_by_kind[kind] = _task_derived(eval_points, kind_getter, task_order=order)
 
-    return {
+    out = {
         "definitions": {
             "ACQUIRE_i": "bpb(T_i_eval after T_i) - bpb(T_i_eval at T0)",
-            "RETAIN_i": "bpb(T_i_eval after T3) - bpb(T_i_eval after T_i)",
-            "NO_REGRESSION": "bpb(after T3) - bpb(T0) on retention/transfer sets",
+            "RETAIN_i": f"bpb(T_i_eval after {final_task}) - bpb(T_i_eval after T_i)",
+            "NO_REGRESSION": f"bpb(after {final_task}) - bpb(T0) on retention/transfer sets",
             "BWT": "mean_i RETAIN_i",
             "units": "bits per byte (nats/byte / ln 2); lower is better",
         },
@@ -757,6 +773,10 @@ def compute_derived_metrics(eval_points: Mapping[str, Any]) -> dict[str, Any]:
             "by_kind": synth_by_kind,
         },
     }
+    if order != ("T1", "T2", "T3"):
+        out["task_order"] = list(order)
+        out["final_stage"] = final_stage
+    return out
 
 
 __all__ = [
