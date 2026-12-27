@@ -1,0 +1,85 @@
+# Phase 5 Sprint Results (`phase5-sprint-dec27`)
+
+- **Branch:** `wip/phase5-sprint-dec27` (branched from `origin/wip/adr0006-gap-to-joint @ 9effc9b`)
+- **Immutable Anchor:** `phase3-window-final-step061035.npz` (`595,332,396` B, `sha256: 3003b015c73cc62e341d6933c1570c504f31b6ffa05cf34b19a9f2675e09dd7f`)
+- **HF Scratch Prefix (exclusive):** `bakali1/p4b-verify-scratch/phase5_sprint_dec27/`
+- **Sprint Budget Cap:** `8.00 CU` (watchdog `7.60 CU`, per-batch sub-cap `3.00 CU`, abort `201.00 CU`, hard floor `200.00 CU`)
+- **Timebox:** `T0 = 2026-12-27T05:31:12Z` | New-GPU Cutoff: `2026-12-27T09:01:12Z` | Hard Stop: `2026-12-27T09:51:12Z`
+
+## Cumulative CU Ledger
+
+| Batch | Commit | Start UTC | End UTC | Balance Before → After | Spent (CU) | VM Stop Proof |
+|---|---|---|---|---|---:|---|
+| Batch 1 (`s2`) | `e55c323d` | `2026-12-27T05:41:05Z` | `2026-12-27T06:40:03Z` | `214.43 → 213.23` | `1.20` | `STOP_VERIFIED` (`Active assignments: 0` on `agroaudit` & `archlinux`) |
+
+*(Remaining sprint cap after Batch 1: `6.80 / 8.00 CU`.)*
+
+---
+
+## Batch 1 — Seed-2 Replication (`CL_frozen_s2` + `joint_4x_s2`, exact `e55c323d`)
+
+- **Supervisor:** `phase5-b1-driver.service` on `agroaudit` (session `phase5-b1-t4`, Tesla T4, `exit_reason=completed_all_processed_arms`, `vm_stop_ok=true`, `vm_stop_verified=true`, `Active assignments: 0` verified on both `agroaudit` and `archlinux`).
+- **Uploader:** External Colab→HF scratch uploader (`--save-adapter --save-adapter-dir <dir>` without `--hf-upload-*`, working around hardcoded `adr0006_gap_to_joint/` in `e55c323d`). All 8 files uploaded on attempt 1 with re-download SHA-256 verification.
+
+### 1. Run Summary (`s0, s1` from ADR-0006 + new `s2`)
+
+| Arm | `elapsed_s` | `BWT_maj` | `BWT_unp` | `Δ_pin` | `T1` | `T2` | `T3` | `FW_RET` | `SYNTH` | `probes_eval` | `probes_shift` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `CL_frozen_s0` | 2285.0 | `0.0000` | `0.0000` | `0.0000` | `1.3143 ± 0.0427` | `1.4240 ± 0.0679` | `1.4901 ± 0.0538` | `1.3808 ± 0.0406` | `5.8429 ± 0.0624` | `1.3240 ± 0.0084` | `1.3327 ± 0.0136` |
+| `CL_frozen_s1` | 2115.2 | `0.0000` | `0.0000` | `0.0000` | `1.3142 ± 0.0450` | `1.4233 ± 0.0689` | `1.4903 ± 0.0509` | `1.3832 ± 0.0413` | `5.6486 ± 0.0518` | `1.3292 ± 0.0077` | `1.3416 ± 0.0136` |
+| `CL_frozen_s2` | 2111.8 | `0.0260` | `0.0260` | `0.0000` | `1.3057 ± 0.0403` | `1.5235 ± 0.0726` | `1.4896 ± 0.0524` | `1.3857 ± 0.0405` | `5.8501 ± 0.0524` | `1.3189 ± 0.0087` | `1.3288 ± 0.0129` |
+| `joint_4x_s0` | 1347.1 | `-0.0317` | — | — | `1.2404 ± 0.0450` | `1.4310 ± 0.0674` | `1.4831 ± 0.0535` | `1.4015 ± 0.0382` | `5.8393 ± 0.0618` | `1.2734 ± 0.0094` | `1.2959 ± 0.0155` |
+| `joint_4x_s1` | 1253.7 | `-0.0327` | — | — | `1.2458 ± 0.0441` | `1.4282 ± 0.0651` | `1.4802 ± 0.0528` | `1.4004 ± 0.0366` | `5.6511 ± 0.0536` | `1.2802 ± 0.0093` | `1.3018 ± 0.0141` |
+| `joint_4x_s2` | 1245.9 | `-0.0322` | — | — | `1.2381 ± 0.0402` | `1.4274 ± 0.0659` | `1.4865 ± 0.0505` | `1.4020 ± 0.0385` | `5.6845 ± 0.0561` | `1.2713 ± 0.0102` | `1.2936 ± 0.0128` |
+
+`CL_frozen_s2` extra diagnostics:
+- `graph_breaks=0`, `recompiles=0`, `overflow_skips=0`, `skipped_steps=0`, `dropped_fraction=0.0`, `peak_vram_mib=1509.81`, `active_adapter_params=4,177,920`, `router_params=0`.
+- `freeze_locked_slots.stage_checks`: `T2 max_abs_diff=0.0, all_bit_equal=true`; `T3 max_abs_diff=0.0, all_bit_equal=true`.
+- `probes_eval_fw_slot` (`slot 1`): `1.2794 ± 0.0078`; `probes_eval_shift_fw_slot` (`slot 1`): `1.3020 ± 0.0147`.
+- `unpinned_per_query`: bit-identical to `file_majority` on all 7 eval sets (`Δ_pinning=0.0`, all `purity=1.0`).
+- `joint_4x_s2`: `graph_breaks=0`, `recompiles=0`, `overflow_skips=0`, `skipped_steps=0`, `dropped_fraction=0.0`, `peak_vram_mib=1584.33`, `trainable_adapter_params=4,177,920`, `router_params=0`.
+
+### 2. Key Scientific Finding in `s2`: `1/3` Seed `slot 1` Premature Freeze
+- In `s0` & `s1`, `T1→0, T2→2, T3→3` and `slot 1` (`fw_replay`/`synth`) stayed unfrozen (`0` `T3` `synth` skips).
+- In **`s2`**, `T2` routed heavily into `slot 1` (`3,944` vs `823` in `slot 2` during `T2`; aggregate counts `[3115, 7462, 1030, 2793]`, `max_share=0.5182`, `active_filled_experts=4`).
+- Consequently, the `dominant_task_slot_at_stage_end` policy **froze `slot 1` at `end_T2`**.
+- During `T3`, `frozen=[0, 1]` skipped **`451` `synth` docs (`461,824` tokens)** and **`1,114` `fw_replay` docs** (plus `234` `task` docs and `1` `fw_replay`→slot0), causing `BWT=+0.0260` (`RETAIN_T2=+0.0779`), **`T2` +0.0960 bpb** vs `joint_4x_s2`, and **`SYNTH` +0.1656 bpb** vs `joint_4x_s2`.
+
+### 3. Pooled `n=3` Contrast: `CL_frozen - joint_4x` (negative = `CL_frozen` better)
+
+Reporting both conservative correlated-eval `comb_se = sqrt(mean(se_cl)^2 + mean(se_jt)^2)` and between-seed paired difference `sd` / `paired_se = sd/sqrt(3)` (plus `adr0006`-convention `adr_comb = sqrt(sum(se_cl^2) + sum(se_jt^2)) / 3`):
+
+| Metric | `diff` (bpb) | `comb_se` | `z_cons` | Verdict | `paired_diffs [s0, s1, s2]` | `paired_sd` | `adr_comb` |
+|---|---:|---:|---:|---|---|---:|---:|
+| `T1` | `+0.0700` | `0.0607` | `+1.153` | SIG (`joint` better) | `[+0.0739, +0.0684, +0.0676]` | `0.0034` | `0.0351` |
+| `T2` | `+0.0280` | `0.0961` | `+0.292` | NULL (note `s2` slot-1 freeze!) | `[-0.0070, -0.0049, +0.0960]` | `0.0589` | `0.0555` |
+| `T3` | `+0.0067` | `0.0740` | `+0.091` | NULL | `[+0.0070, +0.0101, +0.0031]` | `0.0035` | `0.0427` |
+| `FW_RET` | `-0.0181` | `0.0556` | `-0.325` | NULL | `[-0.0207, -0.0172, -0.0163]` | `0.0023` | `0.0321` |
+| `SYNTH` | `+0.0556` | `0.0797` | `+0.697` | NULL (note `s2` slot-1 freeze!) | `[+0.0036, -0.0025, +0.1656]` | `0.0954` | `0.0461` |
+| `probes_eval` | `+0.0491` | `0.0127` | `+3.868` | SIG (routed to slot 3) | `[+0.0506, +0.0490, +0.0476]` | `0.0015` | `0.0073` |
+| `probes_eval_shift` | `+0.0373` | `0.0195` | `+1.915` | SIG (routed to slot 3) | `[+0.0368, +0.0398, +0.0352]` | `0.0023` | `0.0113` |
+| `probes_eval_fw_slot` | `+0.0019` | `0.0123` | `+0.151` | NULL (matches `joint_4x`) | `[+0.0020, -0.0045, +0.0081]` | `0.0063` | `0.0071` |
+| `probes_eval_shift_fw_slot` | `+0.0027` | `0.0203` | `+0.135` | NULL (matches `joint_4x`) | `[+0.0025, -0.0027, +0.0084]` | `0.0056` | `0.0118` |
+
+### 4. Batch 1 HF Verification (`bakali1/p4b-verify-scratch/phase5_sprint_dec27/batch1_s2/`)
+
+| Arm | File | Bytes | SHA-256 |
+|---|---|---:|---|
+| `CL_frozen_s2` | `CL_frozen_s2.json` | 1,016,921 | `d22739dc77326aecb941c5665ca5ce1dbe63a2899bd2f6e2441c2d07cb7a9bc9` |
+| `CL_frozen_s2` | `adapter.npz` | 16,748,566 | `051709143539e77fec579843f1f374625397fab4d0c08cc9d7e6cf0af88027db` |
+| `CL_frozen_s2` | `config.json` | 633 | `d86447c623fa1c9cdadcb67ac7ef194b30640188ad47a955e7fd5716a7174df4` |
+| `CL_frozen_s2` | `manifest.json` | 366 | `4be7f68c7a276fa94cfbdd497cb30d4e23d6ca9527d5ce889de302b94e71867d` |
+| `joint_4x_s2` | `joint_4x_s2.json` | 324,294 | `0e7033a9e731eeb1a292f18d80f7fd42fa65f0e7aa646c1f0e1a8e8686da2c06` |
+| `joint_4x_s2` | `adapter.npz` | 16,737,446 | `6d3ea790d94735b8d1088da12cf6075f52e82653ae84ee76f268c4e5bbd45200` |
+| `joint_4x_s2` | `config.json` | 609 | `a29310c43f0109b67c523f8cd44143dbf08ad4575bbdbdb2462a775aed4a007` |
+| `joint_4x_s2` | `manifest.json` | 366 | `3765929803f3d8805f0def743d3009541681bd4c73336adc71b38a9c89b69048` |
+
+---
+
+## Batch 2 & Batch 3 Code Preflights (`0.00 CU`, commit `16a67fc109e1e97794b603a7b2b17e76eb34ece7`)
+
+- **Flags added:** `--max-stage`, `--stage1-steps`, `--lora-rank {16,32,64}`, `HF_UPLOAD_PREFIX_ROOTS` allowlisting `phase5_sprint_dec27/` (still hard-rejecting `bakali1/tmt3-check-points`), and opt-in `--task-order` (e.g. `T3,T2,T1`).
+- **`pytest` (`rima`):** **36/36 passed** (`test_phase5_sprint_dec27.py`: 7/7; `test_adr0006_gap_to_joint.py` + `test_phase35_upcycle.py`: 29/29); `check_secrets.sh` exit `0`.
+- **Batch 2 MX150 FP32 smokes (`flock /tmp/rima_mx150.lock`):** `r=64` (`779.76 MiB`) & `r=16` (`690.90 MiB`) `COMPLETED`, `skipped_steps=0`.
+- **Batch 2 Free-Colab T4 `fp16-amp --compile` smoke (`r=64, alpha=128`):** `COMPLETED`, `graph_breaks=0`, `recompiles=0`, `overflow_skips=0`, `loss_finite=true`, `peak_vram_mib=1619.55`, session stopped (`Active assignments: 0`).
+- **Batch 3 MX150 FP32 reverse-order smoke (`--task-order T3,T2,T1`):** `COMPLETED`, `skipped_steps=0`, `peak_vram_mib=705.92`, `final_stage_label=after_T1`.
