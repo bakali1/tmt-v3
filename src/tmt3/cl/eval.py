@@ -234,7 +234,7 @@ def evaluate_ce_sets(
         need = (
             ce_ruler.min_disjoint_bytes(n_slices, slice_bytes)
             if mode == ce_ruler.SLICE_MODE_DISJOINT
-            else slice_bytes + 2
+            else slice_bytes + max(2, int(n_slices))
         )
         if len(blob) < need:
             raise ValueError(

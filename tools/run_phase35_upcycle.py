@@ -778,6 +778,27 @@ def save_adapter_bundle(
         ),
         "centered_l6_proto": meta.get("centered_l6_proto", False),
         "freeze_locked_slots": bool(meta.get("freeze_locked_slots", False)),
+        "reserve_replay_slot": (
+            None
+            if meta.get("reserve_replay_slot", getattr(router_cfg, "reserve_replay_slot", None)) is None
+            else int(meta.get("reserve_replay_slot", getattr(router_cfg, "reserve_replay_slot", 0)))
+        ),
+        "exclude_replay_slots_from_freeze": bool(meta.get("exclude_replay_slots_from_freeze", False)),
+        "expert_ranks": (
+            [int(r) for r in meta["expert_ranks"]]
+            if meta.get("expert_ranks") is not None
+            else (
+                [int(r) for r in cfg.resolved_ranks]
+                if cfg is not None and hasattr(cfg, "resolved_ranks")
+                else None
+            )
+        ),
+        "allow_diag_over_cap": bool(meta.get("allow_diag_over_cap", False)),
+        "adr0027_compliant": (
+            None
+            if meta.get("adr0027_compliant") is None
+            else bool(meta.get("adr0027_compliant"))
+        ),
         "locked_pretrain_slots": [int(v) for v in (meta.get("locked_pretrain_slots") or [])],
         "frozen_slots_final": [int(v) for v in (meta.get("frozen_slots_final") or [])],
         "core_version_hash": str(

@@ -1176,9 +1176,20 @@ def test_reserve_replay_slot_cli_end_to_end_and_prereg(tmp_path: Path):
     ))["prereg_hash"]
     assert h_res != h_base
 
+    bundle_dir = tmp_path / "replay_bundle"
     res = p35.run_cl_eval(p35.build_parser().parse_args(
-        base + ["--reserve-replay-slot", "--exclude-replay-slots-from-freeze"]
+        base + [
+            "--reserve-replay-slot", "--exclude-replay-slots-from-freeze",
+            "--expert-ranks", "4,4,4,4",
+            "--save-adapter", "--save-adapter-dir", str(bundle_dir),
+        ]
     ))
+    saved_cfg = json.loads((bundle_dir / "config.json").read_text(encoding="utf-8"))
+    assert saved_cfg["reserve_replay_slot"] == 1
+    assert saved_cfg["exclude_replay_slots_from_freeze"] is True
+    assert saved_cfg["expert_ranks"] == [4, 4, 4, 4]
+    assert saved_cfg["allow_diag_over_cap"] is True
+    assert saved_cfg["adr0027_compliant"] is False
     fls = res["freeze_locked_slots"]
     assert fls["reserve_replay_slot"] == 1
     assert 1 not in fls["frozen_slots_final"]
