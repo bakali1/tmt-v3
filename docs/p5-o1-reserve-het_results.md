@@ -187,3 +187,8 @@ Re-downloaded and SHA-256 verified under
 | adapter.npz | `82ce57b7090e45641943cf12f407aa5bb0ffb0f2d89613a1b3f97f87a9ec5d9f` |
 | config.json | `3fef5491fb72a8e2cfb598c63cfde34a8ead41cfb6e34e3c466257e27bd0fa64` |
 | manifest.json | `7d385dae4bd468840c633ecb1cf9130198a105b01fe068977baceadff230b14f` |
+
+**Transient T2 routing:** after T1, before T2 training, T2_eval used the
+reserved slot 1 (16/16 diagnostic windows and 3/3 unpinned slices). After T2
+and after T3 it used slot 2 exclusively. The reservation masks training
+assignments and does not prevent evaluation from selecting slot 1.
