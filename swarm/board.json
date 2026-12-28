@@ -28,8 +28,8 @@
     },
     "agroaudit": {
       "environment_id": "9c10c78c-037e-44b4-b754-9d4facdf97ee",
-      "status": "unreachable_at_t0",
-      "role": "Re-check on each 45m heartbeat; do not touch live services"
+      "status": "online",
+      "role": "Master queue mirror, lightweight API/audit/paper-fetch workers (3-5 low-RSS max; throttle if avail RAM < 1.0Gi or PSI avg10 > 0.5). Do not touch live services."
     }
   },
   "tasks": [
@@ -38,8 +38,8 @@
       "domain": "S1",
       "priority": "P0",
       "host": "rima",
-      "status": "running",
-      "retries": 0,
+      "status": "paused_dns",
+      "retries": 2,
       "title": "Probe rima repo state, Python/CUDA/pytest env, disk/RAM, and HF CLI availability",
       "branch": "read-only"
     },
@@ -97,21 +97,23 @@
       "id": "S2-01-bug-hunt-moe-cl",
       "domain": "S2",
       "priority": "P0",
-      "host": "archlinux",
-      "status": "paused_quota",
-      "retries": 1,
+      "host": "agroaudit",
+      "status": "done",
+      "commit": "324fbe6c0c7bc54baa6153dca91c0749a1d73949",
+      "issues_filed": [37, 38, 39, 40],
+      "retries": 0,
       "title": "Deep bug & AI-slop audit of src/tmt3/moe/ and src/tmt3/cl/",
-      "branch": "wip/swarm-s2-bugs-slop"
+      "branch": "wip/swarm-s2-audit-moe-cl"
     },
     {
       "id": "S2-02-bug-hunt-eval-train-core",
       "domain": "S2",
       "priority": "P1",
-      "host": "archlinux",
-      "status": "queued",
+      "host": "agroaudit",
+      "status": "running",
       "retries": 0,
       "title": "Deep bug & AI-slop audit of src/tmt3/eval/, train/, core/, experts/",
-      "branch": "wip/swarm-s2-bugs-slop"
+      "branch": "wip/swarm-s2-audit-core"
     },
     {
       "id": "S2-03-bug-hunt-tools-tests",
@@ -229,6 +231,6 @@
     "max_draft_prs": 10,
     "draft_prs_opened": 0,
     "max_github_issues": 20,
-    "github_issues_filed": 0
+    "github_issues_filed": 4
   }
 }
