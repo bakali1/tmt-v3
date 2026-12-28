@@ -151,7 +151,7 @@ def get_colab_usage() -> tuple[float | None, int | None, str]:
 
 def get_colab_sessions() -> tuple[bool, str]:
     rc, out = run_cmd([COLAB_BIN, "sessions"], timeout=45)
-    no_active = "No active sessions" in out
+    no_active = rc == 0 and "No active sessions" in out
     return no_active, out.strip()
 
 
