@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +29,64 @@ requires_torch = pytest.mark.skipif(
     torch is None,
     reason="torch not installed; set TMT_TORCH_SITE",
 )
+
+
+def test_hf_upload_reuses_verified_bundle_hashes(monkeypatch, tmp_path: Path):
+    expected_hashes = {
+        "adapter.npz": "a" * 64,
+        "config.json": "c" * 64,
+    }
+    manifest = {
+        "files": {
+            name: {"sha256": digest, "bytes": 123 + i}
+            for i, (name, digest) in enumerate(expected_hashes.items())
+        }
+    }
+    paths_hashed = []
+    paths_statted = []
+    uploaded = []
+
+    monkeypatch.setattr(
+        p35,
+        "_verify_adapter_bundle",
+        lambda _bundle_dir: (manifest, {}, {}),
+    )
+    monkeypatch.setattr(Path, "is_file", lambda _path: True)
+
+    def fake_stat(path):
+        paths_statted.append(Path(path).name)
+        return SimpleNamespace(st_size=456)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+
+    def fake_sha256(path):
+        paths_hashed.append(Path(path).name)
+        return "m" * 64
+
+    monkeypatch.setattr(p35, "_sha256_file", fake_sha256)
+
+    class FakeHfApi:
+        def upload_file(self, *, path_or_fileobj, path_in_repo, repo_id):
+            uploaded.append((Path(path_or_fileobj).name, path_in_repo, repo_id))
+            return {"ok": True}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(HfApi=FakeHfApi),
+    )
+
+    result = p35.upload_adapter_bundle_to_hf(
+        tmp_path, repo_id="fixture/repo", prefix="adr0006_gap_to_joint/fixture"
+    )
+
+    assert paths_hashed == ["manifest.json"]
+    assert paths_statted == ["manifest.json"]
+    assert [entry["sha256"] for entry in result["uploaded"][:2]] == [
+        expected_hashes["adapter.npz"], expected_hashes["config.json"]
+    ]
+    assert [entry["bytes"] for entry in result["uploaded"][:2]] == [123, 124]
+    assert [item[0] for item in uploaded] == list(p35.ADAPTER_BUNDLE_FILES)
 
 
 def _tiny_cfg(n_layers: int = 4, seed: int = 0):

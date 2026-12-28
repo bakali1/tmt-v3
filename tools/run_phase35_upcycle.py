@@ -1191,8 +1191,14 @@ def upload_adapter_bundle_to_hf(
             sha = _sha256_file(path)
         else:
             entry = files[name]
-            size = int(entry.get("bytes", path.stat().st_size))
-            sha = str(entry.get("sha256", _sha256_file(path)))
+            size_value = entry.get("bytes")
+            if size_value is None:
+                size_value = path.stat().st_size
+            size = int(size_value)
+            sha_value = entry.get("sha256")
+            if sha_value is None:
+                sha_value = _sha256_file(path)
+            sha = str(sha_value)
         remote = f"{clean_prefix}/{name}"
         result = api.upload_file(
             path_or_fileobj=str(path),
