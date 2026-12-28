@@ -131,6 +131,15 @@ def test_max_eval_bytes_disjoint_minimum():
     assert p35.build_parser().get_default("max_eval_bytes") >= 80_003
 
 
+def test_v3_rejects_insufficient_task_eval_domain_before_training():
+    class Corpus:
+        def task_eval_bytes(self, task):
+            return b"x" * (ce_ruler.min_disjoint_bytes(16, 20_000) - (task == "T2"))
+
+    with pytest.raises(ValueError, match="T2_eval.*needs at least 340,016 bytes"):
+        p35._validate_v3_task_eval_bytes(Corpus(), 16)
+
+
 def test_eval_max_bytes_is_written_to_ruler_output(monkeypatch):
     def fake_evaluate_ce(*args, **kwargs):
         return ce_ruler.CEResult(
@@ -144,12 +153,12 @@ def test_eval_max_bytes_is_written_to_ruler_output(monkeypatch):
 
     monkeypatch.setattr(ce_ruler, "evaluate_ce", fake_evaluate_ce)
     result = cl_eval.evaluate_ce_sets(
-        object(), {"demo": b"x" * 64}, n_slices=1, slice_bytes=4,
-        max_eval_bytes=32,
+        object(), {"demo": b"x" * 80_003}, n_slices=3, slice_bytes=20_000,
+        max_eval_bytes=80_003,
     )
 
-    assert result["eval_max_bytes"] == 32
-    assert result["row"]["eval_max_bytes"] == 32
+    assert result["eval_max_bytes"] == 80_003
+    assert result["row"]["eval_max_bytes"] == 80_003
 
 
 def test_het_r32_param_budget_alpha_scaling_and_t1_to_s0_routing():

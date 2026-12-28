@@ -19,6 +19,7 @@ trusted by name.
 from __future__ import annotations
 
 import hashlib
+import operator
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
@@ -60,19 +61,28 @@ def k8_package_contract(
     AdamW state therefore stays with the live training process and packages
     explicitly cannot resume training.
     """
-    count = int(n_experts)
-    if isinstance(n_experts, bool) or not 5 <= count <= 8:
+    def _integer(value: Any, name: str) -> int:
+        if isinstance(value, (bool, np.bool_)):
+            raise PackageError(f"{name} must be an integer, not bool")
+        try:
+            return operator.index(value)
+        except TypeError as exc:
+            raise PackageError(f"{name} must be an integer") from exc
+
+    count = _integer(n_experts, "n_experts")
+    if not 5 <= count <= 8:
         raise PackageError("K8 contract requires 5–8 logical experts")
-    if reserved_replay_slot is None or isinstance(reserved_replay_slot, bool):
+    if reserved_replay_slot is None:
         raise PackageError("K8 contract requires a reserved replay slot")
-    if not 0 <= int(reserved_replay_slot) < count:
+    replay_slot = _integer(reserved_replay_slot, "reserved_replay_slot")
+    if not 0 <= replay_slot < count:
         raise PackageError("reserved replay slot must address a logical expert")
     if resumable:
         raise PackageError("adapter packages do not carry AdamW state and cannot resume")
     return {
         "max_experts": 8,
         "n_experts": count,
-        "reserved_replay_slot": int(reserved_replay_slot),
+        "reserved_replay_slot": replay_slot,
         "stable_expert_uids": True,
         "slot_growth": "dynamic_with_reserved_replay",
         "optimizer_state": "per_expert_adamw_live_only",

@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import operator
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -401,7 +402,16 @@ def validate_ruler_config(n_slices: int, ruler_version: int = 2) -> tuple[int, i
     slices so each reported SE is based on a useful number of independent
     windows.
     """
-    version, count = int(ruler_version), int(n_slices)
+    def _integer(value: Any, name: str) -> int:
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"{name} must be an integer, not bool")
+        try:
+            return operator.index(value)
+        except TypeError as exc:
+            raise ValueError(f"{name} must be an integer") from exc
+
+    version = _integer(ruler_version, "ruler_version")
+    count = _integer(n_slices, "n_slices")
     if version == 2:
         if count < MIN_SLICES:
             raise ValueError(f"CE ruler v2 needs >= {MIN_SLICES} slices")
@@ -517,7 +527,9 @@ def _expand_slices(
         "slices must be a mapping domain -> bytes or a sequence of CESlice")
 
 
-def _validate_slices(sl: list[CESlice]) -> None:
+def _validate_slices(
+    sl: list[CESlice], *, ruler_version: int = 2, n_slices: int = DEFAULT_SLICES
+) -> None:
     if len(sl) < MIN_SLICES:
         raise ValueError(
             f"the CE ruler needs >= {MIN_SLICES} slices; got {len(sl)} "
@@ -531,9 +543,15 @@ def _validate_slices(sl: list[CESlice]) -> None:
                 f"{MIN_SLICE_BYTES + 1} (>= {MIN_SLICE_BYTES} scored positions)")
         per[s.domain] = per.get(s.domain, 0) + 1
     for domain, count in per.items():
-        if count < MIN_SLICES:
+        required = n_slices if ruler_version == PHASE5_RULER_VERSION else MIN_SLICES
+        if ruler_version == PHASE5_RULER_VERSION and count != required:
             raise ValueError(
-                f"domain {domain!r} has {count} slices; >= {MIN_SLICES} are "
+                f"domain {domain!r} has {count} slices; CE ruler v3 requires "
+                f"exactly {required}"
+            )
+        if count < required:
+            raise ValueError(
+                f"domain {domain!r} has {count} slices; >= {required} are "
                 "required for its SE (a CE without its SE is not a result)")
 
 
@@ -700,7 +718,7 @@ def evaluate_ce(model_or_ckpt: Any, slices: Any, *,
     sl = _expand_slices(
         slices, n_slices=n_slices, slice_bytes=slice_bytes, slice_mode=mode
     )
-    _validate_slices(sl)
+    _validate_slices(sl, ruler_version=version, n_slices=n_slices)
     _overlap_guard(sl, train_data, slice_mode=mode)
     baseline_train = ngram_train if ngram_train is not None else train_data
 

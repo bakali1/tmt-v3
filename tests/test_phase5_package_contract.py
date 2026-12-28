@@ -29,3 +29,19 @@ def test_k8_package_contract_is_opt_in_and_weights_only():
 def test_k8_contract_rejects_out_of_contract_configs(kwargs):
     with pytest.raises(PackageError):
         k8_package_contract(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"n_experts": 8.0, "reserved_replay_slot": 7},
+        {"n_experts": 8.5, "reserved_replay_slot": 7},
+        {"n_experts": True, "reserved_replay_slot": 7},
+        {"n_experts": 8, "reserved_replay_slot": 7.0},
+        {"n_experts": 8, "reserved_replay_slot": 7.5},
+        {"n_experts": 8, "reserved_replay_slot": False},
+    ],
+)
+def test_k8_contract_rejects_non_integer_counts(kwargs):
+    with pytest.raises(PackageError, match="integer"):
+        k8_package_contract(**kwargs)

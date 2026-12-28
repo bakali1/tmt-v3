@@ -137,6 +137,13 @@ def test_adr0027_param_accounting_l6_and_l8():
         p35.check_adr0027_allocated_cap(
             8 * 1_044_480, p35.CORE_V1_PARAMS, label="l6_8x_r16"
         )
+    # Replay is a resident expert and is included in the actual allocation sum.
+    assert p35.CORE_V1_PARAMS == 49_362_560
+    fit_k8 = p35.check_adr0027_allocated_cap(
+        8 * 430_080, p35.CORE_V1_PARAMS, label="k8_including_replay"
+    )
+    assert fit_k8["allocated_within_adr0027_15pct"] is True
+    assert fit_k8["allocated_pct_of_core"] == 6.97
     over = p35.check_adr0027_allocated_cap(
         8 * 1_044_480, p35.CORE_V1_PARAMS, allow_diag_over_cap=True, label="l6_8x_r16"
     )

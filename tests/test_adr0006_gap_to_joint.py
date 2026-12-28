@@ -30,6 +30,7 @@ import run_phase35_upcycle as p35  # noqa: E402
 from tmt3.cl import data as cl_data  # noqa: E402
 from tmt3.cl import eval as cl_eval  # noqa: E402
 from tmt3.cl import train as cl_train  # noqa: E402
+from tmt3.eval import ce_ruler  # noqa: E402
 from tmt3.moe import experts as moe_experts  # noqa: E402
 from tmt3.train import pretrain  # noqa: E402
 
@@ -759,14 +760,14 @@ def test_hf_upload_guards_and_fake_api_summary(tmp_path: Path, monkeypatch):
 def test_unpinned_per_query_causal_routing_and_read_only_restore():
     model, stack = _make_tiny_stack(routing="proto", seed=3)
     _seed_proto_bank(stack)
-    adapter = cl_eval.ArmLogprobs(model, block=64, device=torch.device("cpu"))
+    adapter = cl_eval.ArmLogprobs(model, block=20_001, device=torch.device("cpu"))
     device = torch.device("cpu")
     before = _router_tensor_snapshot(stack)
     prev_idx = torch.tensor([[3]], dtype=torch.long)
     stack.router._proto_idx = prev_idx
     model.train()
 
-    blob = bytes((i * 7 + 3) % 256 for i in range(80))
+    blob = bytes((i * 7 + 3) % 256 for i in range(80_003))
     kwargs = dict(
         set_name="T1_eval",
         expected_slot=1,
@@ -774,8 +775,8 @@ def test_unpinned_per_query_causal_routing_and_read_only_restore():
         device=device,
         layer=1,
         prefix_len=8,
-        n_slices=2,
-        slice_bytes=16,
+        n_slices=3,
+        slice_bytes=20_000,
         max_eval_bytes=len(blob),
     )
     result = p35._evaluate_unpinned_per_query(
@@ -783,19 +784,19 @@ def test_unpinned_per_query_causal_routing_and_read_only_restore():
     )
     assert result["status"] == "MEASURED"
     assert result["mode"] == "unpinned_per_query"
-    assert result["n_units"] == 2 and result["n_bytes"] == 32
-    assert len(result["per_query"]) == 2
+    assert result["n_units"] == 3 and result["n_bytes"] == 60_000
+    assert len(result["per_query"]) == 3
     assert result["expected_slot"] == 1
     assert result["slot_counts"] == [sum(1 for r in result["per_query"] if r["slot"] == s) for s in range(4)]
     assert sum(result["slot_counts"]) == result["n_units"]
     assert result["dominant_slot"] in range(4)
-    assert result["purity"] == pytest.approx(max(result["slot_counts"]) / 2.0)
+    assert result["purity"] == pytest.approx(max(result["slot_counts"]) / 3.0)
     assert 0.0 <= result["routing_accuracy"] <= 1.0
     assert math.isfinite(result["bpb"]) and result["bpb"] > 0.0
     assert result["se_bpb"] >= 0.0
     assert result["bpb"] == pytest.approx(cl_eval.bpb_from_nats(result["nats_per_byte"]))
     for record in result["per_query"]:
-        assert record["n_bytes"] == 16
+        assert record["n_bytes"] == 20_000
         assert record["expected_slot"] == 1
         assert record["nats_per_byte"] > 0.0
 
@@ -805,6 +806,7 @@ def test_unpinned_per_query_causal_routing_and_read_only_restore():
     after = _router_tensor_snapshot(stack)
     for name, values in before.items():
         assert np.array_equal(after[name], values), name
+
 
     # Perturbing bytes after prefix_len in slice 0 must not change its routed
     # slot (and must not affect slice 1's routing/NLL).
@@ -822,12 +824,12 @@ def test_unpinned_per_query_causal_routing_and_read_only_restore():
 
     # Adding another domain/query must not alter the first domain's per-slice
     # routing or CE.
-    other = bytes((i * 11 + 5) % 256 for i in range(80))
+    other = bytes((i * 11 + 5) % 256 for i in range(80_003))
     combined = p35._evaluate_unpinned_per_query(
         adapter, stack, model, data={"A": blob, "B": other}, **kwargs
     )
     recs_a = [r for r in combined["per_query"] if r["domain"] == "A"]
-    assert len(recs_a) == 2
+    assert len(recs_a) == 3
     for original, again in zip(result["per_query"], recs_a):
         assert original["slot"] == again["slot"]
         assert original["nats_per_byte"] == pytest.approx(again["nats_per_byte"])
@@ -893,6 +895,79 @@ def test_unpinned_per_query_causal_routing_and_read_only_restore():
     after = _router_tensor_snapshot(stack)
     for name, values in before.items():
         assert np.array_equal(after[name], values), name
+
+
+@requires_torch
+def test_v3_majority_and_unpinned_cpu_routing_use_all_sixteen_slices(monkeypatch):
+    model, stack = _make_tiny_stack(routing="proto", seed=23)
+    _seed_proto_bank(stack, seed=31)
+    device = torch.device("cpu")
+    raw = bytes((i * 19 + 7) % 256 for i in range(ce_ruler.min_disjoint_bytes(16, 20_000)))
+
+    # Majority routing samples the whole large synthetic domain on CPU.
+    majority = p35._majority_slot_for_blob(
+        stack, model, raw, device=device, layer=1, seq_len=32, max_windows=16
+    )
+    assert majority in range(4)
+    corpus = types.SimpleNamespace(
+        task_eval_bytes=lambda _task: raw,
+        fw_retain_bytes=raw,
+        synth_eval_cards={},
+    )
+    routing = p35._record_proto_eval_routing(
+        stack,
+        model,
+        corpus,
+        types.SimpleNamespace(
+            eval_dir_path="/path/that/does/not/exist",
+            eval_shift_dir_path="/path/that/also/does/not/exist",
+            max_eval_bytes=len(raw),
+        ),
+        device,
+        layer=1,
+        seq_len=32,
+        max_windows=16,
+    )
+    assert sum(routing["T1_eval"]["counts"]) == 16
+    assert routing["T1_eval"]["dominant_slot"] in range(4)
+
+    # Keep the smoke focused on CE v3 slicing/routing/counts; route decisions
+    # and restoration still run through the real CPU model and proto router.
+    monkeypatch.setattr(p35.ce_ruler, "_slice_ce", lambda _adapter, _domain, data: len(data) / 1000.0)
+    result = p35._evaluate_unpinned_per_query(
+        adapter=object(), stack=stack, model=model,
+        data={"synthetic": raw},
+        set_name="synthetic_eval",
+        device=device,
+        layer=1,
+        prefix_len=32,
+        n_experts=4,
+        max_eval_bytes=len(raw),
+        n_slices=16,
+        slice_bytes=20_000,
+        ruler_version=3,
+    )
+    assert result["status"] == "MEASURED"
+    assert result["ce_ruler_version"] == 3
+    assert result["n_slices_per_domain"] == 16
+    assert result["n_units"] == 16
+    assert len(result["per_query"]) == 16
+    assert sum(result["slot_counts"]) == 16
+
+    with pytest.raises(ValueError, match="exactly 16"):
+        p35._evaluate_unpinned_per_query(
+            adapter=object(), stack=stack, model=model,
+            data={"synthetic": [b"x" * 20_001] * 15},
+            set_name="synthetic_eval",
+            device=device,
+            layer=1,
+            prefix_len=32,
+            n_experts=4,
+            n_slices=16,
+            slice_bytes=20_000,
+            ruler_version=3,
+        )
+
 
 
 @requires_torch

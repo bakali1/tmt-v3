@@ -97,6 +97,33 @@ def test_v3_ruler_is_opt_in_and_enforces_disjoint_minimum():
         )
 
 
+def test_v3_requires_configured_count_for_explicit_slices_and_integer_config():
+    from tmt3.eval.ce_ruler import CESlice, PHASE5_RULER_VERSION, validate_ruler_config
+
+    model = FixedModel(four_symbol_probs([0.25] * 4))
+    data = b"x" * (SLICE + 1)
+    with pytest.raises(ValueError, match="exactly 16"):
+        evaluate_ce(
+            model,
+            [CESlice("d", data) for _ in range(15)],
+            n_slices=16,
+            ruler_version=PHASE5_RULER_VERSION,
+        )
+    with pytest.raises(ValueError, match="20001"):
+        evaluate_ce(
+            model,
+            [CESlice("d", b"x" * 100) for _ in range(16)],
+            n_slices=16,
+            ruler_version=PHASE5_RULER_VERSION,
+        )
+    for bad in (3.0, 3.5, True):
+        with pytest.raises(ValueError, match="integer"):
+            validate_ruler_config(bad)
+    for bad in (2.0, 2.5, False):
+        with pytest.raises(ValueError, match="integer"):
+            validate_ruler_config(16, bad)
+
+
 def test_ce_se_shrinks_with_slice_count():
     p = np.array([0.5, 0.3, 0.15, 0.05])      # data
     q = np.array([0.6, 0.25, 0.1, 0.05])      # model: same support, wrong shape

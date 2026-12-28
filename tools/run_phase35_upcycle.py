@@ -90,6 +90,20 @@ def _parse_task_order(spec: str | None) -> tuple[str, ...]:
             f"--task-order must be a permutation of {','.join(TASK_ORDER)}, got {spec!r}"
         )
     return parts
+
+
+def _validate_v3_task_eval_bytes(corpus, n_slices: int) -> int:
+    """Fail before model construction when a real task cannot support CE v3."""
+    required = ce_ruler.min_disjoint_bytes(n_slices, cl_eval.DEFAULT_SLICE_BYTES)
+    for task in TASK_ORDER:
+        available = len(corpus.task_eval_bytes(task))
+        if available < required:
+            raise ValueError(
+                f"CE ruler v3 task domain {task}_eval has {available:,} bytes; "
+                f"needs at least {required:,} bytes for "
+                f"{n_slices} disjoint {cl_eval.DEFAULT_SLICE_BYTES:,}-byte slices"
+            )
+    return required
 ADR0027_CAP = 0.15
 CORE_V1_PARAMS = 49_362_560
 LN2 = math.log(2.0)
@@ -1692,10 +1706,10 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
     max_eval_bytes = _take(
         ("max_eval_bytes",), default=cl_eval.DEFAULT_MAX_EVAL_BYTES
     )
-    n_slices = int(_take(("n_slices",), default=cl_eval.DEFAULT_N_SLICES))
+    n_slices = _take(("n_slices",), default=cl_eval.DEFAULT_N_SLICES)
     slice_bytes = int(_take(("slice_bytes",), default=cl_eval.DEFAULT_SLICE_BYTES))
     ruler_version, n_slices = ce_ruler.validate_ruler_config(
-        n_slices, int(_take(("ruler_version", "ce_ruler_version"), default=2))
+        n_slices, _take(("ruler_version", "ce_ruler_version"), default=2)
     )
     slice_mode = ce_ruler._validate_slice_mode(
         _take(("slice_mode",), default=ce_ruler.DEFAULT_SLICE_MODE)
@@ -1908,6 +1922,19 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
                         f"unsupported unpinned data for domain {domain!r}: "
                         f"{type(value).__name__}"
                     )
+                if ruler_version == ce_ruler.PHASE5_RULER_VERSION:
+                    if len(slice_list) != n_slices:
+                        raise ValueError(
+                            f"CE ruler v3 domain {domain!r} has {len(slice_list)} "
+                            f"explicit slices; requires exactly {n_slices}"
+                        )
+                    for slice_index, slice_data in enumerate(slice_list):
+                        if len(slice_data) < slice_bytes + 1:
+                            raise ValueError(
+                                f"CE ruler v3 domain {domain!r} slice {slice_index} "
+                                f"has {len(slice_data)} bytes; needs at least "
+                                f"{slice_bytes + 1} for {slice_bytes} scored bytes"
+                            )
                 exp_domain = _resolve_unpinned_expected_slot(
                     expected_slot, expected_slots, domain, set_name
                 )
@@ -1961,7 +1988,14 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
             bpb = float(cl_eval.bpb_from_nats(nats)) if math.isfinite(nats) else float("nan")
             se_bpb = float(cl_eval.bpb_from_nats(se)) if math.isfinite(se) else float("nan")
             n_bytes = int(n_bytes_total)
-            if len(records) >= 2 and all(len(ces) >= 2 for ces in per_domain_ces.values()):
+            required_per_domain = (
+                n_slices
+                if ruler_version == ce_ruler.PHASE5_RULER_VERSION
+                else 2
+            )
+            if len(per_domain_ces) > 0 and all(
+                len(ces) >= required_per_domain for ces in per_domain_ces.values()
+            ):
                 status = "MEASURED"
             else:
                 status = "SKIPPED"
@@ -2936,6 +2970,12 @@ def run_cl_eval(args) -> dict[str, Any]:
         _validate_hf_upload_target(hf_repo, hf_prefix)
 
     corpus = cl_data.load_corpus(Path(args.cl_data_dir), verify_disjoint=True)
+    ruler_version, ce_slices = ce_ruler.validate_ruler_config(
+        getattr(args, "ce_slices", cl_eval.DEFAULT_N_SLICES),
+        getattr(args, "ce_ruler_version", 2),
+    )
+    if ruler_version == ce_ruler.PHASE5_RULER_VERSION:
+        _validate_v3_task_eval_bytes(corpus, ce_slices)
     prereg = _prereg_dict(args, mode=f"cl_eval:{cl_arm}", data_identity=corpus.file_identity())
     prereg_hash = hash_payload(prereg)
     if args.print_prereg_hash or args.dry_run:
@@ -3064,6 +3104,9 @@ def run_cl_eval(args) -> dict[str, Any]:
     core_count_init = int(
         sum(p.numel() for n, p in model.named_parameters() if not n.startswith("moe."))
     )
+    # Count resident expert tensors directly from the attached stack. This
+    # includes every allocated slot (including the replay-reserved expert) and
+    # honors heterogeneous ranks; the denominator is the loaded core itself.
     allocated_init = int(stack.expert_parameter_count())
     cap_check = check_adr0027_allocated_cap(
         allocated_init,
