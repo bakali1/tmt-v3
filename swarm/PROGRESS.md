@@ -12,6 +12,9 @@
 | UTC Window | Completed | Active (arch / rima / agro) | 429 / Timeouts | Parked (`NEEDS_HUMAN`) | `archlinux` Avail RAM / Disk | `rima` Avail RAM / Disk | `agroaudit` Status | Notes |
 |---|---|---|---|---|---|---|---|---|
 | `00:23Z` (T0) | 0 | 0 / 0 / 0 | 0 / 0 | 2 notes | `6.5Gi` / `40G` | probing | `unreachable` | Hub initialized on `wip/swarm-hub-dec28`, 45m heartbeat armed. |
+| `00:33Z` | 1 (`S6-01`, pending critic) | 3 / 1 / 0 | 1 quota-limit / 0 | 3 items | `5.7Gi` / `40G` | probing | `unreachable` | `S6-02` hit `Free usage limit reached` on OpenCode Flint free tier. Paused new spawns; waiting for in-flight workers + `01:08Z` heartbeat retry. |
 
 ## Wave Log
 - **T0 (`00:23Z`):** Initialized swarm hub (`board.json`, `locks.json`, `NEEDS_HUMAN.md`, `PROGRESS.md`). Launching Wave 1 (S1 rima probe, S4 paper scout, S6 ADR drift audit, S2 moe/cl audit).
+- **`00:32Z`:** `S6-01` completed (`wip/swarm-s6-adr-drift @ bd28b9c`). Launched independent Flint critic `S6-01-critic` (Phase 3 claim looks stale) and `S6-02-cleanup-plan`.
+- **`00:33Z`:** `S6-02-cleanup-plan` failed with OpenCode `Free usage limit reached`. Backing off; NOT switching models per user override.
