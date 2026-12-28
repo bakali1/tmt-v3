@@ -237,3 +237,25 @@ def test_het_r32_param_budget_alpha_scaling_and_t1_to_s0_routing():
     assert prereg["task_order"] == ["T3", "T2", "T1"]
     assert prereg["expert_ranks"] == [32, 16, 16, 16]
     assert prereg["reserve_replay_slot"] is True
+
+
+def test_oracle_rejects_permuted_replay_labels():
+    args = p35.build_parser().parse_args([
+        "--mode", "cl_eval", "--cl-arm", "B0", "--task-order", "T3,T2,T1",
+    ])
+    with pytest.raises(ValueError, match="oracle replay"):
+        p35.run_cl_eval(args)
+
+
+def test_driver_timeout_while_stdout_open(tmp_path):
+    import signal
+    import p5_o1_driver as driver
+
+    path = tmp_path / "output.log"
+    rc, out = driver.run_cmd(
+        [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(5)"],
+        timeout=1, log_path=path,
+    )
+    assert rc == -signal.SIGKILL
+    assert out == path.read_text() == "ready\n"
+    assert driver.ACTIVE_PROC[0] is None

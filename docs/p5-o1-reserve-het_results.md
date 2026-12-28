@@ -64,9 +64,32 @@ Run on `Tesla T4` (`torch 2.14.1+cu130`, `BASE_SUBSTRATE`, `split_layer=6`, `fp1
 
 - At `max_eval_bytes=128000`, T1 slice #1 starts at byte **36,000**. Its opening RST prose is `doing a ``close``). Your socket is likely to hang.` In the frozen arm and all three reserve-replay arms, this slice routes to T3. The slice-level T1 penalty is **0.5908–0.6039 bpb**. This is an observed routing/score association; it does not establish that the route alone caused the full-run T1 differences.
 - Broader prefix check: **0 of 48** sampled disjoint T1 prefixes per adapter routed to T3. The evidence points to an isolated slice-specific route in this check, not a broad prefix-routing pattern. The sample is limited to these 48 prefixes and adapters.
-- Matched Rima FP32 checks recorded T1 deltas of **−0.000969** (forced, 120k), **−0.000841** (forced, 128k), and **+0.000537** (unpinned). These small signed differences are reported as observed matched-run results; they do not by themselves identify a causal effect of forcing or slice budget.
-- Chronological s1-isolation check: `FW_RET=1.384973`; `SYNTH=5.7695`, compared with `5.7697` for `CL_rsv_rev_s0` in the table above. The 0.0002 bpb synthetic difference is an observed comparison, not evidence that isolation caused it.
-- The previous secondary `ce_v1_legacy` evaluation repeated the full ruler pass while adding no decision-relevant output. It has been removed from the runtime path; historical values in this document remain intact.
+- Matched rima FP32 T1 deltas (reserve s0 minus frozen s0) were **−0.000969** forced at 120k, **−0.000841** forced at 128k and **+0.000537** unpinned at 128k. Moving the evaluation windows accounts for nearly all of the apparent −0.0544 gain.
+- The 72 paired CE values were identical at 128k. Both rulers chose the same three disjoint windows. The duplicate pass was removed. New runs record the bound in `eval_max_bytes` and wall seconds in `evaluation.stages`, including T0. Copied stages record zero.
+
+#### Chronological replay-slot check (seed 0)
+
+FW_RET used slot 1 after each training stage. Columns follow training time, so the reverse run ends at after_T1.
+
+| Order and metric | T0 | Stage 1 | Stage 2 | Stage 3 |
+|---|---:|---:|---:|---:|
+| T1,T2,T3 FW_RET | 1.391924 | 1.393338 | 1.387542 | 1.384973 |
+| T3,T2,T1 FW_RET | 1.391924 | 1.393341 | 1.387541 | 1.384973 |
+| T1,T2,T3 SYNTH | 6.804921 | 5.803809 | 5.879333 | 5.7695 |
+| T3,T2,T1 SYNTH | 6.804921 | 5.803993 | 5.879164 | 5.7697 |
+
+#### Matched joint reference on rima (FP32, 128k)
+
+All three saved joint adapters have a single expert. Forced and routed scoring both use slot 0. The same 1,024-byte prefixes and 20,000 scored bytes per slice were used at offsets 0, 36,000 and 72,000.
+
+| Joint seed | T1 | T2 | T3 | FW_RET |
+|---|---:|---:|---:|---:|
+| 0 | 1.1823 | 1.4448 | 1.4750 | 1.4062 |
+| 1 | 1.1867 | 1.4406 | 1.4742 | 1.4070 |
+| 2 | 1.1855 | 1.4404 | 1.4793 | 1.4069 |
+
+The matched forced T1 gap at seed 0 is about +0.0776 bpb (reserve 1.2599 vs joint 1.1823). The historical joint score 1.2404 used 120k.
+
 - **Cross-run note (`128k` vs `120k`):** Historical `adr0006`/`B1`/`B3` runs used `max_eval_bytes=120000` (`stride=33333`). On `T0`, `128k` scored: `T1_eval=1.9935` (`+0.0141` vs `1.9794` at `120k`), `T2_eval=1.6425`, `T3_eval=1.7044`, `fw_retain_eval=1.3919`, `synth_fact_eval=6.8049`, `probes_eval=1.2852`, `probes_eval_shift=1.3078`. `ACQUIRE.T1` was **`-0.7311` to `-0.7401`** in these runs. These cross-run values are retained as historical measurements; the byte-budget offset and slice-specific route above prevent treating the comparison alone as causal evidence for a slot-isolation gain.
 
 ### 4. Key Takeaways

@@ -2896,6 +2896,8 @@ def run_cl_eval(args) -> dict[str, Any]:
     if reserve_replay_slot_flag and cl_arm not in ("B2_PROTO", "B2_COSINE_PROTO"):
         raise ValueError("--reserve-replay-slot requires --cl-arm B2_PROTO or B2_COSINE_PROTO")
     task_order = _parse_task_order(getattr(args, "task_order", None))
+    if task_order != TASK_ORDER and cl_arm == "B0":
+        raise ValueError("B0 oracle replay labels require canonical --task-order")
     if task_order != TASK_ORDER and order_free_joint:
         raise ValueError("--task-order cannot be combined with --order-free-joint")
 

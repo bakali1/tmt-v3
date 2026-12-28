@@ -89,7 +89,7 @@ def write_status(status: dict[str, Any]) -> None:
         tmp.replace(STATUS_PATH)
 
 
-def run_cmd(cmd: list[str], *, timeout: int | None = None, log_path: Path | None = None) -> tuple[int, str]:
+def run_cmd(cmd: list[str], *, timeout: float | None = None, log_path: Path | None = None) -> tuple[int, str]:
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -103,21 +103,29 @@ def run_cmd(cmd: list[str], *, timeout: int | None = None, log_path: Path | None
         ACTIVE_PROC[0] = proc
     chunks: list[str] = []
     lf = log_path.open("a", encoding="utf-8") if log_path else None
-    try:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            chunks.append(line)
-            if lf:
-                lf.write(line)
-                lf.flush()
-        rc = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    # A silent process can block readline before wait() ever runs.
+    def expire() -> None:
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
+            os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        rc = -9
+
+    timer = threading.Timer(timeout, expire) if timeout is not None else None
+    if timer:
+        timer.start()
+    try:
+        assert proc.stdout is not None
+        with proc.stdout:
+            for line in proc.stdout:
+                chunks.append(line)
+                if lf:
+                    lf.write(line)
+                    lf.flush()
+        rc = proc.wait()
     finally:
+        if timer:
+            timer.cancel()
+            timer.join()
         if lf:
             lf.close()
         with STATE_LOCK:
@@ -128,6 +136,8 @@ def run_cmd(cmd: list[str], *, timeout: int | None = None, log_path: Path | None
 
 def get_colab_usage() -> tuple[float | None, int | None, str]:
     rc, out = run_cmd([COLAB_BIN, "usage"], timeout=45)
+    if rc != 0:
+        return None, None, out.strip()
     bal = None
     act = None
     m_bal = re.search(r"Current balance:\s*([0-9]+(?:\.[0-9]+)?)", out)
@@ -569,17 +579,18 @@ def main() -> int:
 
     stop_flag = threading.Event()
     wd = threading.Thread(target=watchdog_loop, args=(start_balance, stop_flag), daemon=True)
-    vm_started = False
+    start_attempted = False
     try:
         status["phase"] = "starting_vm"
         write_status(status)
+        # A timed-out start may already have allocated the named VM.
+        start_attempted = True
         rc, out = run_cmd([COLAB_BIN, "start", "-s", SESSION_NAME, "--gpu", "T4"], timeout=180)
         log(f"colab start rc={rc}: {out.strip()[:400]}")
         if rc != 0:
             status["exit_reason"] = f"colab_start_failed_rc_{rc}"
             status["start_out"] = out[-1000:]
             return 1
-        vm_started = True
         wd.start()
 
         # Upload HF token safely (never read or print its contents!)
@@ -701,7 +712,7 @@ def main() -> int:
         status["phase"] = "stopping"
         status["end_utc"] = utciso()
         write_status(status)
-        if vm_started:
+        if start_attempted:
             stop_and_verify_vm(status)
         status["phase"] = "done"
         write_status(status)
