@@ -56,7 +56,8 @@ def _baseline_logprobs_combined(self, combined: bytes) -> np.ndarray:
 def _score(adapter: ArmLogprobs, data: bytes) -> float:
     lp = adapter.logprobs(data)
     target = np.frombuffer(data, dtype=np.uint8)
-    return float(-lp[1:, target[1:]].mean() / math.log(2.0))
+    positions = np.arange(1, len(data))
+    return float(-lp[positions, target[1:]].mean() / math.log(2.0))
 
 
 def main() -> None:
@@ -84,19 +85,19 @@ def main() -> None:
             adapter._logprobs_combined = types.MethodType(
                 _baseline_logprobs_combined, adapter
             )
-        # Warm model kernels before timing; time only the repeated-slice evals.
-        first = _score(adapter, data)
+        # Warm separately; time all four identical stage evaluations below.
+        _score(adapter, data)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         t0 = time.perf_counter()
-        values = [first] + [_score(adapter, data) for _ in range(3)]
+        values = [_score(adapter, data) for _ in range(4)]
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         runs[name] = time.perf_counter() - t0
         scores[name] = values
     delta = max(abs(a - b) for a, b in zip(scores["before"], scores["after"]))
     speedup = runs["before"] / runs["after"]
-    print(f"device={device.type} stages=4 slice_bytes={len(data)} block=512")
+    print(f"device={device.type} measured_stages=4 warmups=1 slice_bytes={len(data)} block=512")
     print(f"before_seconds={runs['before']:.6f}")
     print(f"after_seconds={runs['after']:.6f}")
     print(f"speedup={speedup:.4f}x")

@@ -1169,10 +1169,12 @@ def test_arm_logprobs_reuses_token_tensors_without_changing_slice_scores():
     )
 
     first = adapter.logprobs(data)
-    first_ce = -first[1:, np.frombuffer(data, dtype=np.uint8)[1:]].mean()
+    positions = np.arange(1, len(data))
+    targets = np.frombuffer(data, dtype=np.uint8)[1:]
+    first_ce = -first[positions, targets].mean()
     assert adapter._token_tensor_cache_hits == 0
     second = adapter.logprobs(data)
-    second_ce = -second[1:, np.frombuffer(data, dtype=np.uint8)[1:]].mean()
+    second_ce = -second[positions, targets].mean()
 
     np.testing.assert_array_equal(first, second)
     assert first_ce == second_ce
