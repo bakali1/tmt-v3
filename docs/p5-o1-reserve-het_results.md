@@ -127,3 +127,63 @@ Carried forward from `docs/p5-prereq-0cu_results.md` on the immutable anchor (`s
 - The high-norm collapsed cluster (`>0.90` cosine similarity, core 57-byte clique + bridge `0xd2`, L2 norm mean `4.0812` vs complement `1.6462`) is **not** purely unused-byte drift.
 - Active bytes sharing the cluster include printable **`0x7b` (`{`, `125,175` hits in Phase 3.5 — mostly coding)**, **`0x09` (tab, `1,886` hits)**, and **`0x0d` (CR, `34` hits)**.
 - Total corpus share stays small (`phase4a`: `0.0061%` main 58 / `0.0164%` union 68; `phase35_data`: `0.2510%` main 58 / `0.2614%` union 68; `probes_128k`: **`0%`**), so it does **not** explain `probes`/`shift` drag, but should be noted for coding-heavy workloads.
+
+## Arm 4 follow-up · 2026-12-28
+
+One isolated Paid T4 run of `CL_rsv_het_r32_s0` from `b6e1162a` used
+seed 0, T1 → T2 → T3, 600 steps per task, centered cl_train threshold 0.20,
+frozen task slots and replay slot 1 excluded from freezing. The adapter used
+5,222,400 parameters (10.58% of 49,362,560). Ranks were 32/16/16/16.
+All 3,127 first-stage task assignments went to slot 0.
+
+### Matched 128k evaluation
+
+| bpb | Arm 4 majority | Uniform reserve s0 | Joint 4x s0 |
+|---|---:|---:|---:|
+| T1 | 1.215111 | 1.259880 | 1.182313 |
+| T2 | 1.430632 | 1.430633 | 1.444763 |
+| T3 | 1.483718 | 1.483718 | 1.474986 |
+| FW_RET | 1.384968 | 1.384973 | 1.406154 |
+| SYNTH | 5.769643 | 5.769517 | unavailable |
+| Probes | 1.334643 | 1.334629 | unavailable |
+| Shift | 1.347090 | 1.347082 | unavailable |
+
+T1 improved by 0.04477 bpb against uniform reserve and remained 0.03280
+above joint. Joint was rescored on the MX150 in FP32, while reserve runs
+used T4 FP16 AMP. These are single-seed comparisons. Final T2 routed 3/3
+to slot 2. BWT majority was 0.000000, unpinned +0.072756, delta +0.072756.
+
+| T1 window start | Unpinned slot | Unpinned bpb | Majority slot 0 bpb |
+|---:|---:|---:|---:|
+| 0 | 0 | 1.354002 | 1.354002 |
+| 36,000 | 3 | 1.792012 | 1.137208 |
+| 72,000 | 0 | 1.154123 | 1.154123 |
+
+Each 20,000-byte scored window has a 1,024-byte routing prefix. The middle
+RST-prose window still routed to T3. Its slot-0 score is inferred from three
+times the equally weighted majority mean minus the two agreeing windows.
+The implied penalty is 0.654804 bpb. No extra forced run was performed.
+
+| Stage | Train seconds | Eval seconds |
+|---|---:|---:|
+| T0 | — | 408.559 |
+| T1 | 367.116 | 420.584 |
+| T2 | 285.055 | 400.893 |
+| T3 | 288.888 | 412.341 |
+| Total | 941.059 | 1,642.377 |
+
+Internal elapsed 2,622.122 s, residual 38.686 s. The final frozen set was
+[0, 2, 3]. Previously frozen slots checked after T2 and T3 were bit-identical
+(max absolute difference 0). Zero synth/FW skips, graph breaks, recompiles,
+overflows or skipped steps. The VM terminated at 15:32:49 UTC and the
+15:33:42 settlement showed 207.05 → 206.09 CU (0.96 of 1.60 CU), no assignments.
+
+Re-downloaded and SHA-256 verified under
+`bakali1/p4b-verify-scratch/phase5_o1_reserve_het/arm4_het_r32_s0/`.
+
+| File | SHA-256 |
+|---|---|
+| CL_rsv_het_r32_s0.json | `cb7c2d0445ebcbc3ac21f883301a55a13ea2026e7042d991e39213ba151d9c62` |
+| adapter.npz | `82ce57b7090e45641943cf12f407aa5bb0ffb0f2d89613a1b3f97f87a9ec5d9f` |
+| config.json | `3fef5491fb72a8e2cfb598c63cfde34a8ead41cfb6e34e3c466257e27bd0fa64` |
+| manifest.json | `7d385dae4bd468840c633ecb1cf9130198a105b01fe068977baceadff230b14f` |
