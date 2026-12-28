@@ -38,7 +38,7 @@
       "domain": "S1",
       "priority": "P0",
       "host": "rima",
-      "status": "queued",
+      "status": "running",
       "retries": 0,
       "title": "Probe rima repo state, Python/CUDA/pytest env, disk/RAM, and HF CLI availability",
       "branch": "read-only"
@@ -98,8 +98,8 @@
       "domain": "S2",
       "priority": "P0",
       "host": "archlinux",
-      "status": "queued",
-      "retries": 0,
+      "status": "paused_quota",
+      "retries": 1,
       "title": "Deep bug & AI-slop audit of src/tmt3/moe/ and src/tmt3/cl/",
       "branch": "wip/swarm-s2-bugs-slop"
     },
@@ -158,8 +158,8 @@
       "domain": "S4",
       "priority": "P0",
       "host": "archlinux",
-      "status": "queued",
-      "retries": 0,
+      "status": "paused_quota",
+      "retries": 1,
       "title": "Fetch & HTTP-200 verify 2024-2026 papers from arXiv, OpenAlex, Semantic Scholar, ACL Anthology",
       "branch": "wip/swarm-s4-research"
     },
@@ -208,18 +208,19 @@
       "domain": "S6",
       "priority": "P0",
       "host": "archlinux",
-      "status": "queued",
+      "status": "needs_critic",
+      "commit": "bd28b9cf8fbf3102c576bd6b1fced40601b2bdbd",
       "retries": 0,
       "title": "Reconcile TMT-3-VISION, MASTER-PLAN, ADRs, RESULTS vs live code @ f205eab3",
-      "branch": "wip/swarm-s6-hygiene"
+      "branch": "wip/swarm-s6-adr-drift"
     },
     {
       "id": "S6-02-cleanup-plan",
       "domain": "S6",
       "priority": "P1",
       "host": "archlinux",
-      "status": "queued",
-      "retries": 0,
+      "status": "paused_quota",
+      "retries": 1,
       "title": "Read-only archive/cleanup guide (0 deletions): worktrees, branches, HF scratch prefixes",
       "branch": "wip/swarm-s6-hygiene"
     }
