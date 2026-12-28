@@ -45,6 +45,10 @@ while IFS= read -r -d '' f; do
       ;;
   esac
   case "$lower" in
+    swarm/board.jsonl)
+      # This line-oriented operational board contains metadata only. Keep the
+      # repository-wide *.jsonl corpus guard for every other tracked path.
+      ;;
     *.pt|*.pth|*.ckpt|*.safetensors|*.npz|*.npy|*.bin|*.onnx|*.gguf|*.h5|*.pkl)
       hit "$f" "checkpoint/weight blob extension"
       continue

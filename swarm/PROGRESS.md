@@ -1,5 +1,15 @@
 # Swarm Progress & Reliability Log
 
+## New run: Iceman preflight (2026-12-28T23:53:39Z)
+
+- **T0:** `2026-12-28T23:53:39Z`; hard stop `2026-12-29T11:53:39Z`.
+- **Worker model:** `opencode/iceman-free` only. `opencode-go/iceman-contributor-free` was not present in the enabled model catalog; not probed. OpenCode `v2.6.7`.
+- **Minimal call:** exact response `PREFLIGHT_OK`, command exit `0`, reported OpenCode step finish reason `stop`, about `1.1s`, cost `0`.
+- **Burst probe:** 13 small calls were accidentally issued instead of the charter's maximum 12 (concurrency batches 1, 2, 2, 4, 4). All command exits were `0`; no `429` or `Free usage limit` text appeared. Per-call step finish details were not captured for this probe. No reset timestamp observed.
+- **Guard check:** no `swarm-leaf` configuration or recursion-deny policy exists in this checkout; depth-2 deny was not verified. Do not launch recursive workers until configured and tested.
+- **Hosts:** current linked environment (agroaudit) reachable; local telemetry at preflight was 1.5 GiB available RAM, memory PSI `avg10=0.00`, 13 GiB disk free. `rima` link reachable (no remote telemetry collected). `archlinux` link unreachable. `p5-o1-driver.service` was inactive on the current host.
+- **State:** no workers launched in this run. Existing records below this section describe an earlier Flint run and retain their original T0/model metadata.
+
 - **Swarm:** `tmt3-flint-zero-cu-2026-12-28`
 - **T0:** `2026-12-28T00:23:13Z`
 - **Timebox End:** `2026-12-28T12:23:13Z` (`12h00m`)
