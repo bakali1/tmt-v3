@@ -1337,6 +1337,14 @@ def test_tiny_proto_cl_eval_logs_both_file_majority_and_unpinned_per_query(tmp_p
     assert res["status"] == "COMPLETED"
     assert res["cl_arm"] == "B2_PROTO"
     assert res["training"]["global_step"] == 1
+    assert res["eval_max_bytes"] == 80100
+    times = res["evaluation"]["stages"]
+    assert times["T0"] > 0 and times["after_T1"] > 0
+    assert times["after_T2"] == times["after_T3"] == 0
+    assert res["evaluation"]["elapsed_s"] == sum(times.values())
+    for task in ("T1", "T2", "T3"):
+        assert res["training"]["stages"][task]["eval_elapsed_s"] == times[f"after_{task}"]
+    assert all("ce_v1_legacy" not in point for point in res["eval"].values())
     assert "unpinned_per_query" in res["derived"]
 
     required_entry_keys = {
