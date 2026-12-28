@@ -1113,11 +1113,16 @@ def test_eval_routes_synth_and_fw_slot_probes_before_scoring_and_restores(
         return slot
 
     eval_calls: list[tuple[tuple[str, ...], int]] = []
+    eval_ruler_calls: list[tuple[tuple[str, ...], int, int]] = []
 
-    def fake_eval(adapter, blobs, *, all_train_bytes, ngram_sample, max_eval_bytes):
+    def fake_eval(
+        adapter, blobs, *, all_train_bytes, ngram_sample, max_eval_bytes,
+        n_slices=3, ruler_version=2,
+    ):
         names = tuple(sorted(blobs))
         active = int(stack.router._proto_idx.reshape(-1)[0].item())
         eval_calls.append((names, active))
+        eval_ruler_calls.append((names, n_slices, ruler_version))
         if len(names) == 1 and names[0] in corpus.task_bytes:
             task = names[0]
             return {
@@ -1160,6 +1165,8 @@ def test_eval_routes_synth_and_fw_slot_probes_before_scoring_and_restores(
         torch.device("cpu"),
         all_train_bytes=b"all train bytes",
         ngram_sample=b"ngram sample",
+        n_slices=16,
+        ruler_version=3,
     )
 
     # Primary probe routing is unchanged (probe-set slot 0).
@@ -1177,6 +1184,11 @@ def test_eval_routes_synth_and_fw_slot_probes_before_scoring_and_restores(
     ]
     assert probe_calls.count(0) == 2
     assert probe_calls.count(3) == 2
+    assert len(eval_ruler_calls) >= 7
+    assert all(n_slices == 16 and version == 3 for _, n_slices, version in eval_ruler_calls)
+    assert {names for names, _, _ in eval_ruler_calls} >= {
+        ("probe.txt",), ("probe.json",), ("T1",), ("T2",), ("T3",),
+    }
     # synth_fact_eval is routed before scoring, logged accurately, then
     # _proto_idx is restored to the pre-synth value (fw_retain slot 3).
     assert point["synth_fact_eval"]["routed_expert"] == 2

@@ -1428,6 +1428,8 @@ def evaluate_stage_moe(
     *,
     all_train_bytes: bytes | None = None,
     ngram_sample: bytes | None = None,
+    n_slices: int = cl_eval.DEFAULT_N_SLICES,
+    ruler_version: int = 2,
 ) -> dict[str, Any]:
     """Full primary (+ optional generation) eval at one stage.
 
@@ -1478,6 +1480,8 @@ def evaluate_stage_moe(
             all_train_bytes=all_train_bytes,
             ngram_sample=ngram_sample,
             max_eval_bytes=cfg.max_eval_bytes,
+            n_slices=n_slices,
+            ruler_version=ruler_version,
         )
         result["path_name"] = Path(path).name
         result["files"] = sorted(blobs)
@@ -1496,6 +1500,8 @@ def evaluate_stage_moe(
             all_train_bytes=all_train_bytes,
             ngram_sample=ngram_sample,
             max_eval_bytes=cfg.max_eval_bytes,
+            n_slices=n_slices,
+            ruler_version=ruler_version,
         )
         if result.get("status") == "MEASURED":
             point[f"{task}_eval"] = {
@@ -1536,6 +1542,8 @@ def evaluate_stage_moe(
         all_train_bytes=all_train_bytes,
         ngram_sample=ngram_sample,
         max_eval_bytes=cfg.max_eval_bytes,
+        n_slices=n_slices,
+        ruler_version=ruler_version,
     )
     retention_result["files"] = ["fw_retain_eval.txt"]
     retention_result["routed_expert"] = fw_retain_routed
@@ -1560,6 +1568,8 @@ def evaluate_stage_moe(
                         all_train_bytes=all_train_bytes,
                         ngram_sample=ngram_sample,
                         max_eval_bytes=cfg.max_eval_bytes,
+                        n_slices=n_slices,
+                        ruler_version=ruler_version,
                     )
                 except Exception as exc:  # noqa: BLE001
                     diagnostic = {

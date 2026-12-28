@@ -218,6 +218,7 @@ def evaluate_ce_sets(
     slice_bytes: int = DEFAULT_SLICE_BYTES,
     max_eval_bytes: int | None = DEFAULT_MAX_EVAL_BYTES,
     slice_mode: str = ce_ruler.DEFAULT_SLICE_MODE,
+    ruler_version: int = 2,
 ) -> dict[str, Any]:
     """Score bounded held-out domain blobs through ``tmt3.eval.ce_ruler``.
 
@@ -225,7 +226,12 @@ def evaluate_ce_sets(
     ``ngram_train`` is the bounded deterministic sample for the order-8
     baseline only.
     """
+    ruler_version, n_slices = ce_ruler.validate_ruler_config(
+        n_slices, ruler_version
+    )
     mode = ce_ruler._validate_slice_mode(slice_mode)
+    if ruler_version == ce_ruler.PHASE5_RULER_VERSION and mode != ce_ruler.SLICE_MODE_DISJOINT:
+        raise ValueError("CE ruler v3 requires disjoint slices")
     bounded: dict[str, bytes] = {}
     bounds: dict[str, dict[str, int]] = {}
     for domain, raw in slices.items():
@@ -258,6 +264,7 @@ def evaluate_ce_sets(
         n_slices=n_slices,
         slice_bytes=slice_bytes,
         slice_mode=mode,
+        ruler_version=ruler_version,
     )
     per_domain_bpb = {d: bpb_from_nats(v) for d, v in result.per_domain.items()}
     per_domain_se_bpb = {

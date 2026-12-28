@@ -73,6 +73,57 @@ def test_known_distribution_exact_ce():
     assert r.n_bytes == 3 * SLICE
 
 
+def test_v3_ruler_is_opt_in_and_enforces_disjoint_minimum():
+    from tmt3.eval.ce_ruler import (
+        PHASE5_RULER_VERSION,
+        min_disjoint_bytes,
+        validate_ruler_config,
+    )
+
+    assert validate_ruler_config(3) == (2, 3)
+    assert validate_ruler_config(16, PHASE5_RULER_VERSION) == (3, 16)
+    assert min_disjoint_bytes(16, SLICE) == 340_016
+    with pytest.raises(ValueError, match="16–32"):
+        validate_ruler_config(15, PHASE5_RULER_VERSION)
+    with pytest.raises(ValueError, match="16–32"):
+        validate_ruler_config(33, PHASE5_RULER_VERSION)
+    with pytest.raises(ValueError, match="disjoint"):
+        evaluate_ce(
+            FixedModel(four_symbol_probs([0.25] * 4)),
+            {"d": b"x" * min_disjoint_bytes(16, SLICE)},
+            n_slices=16,
+            ruler_version=PHASE5_RULER_VERSION,
+            slice_mode="legacy_overlap",
+        )
+
+
+def test_v3_requires_configured_count_for_explicit_slices_and_integer_config():
+    from tmt3.eval.ce_ruler import CESlice, PHASE5_RULER_VERSION, validate_ruler_config
+
+    model = FixedModel(four_symbol_probs([0.25] * 4))
+    data = b"x" * (SLICE + 1)
+    with pytest.raises(ValueError, match="exactly 16"):
+        evaluate_ce(
+            model,
+            [CESlice("d", data) for _ in range(15)],
+            n_slices=16,
+            ruler_version=PHASE5_RULER_VERSION,
+        )
+    with pytest.raises(ValueError, match="20001"):
+        evaluate_ce(
+            model,
+            [CESlice("d", b"x" * 100) for _ in range(16)],
+            n_slices=16,
+            ruler_version=PHASE5_RULER_VERSION,
+        )
+    for bad in (3.0, 3.5, True):
+        with pytest.raises(ValueError, match="integer"):
+            validate_ruler_config(bad)
+    for bad in (2.0, 2.5, False):
+        with pytest.raises(ValueError, match="integer"):
+            validate_ruler_config(16, bad)
+
+
 def test_ce_se_shrinks_with_slice_count():
     p = np.array([0.5, 0.3, 0.15, 0.05])      # data
     q = np.array([0.6, 0.25, 0.1, 0.05])      # model: same support, wrong shape
@@ -593,3 +644,19 @@ def test_gram_key_matches_python_count():
             gram = tuple(int(key).to_bytes(8, "big")[:order])
             assert py[gram] == count
 
+
+
+@pytest.mark.parametrize("count", [16, 32])
+def test_v3_disjoint_known_ce_at_minimum(count):
+    from tmt3.eval.ce_ruler import min_disjoint_bytes
+
+    model = FixedModel(four_symbol_probs([0.25] * 4))
+    raw = blob(np.random.default_rng(84), [0.25] * 4, count)
+    assert len(raw) == min_disjoint_bytes(count, SLICE)
+    result = evaluate_ce(model, {"domain": raw}, n_slices=count, ruler_version=3)
+    assert result.n_slices == count
+    assert result.n_bytes == count * SLICE
+    assert result.nats_per_byte == pytest.approx(math.log(4))
+    assert result.as_row()["ce_ruler_version"] == 3
+    with pytest.raises(ValueError):
+        evaluate_ce(model, {"domain": raw[:-1]}, n_slices=count, ruler_version=3)

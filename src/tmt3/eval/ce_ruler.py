@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import operator
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -76,6 +77,11 @@ MIN_SLICE_BYTES = 20_000
 #: defaults used when a domain blob is cut internally
 DEFAULT_SLICES = 3
 DEFAULT_SLICE_BYTES = MIN_SLICE_BYTES
+# Phase 5's more expensive disjoint ruler is explicitly opt-in.  The v2
+# contract (three slices) remains the default for historical comparability.
+PHASE5_RULER_VERSION = 3
+PHASE5_MIN_SLICES = 16
+PHASE5_MAX_SLICES = 32
 #: versioned slicing modes (disjoint is the Phase 5 default; legacy_overlap
 #: preserves historical RESULTS.md comparability)
 SLICE_MODE_DISJOINT = "disjoint"
@@ -124,6 +130,7 @@ class CEResult:
     n_slices: int = 0
     n_bytes: int = 0
     slice_mode: str = DEFAULT_SLICE_MODE
+    ruler_version: int = 2
 
     def as_row(self) -> dict[str, Any]:
         """Flat dict for a run_card / RESULTS.md row."""
@@ -133,6 +140,7 @@ class CEResult:
             "ce_n_slices": self.n_slices,
             "ce_n_bytes": self.n_bytes,
             "ce_slice_mode": self.slice_mode,
+            "ce_ruler_version": self.ruler_version,
         }
         for dom, ce in self.per_domain.items():
             row[f"ce[{dom}]"] = ce
@@ -386,6 +394,37 @@ def min_disjoint_bytes(n_slices: int, n_bytes: int) -> int:
     return n_slices * (n_bytes + 1) + n_bytes
 
 
+def validate_ruler_config(n_slices: int, ruler_version: int = 2) -> tuple[int, int]:
+    """Validate versioned slice counts and return ``(version, count)``.
+
+    Version 2 preserves the legacy default and accepts the existing minimum
+    count. Version 3 is the opt-in Phase 5 ruler and requires 16–32 disjoint
+    slices so each reported SE is based on a useful number of independent
+    windows.
+    """
+    def _integer(value: Any, name: str) -> int:
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"{name} must be an integer, not bool")
+        try:
+            return operator.index(value)
+        except TypeError as exc:
+            raise ValueError(f"{name} must be an integer") from exc
+
+    version = _integer(ruler_version, "ruler_version")
+    count = _integer(n_slices, "n_slices")
+    if version == 2:
+        if count < MIN_SLICES:
+            raise ValueError(f"CE ruler v2 needs >= {MIN_SLICES} slices")
+    elif version == PHASE5_RULER_VERSION:
+        if not PHASE5_MIN_SLICES <= count <= PHASE5_MAX_SLICES:
+            raise ValueError(
+                f"CE ruler v3 requires {PHASE5_MIN_SLICES}–{PHASE5_MAX_SLICES} slices"
+            )
+    else:
+        raise ValueError(f"unsupported CE ruler version {version}; expected 2 or 3")
+    return version, count
+
+
 def _split_slices_with_spans(
     raw: bytes,
     n_slices: int,
@@ -488,7 +527,9 @@ def _expand_slices(
         "slices must be a mapping domain -> bytes or a sequence of CESlice")
 
 
-def _validate_slices(sl: list[CESlice]) -> None:
+def _validate_slices(
+    sl: list[CESlice], *, ruler_version: int = 2, n_slices: int = DEFAULT_SLICES
+) -> None:
     if len(sl) < MIN_SLICES:
         raise ValueError(
             f"the CE ruler needs >= {MIN_SLICES} slices; got {len(sl)} "
@@ -502,9 +543,15 @@ def _validate_slices(sl: list[CESlice]) -> None:
                 f"{MIN_SLICE_BYTES + 1} (>= {MIN_SLICE_BYTES} scored positions)")
         per[s.domain] = per.get(s.domain, 0) + 1
     for domain, count in per.items():
-        if count < MIN_SLICES:
+        required = n_slices if ruler_version == PHASE5_RULER_VERSION else MIN_SLICES
+        if ruler_version == PHASE5_RULER_VERSION and count != required:
             raise ValueError(
-                f"domain {domain!r} has {count} slices; >= {MIN_SLICES} are "
+                f"domain {domain!r} has {count} slices; CE ruler v3 requires "
+                f"exactly {required}"
+            )
+        if count < required:
+            raise ValueError(
+                f"domain {domain!r} has {count} slices; >= {required} are "
                 "required for its SE (a CE without its SE is not a result)")
 
 
@@ -645,7 +692,8 @@ def evaluate_ce(model_or_ckpt: Any, slices: Any, *,
                 ngram_train: Any = None,
                 n_slices: int = DEFAULT_SLICES,
                 slice_bytes: int = DEFAULT_SLICE_BYTES,
-                slice_mode: str = DEFAULT_SLICE_MODE) -> CEResult:
+                slice_mode: str = DEFAULT_SLICE_MODE,
+                ruler_version: int = 2) -> CEResult:
     """Score one model on a multi-domain held-out slice set.
 
     ``model_or_ckpt``: a model object or a checkpoint path (see module
@@ -662,12 +710,15 @@ def evaluate_ce(model_or_ckpt: Any, slices: Any, *,
     byte-range disjointness) or ``"legacy_overlap"`` (reproduces historical
     overlapping strides for comparing against pre-Phase-5 ``RESULTS.md`` rows).
     """
+    version, n_slices = validate_ruler_config(n_slices, ruler_version)
     mode = _validate_slice_mode(slice_mode)
+    if version == PHASE5_RULER_VERSION and mode != SLICE_MODE_DISJOINT:
+        raise ValueError("CE ruler v3 requires disjoint slices")
     model = _resolve_model(model_or_ckpt)
     sl = _expand_slices(
         slices, n_slices=n_slices, slice_bytes=slice_bytes, slice_mode=mode
     )
-    _validate_slices(sl)
+    _validate_slices(sl, ruler_version=version, n_slices=n_slices)
     _overlap_guard(sl, train_data, slice_mode=mode)
     baseline_train = ngram_train if ngram_train is not None else train_data
 
@@ -702,4 +753,5 @@ def evaluate_ce(model_or_ckpt: Any, slices: Any, *,
     return CEResult(
         nats_per_byte=nats, se=se, per_domain=per_domain,
         ngram_baseline=ngram_baseline, per_domain_se=per_domain_se,
-        previous=prev, n_slices=len(sl), n_bytes=n_bytes, slice_mode=mode)
+        previous=prev, n_slices=len(sl), n_bytes=n_bytes, slice_mode=mode,
+        ruler_version=version)

@@ -30,6 +30,7 @@ import run_phase35_upcycle as p35  # noqa: E402
 from tmt3.cl import data as cl_data  # noqa: E402
 from tmt3.cl import eval as cl_eval  # noqa: E402
 from tmt3.cl import train as cl_train  # noqa: E402
+from tmt3.eval import ce_ruler  # noqa: E402
 from tmt3.moe import experts as moe_experts  # noqa: E402
 from tmt3.train import pretrain  # noqa: E402
 
@@ -893,6 +894,94 @@ def test_unpinned_per_query_causal_routing_and_read_only_restore():
     after = _router_tensor_snapshot(stack)
     for name, values in before.items():
         assert np.array_equal(after[name], values), name
+
+
+@requires_torch
+def test_v3_majority_and_unpinned_cpu_routing_use_all_sixteen_slices(monkeypatch):
+    model, stack = _make_tiny_stack(routing="proto", seed=23)
+    _seed_proto_bank(stack, seed=31)
+    device = torch.device("cpu")
+    raw = bytes((i * 19 + 7) % 256 for i in range(ce_ruler.min_disjoint_bytes(16, 20_000)))
+
+    # Majority routing samples the whole large synthetic domain on CPU.
+    majority = p35._majority_slot_for_blob(
+        stack, model, raw, device=device, layer=1, seq_len=32, max_windows=16
+    )
+    assert majority in range(4)
+    corpus = types.SimpleNamespace(
+        task_eval_bytes=lambda _task: raw,
+        fw_retain_bytes=raw,
+        synth_eval_cards={},
+    )
+    routing = p35._record_proto_eval_routing(
+        stack,
+        model,
+        corpus,
+        types.SimpleNamespace(
+            eval_dir_path="/path/that/does/not/exist",
+            eval_shift_dir_path="/path/that/also/does/not/exist",
+            max_eval_bytes=len(raw),
+        ),
+        device,
+        layer=1,
+        seq_len=32,
+        max_windows=16,
+    )
+    assert sum(routing["T1_eval"]["counts"]) == 16
+    assert routing["T1_eval"]["dominant_slot"] in range(4)
+
+    # Keep the smoke focused on CE v3 slicing/routing/counts; route decisions
+    # and restoration still run through the real CPU model and proto router.
+    monkeypatch.setattr(p35.ce_ruler, "_slice_ce", lambda _adapter, _domain, data: len(data) / 1000.0)
+    result = p35._evaluate_unpinned_per_query(
+        adapter=object(), stack=stack, model=model,
+        data={"synthetic": raw},
+        set_name="synthetic_eval",
+        device=device,
+        layer=1,
+        prefix_len=32,
+        n_experts=4,
+        max_eval_bytes=len(raw),
+        n_slices=16,
+        slice_bytes=20_000,
+        ruler_version=3,
+    )
+    assert result["status"] == "MEASURED"
+    assert result["ce_ruler_version"] == 3
+    assert result["n_slices_per_domain"] == 16
+    assert result["n_units"] == 16
+    assert len(result["per_query"]) == 16
+    assert sum(result["slot_counts"]) == 16
+
+    for blob, train in ((b"x" * len(raw), None), (raw, raw[-40_001:-20_000])):
+        with pytest.raises(ce_ruler.OverlapError):
+            p35._evaluate_unpinned_per_query(
+                adapter=object(), stack=stack, model=model, data={"synthetic": blob},
+                train_data=train, max_eval_bytes=len(raw), device=device,
+                n_slices=16, ruler_version=3,
+            )
+
+    with pytest.raises(ce_ruler.OverlapError, match="identical"):
+        p35._evaluate_unpinned_per_query(
+            adapter=object(), stack=stack, model=model,
+            data={"synthetic": [b"x" * 20_001] * 16},
+            device=device, n_slices=16, ruler_version=3,
+        )
+
+    with pytest.raises(ValueError, match="exactly 16"):
+        p35._evaluate_unpinned_per_query(
+            adapter=object(), stack=stack, model=model,
+            data={"synthetic": [b"x" * 20_001] * 15},
+            set_name="synthetic_eval",
+            device=device,
+            layer=1,
+            prefix_len=32,
+            n_experts=4,
+            n_slices=16,
+            slice_bytes=20_000,
+            ruler_version=3,
+        )
+
 
 
 @requires_torch
