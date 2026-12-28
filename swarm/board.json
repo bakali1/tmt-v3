@@ -38,8 +38,8 @@
       "domain": "S1",
       "priority": "P0",
       "host": "rima",
-      "status": "paused_dns",
-      "retries": 2,
+      "status": "parked_needs_human",
+      "retries": 3,
       "title": "Probe rima repo state, Python/CUDA/pytest env, disk/RAM, and HF CLI availability",
       "branch": "read-only"
     },
