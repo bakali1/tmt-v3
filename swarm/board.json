@@ -1,0 +1,233 @@
+{
+  "schema_version": 1,
+  "swarm_id": "tmt3-flint-zero-cu-2026-12-28",
+  "t0_utc": "2026-12-28T00:23:13Z",
+  "timebox_end_utc": "2026-12-28T12:23:13Z",
+  "timebox_hours": 12,
+  "model_policy": {
+    "allowed_models": ["opencode/flint-v1.1-free"],
+    "override_note": "User explicitly instructed: 'so use only flint and that it nothing else'. No nemotron, hy4-flash, muse-ember, or any other model may be invoked.",
+    "cross_check_strategy": "Fresh independent Flint 1.1 Free critic/verifier task (separate context from builder)."
+  },
+  "budget": {
+    "cu_cap": 0.0,
+    "cu_spent": 0.0,
+    "reported_balance_cu": 207.05,
+    "active_colab_assignments": 0
+  },
+  "hosts": {
+    "archlinux": {
+      "environment_id": "a38b0acb-79d0-4690-9ed4-6ee1ee68d1d9",
+      "status": "online",
+      "role": "Master orchestrator, git integration, PR prep, API paper scout, repo hygiene, code audits, LaTeX/docs"
+    },
+    "rima": {
+      "environment_id": "b4d8eed4-9b42-497f-94d5-d5512eb65650",
+      "status": "online",
+      "role": "Heavy CPU pytest, Hypothesis fuzzing, mutation testing, Matplotlib PNG rendering, profiling, MX150 CUDA smokes (1 CUDA lock at a time)"
+    },
+    "agroaudit": {
+      "environment_id": "9c10c78c-037e-44b4-b754-9d4facdf97ee",
+      "status": "unreachable_at_t0",
+      "role": "Re-check on each 45m heartbeat; do not touch live services"
+    }
+  },
+  "tasks": [
+    {
+      "id": "S1-00-rima-probe",
+      "domain": "S1",
+      "priority": "P0",
+      "host": "rima",
+      "status": "queued",
+      "retries": 0,
+      "title": "Probe rima repo state, Python/CUDA/pytest env, disk/RAM, and HF CLI availability",
+      "branch": "read-only"
+    },
+    {
+      "id": "S1-01-p5o1-forensics",
+      "domain": "S1",
+      "priority": "P0",
+      "host": "rima",
+      "status": "queued",
+      "retries": 0,
+      "title": "Resolve 4 p5-o1 anomalies on wip/p5-o1-reserve-het @ 243cffe9 using HF JSONs vs adr0006",
+      "branch": "wip/swarm-s1-forensics"
+    },
+    {
+      "id": "S1-02-issue36-triton-hooks",
+      "domain": "S1",
+      "priority": "P1",
+      "host": "rima",
+      "status": "queued",
+      "retries": 0,
+      "title": "Issue #36: Audit and guard remaining Triton FP32 fast paths for _forward_hooks",
+      "branch": "wip/swarm-s1-issue36"
+    },
+    {
+      "id": "S1-03-issue27-29-check",
+      "domain": "S1",
+      "priority": "P1",
+      "host": "rima",
+      "status": "queued",
+      "retries": 0,
+      "title": "Verify #27 residual core-hash-test + fix #29 stream bounds validation",
+      "branch": "wip/swarm-s1-issue29"
+    },
+    {
+      "id": "S1-04-package-py-p5",
+      "domain": "S1",
+      "priority": "P2",
+      "host": "rima",
+      "status": "queued",
+      "retries": 0,
+      "title": "Phase 5 package.py opt-in prep: resumable manifest, AdamW moment parity, K>4 stubs",
+      "branch": "wip/swarm-s1-package"
+    },
+    {
+      "id": "S1-05-runtime-profile",
+      "domain": "S1",
+      "priority": "P2",
+      "host": "rima",
+      "status": "queued",
+      "retries": 0,
+      "title": "Profile ~1.7x CL_frozen vs joint_4x runtime overhead on CPU/MX150",
+      "branch": "wip/swarm-s1-profile"
+    },
+    {
+      "id": "S2-01-bug-hunt-moe-cl",
+      "domain": "S2",
+      "priority": "P0",
+      "host": "archlinux",
+      "status": "queued",
+      "retries": 0,
+      "title": "Deep bug & AI-slop audit of src/tmt3/moe/ and src/tmt3/cl/",
+      "branch": "wip/swarm-s2-bugs-slop"
+    },
+    {
+      "id": "S2-02-bug-hunt-eval-train-core",
+      "domain": "S2",
+      "priority": "P1",
+      "host": "archlinux",
+      "status": "queued",
+      "retries": 0,
+      "title": "Deep bug & AI-slop audit of src/tmt3/eval/, train/, core/, experts/",
+      "branch": "wip/swarm-s2-bugs-slop"
+    },
+    {
+      "id": "S2-03-bug-hunt-tools-tests",
+      "domain": "S2",
+      "priority": "P1",
+      "host": "archlinux",
+      "status": "queued",
+      "retries": 0,
+      "title": "Deep bug & AI-slop audit of tools/, configs/, tests/",
+      "branch": "wip/swarm-s2-bugs-slop"
+    },
+    {
+      "id": "S3-01-hypothesis-fuzz",
+      "domain": "S3",
+      "priority": "P1",
+      "host": "rima",
+      "status": "queued",
+      "retries": 0,
+      "title": "Hypothesis property-based fuzz tests for router, experts, package, cl/data, ce_ruler",
+      "branch": "wip/swarm-s3-fuzz-evals"
+    },
+    {
+      "id": "S3-02-mutation-testing",
+      "domain": "S3",
+      "priority": "P2",
+      "host": "rima",
+      "status": "queued",
+      "retries": 0,
+      "title": "Targeted AST mutation testing in /tmp on core modules and strengthen weak tests",
+      "branch": "wip/swarm-s3-fuzz-evals"
+    },
+    {
+      "id": "S3-03-eval-v2plus-spec",
+      "domain": "S3",
+      "priority": "P2",
+      "host": "rima",
+      "status": "queued",
+      "retries": 0,
+      "title": "0-CU v2+ eval suite spec/builder: n=16-32 slices, short-prefix stress, E49 code-byte probe",
+      "branch": "wip/swarm-s3-fuzz-evals"
+    },
+    {
+      "id": "S4-01-paper-scout-apis",
+      "domain": "S4",
+      "priority": "P0",
+      "host": "archlinux",
+      "status": "queued",
+      "retries": 0,
+      "title": "Fetch & HTTP-200 verify 2024-2026 papers from arXiv, OpenAlex, Semantic Scholar, ACL Anthology",
+      "branch": "wip/swarm-s4-research"
+    },
+    {
+      "id": "S4-02-ideation-portfolio",
+      "domain": "S4",
+      "priority": "P1",
+      "host": "archlinux",
+      "status": "queued",
+      "retries": 0,
+      "title": "Synthesize 40-60+ ideas, adversarial Flint-vs-Flint critique, Top 5 pre-reg experiments",
+      "branch": "wip/swarm-s4-research"
+    },
+    {
+      "id": "S4-03-toy-sims-0cu",
+      "domain": "S4",
+      "priority": "P2",
+      "host": "rima",
+      "status": "queued",
+      "retries": 0,
+      "title": "Build tiny 0-CU CPU/MX150 toy simulations to falsify weak research ideas",
+      "branch": "wip/swarm-s4-research"
+    },
+    {
+      "id": "S5-01-plot-dashboard",
+      "domain": "S5",
+      "priority": "P2",
+      "host": "rima",
+      "status": "queued",
+      "retries": 0,
+      "title": "Pull HF JSONs onto rima & render publication-grade PNG dashboard suite + programmatic QA",
+      "branch": "wip/swarm-s5-visuals-paper"
+    },
+    {
+      "id": "S5-02-report-tex-pdf",
+      "domain": "S5",
+      "priority": "P2",
+      "host": "archlinux",
+      "status": "queued",
+      "retries": 0,
+      "title": "Draft preprint-style LaTeX report grounded in verified JSONs + S4 verified papers",
+      "branch": "wip/swarm-s5-visuals-paper"
+    },
+    {
+      "id": "S6-01-adr-drift-audit",
+      "domain": "S6",
+      "priority": "P0",
+      "host": "archlinux",
+      "status": "queued",
+      "retries": 0,
+      "title": "Reconcile TMT-3-VISION, MASTER-PLAN, ADRs, RESULTS vs live code @ f205eab3",
+      "branch": "wip/swarm-s6-hygiene"
+    },
+    {
+      "id": "S6-02-cleanup-plan",
+      "domain": "S6",
+      "priority": "P1",
+      "host": "archlinux",
+      "status": "queued",
+      "retries": 0,
+      "title": "Read-only archive/cleanup guide (0 deletions): worktrees, branches, HF scratch prefixes",
+      "branch": "wip/swarm-s6-hygiene"
+    }
+  ],
+  "limits": {
+    "max_draft_prs": 10,
+    "draft_prs_opened": 0,
+    "max_github_issues": 20,
+    "github_issues_filed": 0
+  }
+}

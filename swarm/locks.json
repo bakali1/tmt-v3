@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "updated_utc": "2026-12-28T00:23:13Z",
+  "file_locks": {},
+  "cuda_locks": {
+    "rima_mx150": "/tmp/rima_mx150.lock"
+  }
+}
