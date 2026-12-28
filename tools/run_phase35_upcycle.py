@@ -3405,32 +3405,46 @@ def run_cl_eval(args) -> dict[str, Any]:
     eval_points: dict[str, Any] = {}
     evaluation_stage_seconds: dict[str, float] = {}
     t_eval = time.perf_counter()
-    eval_points["T0"] = phase4b.evaluate_stage_moe(
-        p4b_cfg, corpus, model, stack, device,
-        all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
-        n_slices=ce_slices, ruler_version=ruler_version,
+    from tmt3.cl import t0_cache
+
+    def evaluate_t0():
+        point = phase4b.evaluate_stage_moe(
+            p4b_cfg, corpus, model, stack, device,
+            all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
+            n_slices=ce_slices, ruler_version=ruler_version,
+        )
+        if is_proto:
+            point["eval_routing"] = _record_proto_eval_routing(
+                stack, model, corpus, p4b_cfg, device, layer=split_layer, seq_len=seq_len
+            )
+            point["unpinned_per_query"] = _record_unpinned_eval_point(
+                unpinned_adapter,
+                stack,
+                model,
+                corpus,
+                p4b_cfg,
+                device,
+                stage_label="T0",
+                expected_task_slots=expected_task_slots,
+                expected_fw_slot=None,
+                layer=split_layer,
+                seq_len=seq_len,
+                n_experts=n_experts,
+                n_slices=ce_slices,
+                all_train_bytes=all_train_bytes,
+                ruler_version=ruler_version,
+            )
+        return point
+
+    eval_points["T0"] = t0_cache.evaluate(
+        evaluate_t0, root=REPO_ROOT, anchor_hash=core_hash,
+        slice_mode=ce_ruler.DEFAULT_SLICE_MODE, prefix_len=seq_len,
+        torch=torch, model=model, stack=stack, device=device, cfg=p4b_cfg,
+        corpus=corpus, train=all_train_bytes, ngram=ngram_sample,
+        load_probes=phase4a._load_probe_blobs, ruler_version=ruler_version,
+        n_slices=ce_slices, substrate=substrate, arm=cl_arm,
+        anchor_sha=base_info.get("base_sha256"),
     )
-    if is_proto:
-        eval_points["T0"]["eval_routing"] = _record_proto_eval_routing(
-            stack, model, corpus, p4b_cfg, device, layer=split_layer, seq_len=seq_len
-        )
-        eval_points["T0"]["unpinned_per_query"] = _record_unpinned_eval_point(
-            unpinned_adapter,
-            stack,
-            model,
-            corpus,
-            p4b_cfg,
-            device,
-            stage_label="T0",
-            expected_task_slots=expected_task_slots,
-            expected_fw_slot=None,
-            layer=split_layer,
-            seq_len=seq_len,
-            n_experts=n_experts,
-            n_slices=ce_slices,
-            all_train_bytes=all_train_bytes,
-            ruler_version=ruler_version,
-        )
     evaluation_stage_seconds["T0"] = time.perf_counter() - t_eval
 
     stages_done: dict[str, Any] = {}
