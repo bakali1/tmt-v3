@@ -14,6 +14,7 @@
 | `00:23Z` (T0) | 0 | 0 / 0 / 0 | 0 / 0 | 2 notes | `6.5Gi` / `40G` | probing | `unreachable` | Hub initialized on `wip/swarm-hub-dec28`, 45m heartbeat armed. |
 | `00:33Z` | 1 (`S6-01`, pending critic) | 3 / 1 / 0 | 1 quota-limit / 0 | 3 items | `5.7Gi` / `40G` | probing | `unreachable` | `S6-02` hit `Free usage limit reached` on OpenCode Flint free tier. Paused new spawns; waiting for in-flight workers + `01:08Z` heartbeat retry. |
 | `01:09Z` (HB #1, +46m) | 3 (`S0`, `S2-01`, `S2-01-critic`) + 4 issues (`#37-#40`) | 1 (probe) / 1 (probe) / 2 (`S4-01 r2`, `S2-02`) | 5 quota (`archlinux`) / 2 DNS (`rima`) | 3 items | `9.8Gi` / `40G` (`PSI 0.00`) | `reachable` (probing) | `reachable` (`1.2Gi` / `13G`, mem PSI `0.00`) | All 3 hosts reachable! Retrying `rima` DNS (3/3) and `archlinux` quota (1 probe). `agroaudit` held at 2 low-RSS workers. `0.00 CU` spent. |
+| `01:54Z` (HB #2, +1h31m) | 3 done (`S0`, `S2-01`, `S2-01-critic`) + 1 needs critic (`S6-01`) + 4 issues (`#37-#40`) | 1 (`S6-01-critic r4`) / 0 (parked DNS) / 1 (`S4-01 r3`) | 6 quota (`archlinux`) + 2 quota (`agroaudit`) / 3 DNS (`rima`) | 4 items (`S1-00` parked 3/3) | `9.8Gi` / `40G` (`PSI 0.00`) | `reachable` (DNS parked) | `reachable` | Post-cooldown 1-task-per-host probe on `archlinux` and `agroaudit` (`opencode/flint-v1.1-free` only). `0.00 CU` spent. |
 
 ## Wave Log
 - **T0 (`00:23Z`):** Initialized swarm hub (`board.json`, `locks.json`, `NEEDS_HUMAN.md`, `PROGRESS.md`). Launching Wave 1 (S1 rima probe, S4 paper scout, S6 ADR drift audit, S2 moe/cl audit).
