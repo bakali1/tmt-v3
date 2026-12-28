@@ -1,0 +1,1170 @@
+{
+  "generated_at_utc": "2026-12-28T02:22:52Z",
+  "query_window": {
+    "year_min": 2024,
+    "year_max": 2026
+  },
+  "api_sources": [
+    "arxiv",
+    "openalex"
+  ],
+  "api_attempts": {
+    "arxiv": 21,
+    "openalex": 6
+  },
+  "notes": [
+    "Every retained URL was verified HTTP 200 via HEAD with GET fallback.",
+    "OpenAlex unauthenticated search queries hit HTTP 429 (shared IP daily budget exhausted); those attempts are counted in rejection_reasons and no API key was used."
+  ],
+  "themes": [
+    "cl_adapters",
+    "routing_ood",
+    "consolidation_memory",
+    "byte_lm",
+    "efficiency_fusion",
+    "small_scaling"
+  ],
+  "verified_count": 42,
+  "rejected_count": 84,
+  "rejection_reasons": {
+    "duplicate": 1,
+    "openalex_http_429": 6,
+    "theme_cap": 77
+  },
+  "rejected": [
+    {
+      "title": "cl_adapters",
+      "url": "https://api.openalex.org/works?search=continual+learning+LoRA+adapters+parameter-efficient&filter=from_publication_date%3A2024-01-01%2Cto_publication_date%3A2026-12-31&per-page=25&select=id%2Cdoi%2Cti",
+      "reason": "openalex_http_429"
+    },
+    {
+      "title": "routing_ood",
+      "url": "https://api.openalex.org/works?search=mixture+of+experts+routing+out-of-distribution+OOD+gating&filter=from_publication_date%3A2024-01-01%2Cto_publication_date%3A2026-12-31&per-page=25&select=id%2Cdoi",
+      "reason": "openalex_http_429"
+    },
+    {
+      "title": "consolidation_memory",
+      "url": "https://api.openalex.org/works?search=memory+consolidation+continual+learning+replay+sleep+episodic+memory&filter=from_publication_date%3A2024-01-01%2Cto_publication_date%3A2026-12-31&per-page=25&sele",
+      "reason": "openalex_http_429"
+    },
+    {
+      "title": "byte_lm",
+      "url": "https://api.openalex.org/works?search=byte-level+language+model+tokenizer-free+byte+transformer&filter=from_publication_date%3A2024-01-01%2Cto_publication_date%3A2026-12-31&per-page=25&select=id%2Cdoi",
+      "reason": "openalex_http_429"
+    },
+    {
+      "title": "efficiency_fusion",
+      "url": "https://api.openalex.org/works?search=model+merging+task+arithmetic+task+vectors+weight+averaging+model+fusion&filter=from_publication_date%3A2024-01-01%2Cto_publication_date%3A2026-12-31&per-page=25&",
+      "reason": "openalex_http_429"
+    },
+    {
+      "title": "small_scaling",
+      "url": "https://api.openalex.org/works?search=small+language+models+scaling+laws+compute-optimal+data-constrained&filter=from_publication_date%3A2024-01-01%2Cto_publication_date%3A2026-12-31&per-page=25&selec",
+      "reason": "openalex_http_429"
+    },
+    {
+      "title": "Router Upcycling: Leveraging Mixture-of-Routers in Mixture-of-Experts Upcycling",
+      "url": "https://arxiv.org/abs/2509.00679",
+      "reason": "duplicate"
+    },
+    {
+      "title": "Exploring Efficiency Frontiers of Thinking Budget in Medical Reasoning: Scaling Laws between Computational Resources and Reasoning Quality",
+      "url": "https://arxiv.org/abs/2508.12140",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "xLSTM Scaling Laws: Competitive Performance with Linear Time-Complexity",
+      "url": "https://arxiv.org/abs/2510.02228",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Efficient Knowledge Distillation: Empowering Small Language Models with Teacher Model Insights",
+      "url": "https://arxiv.org/abs/2409.12586",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Scaling Laws for End-to-End LeVJEPA Pretraining: Compute- and Data-Efficient Representation Learning",
+      "url": "https://arxiv.org/abs/2612.06223",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Scaling Laws of Global Weather Models",
+      "url": "https://arxiv.org/abs/2602.22962",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "PTPP-Aware Adaptation Scaling Laws: Predicting Domain-Adaptation Performance at Unseen Pre-Training Budgets",
+      "url": "https://arxiv.org/abs/2510.23198",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "gzip Predicts Data-dependent Scaling Laws",
+      "url": "https://arxiv.org/abs/2405.16684",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "MiniCPM: Unveiling the Potential of Small Language Models with Scalable Training Strategies",
+      "url": "https://arxiv.org/abs/2404.06395",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Scaling Laws with Vocabulary: Larger Models Deserve Larger Vocabularies",
+      "url": "https://arxiv.org/abs/2407.13623",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Pretraining Scaling Laws for Generative Evaluations of Language Models",
+      "url": "https://arxiv.org/abs/2509.24012",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Scaling Laws for Behavioral Foundation Models over User Event Sequences",
+      "url": "https://arxiv.org/abs/2606.05257",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Scaling Laws for LLM Memory Sparsity",
+      "url": "https://arxiv.org/abs/2611.37471",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "A Scaling Law for Token Efficiency in LLM Fine-Tuning Under Fixed Compute Budgets",
+      "url": "https://arxiv.org/abs/2505.06150",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Architectural Trade-offs in Small Language Models Under Compute Constraints",
+      "url": "https://arxiv.org/abs/2512.20877",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Communication-Efficient Language Model Training Scales Reliably and Robustly: Scaling Laws for DiLoCo",
+      "url": "https://arxiv.org/abs/2503.09799",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Scaling Laws Meet Model Architecture: Toward Inference-Efficient LLMs",
+      "url": "https://arxiv.org/abs/2510.18245",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "From Black-Box Power Laws to Geometric First Principles: Deriving Neural Scaling Laws via Dynamic Extremum Mapping and Null-Space Capacity",
+      "url": "https://arxiv.org/abs/2612.32998",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Scaling Laws of SignSGD in Linear Regression: When Does It Outperform SGD?",
+      "url": "https://arxiv.org/abs/2603.02069",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Scaling Laws for Code: Every Programming Language Matters",
+      "url": "https://arxiv.org/abs/2512.13472",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "The Data Efficiency Frontier of Financial Foundation Models: Scaling Laws from Continued Pretraining",
+      "url": "https://arxiv.org/abs/2512.12384",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Towards Multi-Fidelity Scaling Laws of Neural Surrogates in CFD",
+      "url": "https://arxiv.org/abs/2511.01830",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Brain-Inspired Continual Learning-Robust Feature Distillation and Re-Consolidation for Class Incremental Learning",
+      "url": "https://arxiv.org/abs/2404.14588",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Routers in Vision Mixture of Experts: An Empirical Study",
+      "url": "https://arxiv.org/abs/2401.15969",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Generative Replay for Equilibrium Propagation: Toward Edge-Friendly Continual Learning in Hopfield Networks",
+      "url": "https://arxiv.org/abs/2610.37139",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "InfoLaw: Information Scaling Laws for Large Language Models with Quality-Weighted Mixture Data and Repetition",
+      "url": "https://arxiv.org/abs/2605.02364",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Is More Data Worth the Cost? Dataset Scaling Laws in a Tiny Attention-Only Decoder",
+      "url": "https://arxiv.org/abs/2604.09389",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Exploring Scaling Laws for EHR Foundation Models",
+      "url": "https://arxiv.org/abs/2505.22964",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "MLPMoE: Zero-Shot Architectural Metamorphosis of Dense LLM MLPs into Static Mixture-of-Experts",
+      "url": "https://arxiv.org/abs/2511.21089",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Scaling Laws for Optimal Data Mixtures",
+      "url": "https://arxiv.org/abs/2507.09404",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Assessing Episodic Memory in LLMs with Sequence Order Recall Tasks",
+      "url": "https://arxiv.org/abs/2410.08133",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Continual Learning in Machine Speech Chain Using Gradient Episodic Memory",
+      "url": "https://arxiv.org/abs/2411.18320",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Scaling Laws for Precision",
+      "url": "https://arxiv.org/abs/2411.04330",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Training Compute-Optimal Protein Language Models",
+      "url": "https://arxiv.org/abs/2411.02142",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Upcycling Instruction Tuning from Dense to Mixture-of-Experts via Parameter Merging",
+      "url": "https://arxiv.org/abs/2410.01610",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "In Two Minds about Lifelong Learning: Exploring Hemispheric Redundancy and Specialisation in Neural Models",
+      "url": "https://arxiv.org/abs/2608.19514",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Low-Rank Adapters Initialization via Gradient Surgery for Continual Learning",
+      "url": "https://arxiv.org/abs/2605.12752",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "On the origin of neural scaling laws: from random graphs to natural language",
+      "url": "https://arxiv.org/abs/2601.10684",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "SAME: Stabilized Mixture-of-Experts for Multimodal Continual Instruction Tuning",
+      "url": "https://arxiv.org/abs/2602.01990",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "SAME: Stabilized Mixture-of-Experts for Multimodal Continual Instruction Tuning",
+      "url": "https://arxiv.org/abs/2602.01990",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Subspace Geometry Governs Catastrophic Forgetting in Low-Rank Adaptation",
+      "url": "https://arxiv.org/abs/2603.02224",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "The Sleeping Agent: What Gist-Based Context Compression Loses and Why",
+      "url": "https://arxiv.org/abs/2608.11775",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Evaluating the Robustness of Chinchilla Compute-Optimal Scaling",
+      "url": "https://arxiv.org/abs/2509.23963",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Omni-Router: Sharing Routing Decisions in Sparse Mixture-of-Experts for Speech Recognition",
+      "url": "https://arxiv.org/abs/2507.05724",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Scaling Laws for Code: A More Data-Hungry Regime",
+      "url": "https://arxiv.org/abs/2510.08702",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Task Vector Quantization for Memory-Efficient Model Merging",
+      "url": "https://arxiv.org/abs/2503.06921",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Unifying Two Types of Scaling Laws from the Perspective of Conditional Kolmogorov Complexity",
+      "url": "https://arxiv.org/abs/2501.06802",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Layerwise Recurrent Router for Mixture-of-Experts",
+      "url": "https://arxiv.org/abs/2408.06793",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Scaling Laws for Fine-Grained Mixture of Experts",
+      "url": "https://arxiv.org/abs/2402.07871",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "Understanding Scaling Laws with Statistical and Approximation Theory for Transformer Neural Networks on Intrinsically Low-dimensional Data",
+      "url": "https://arxiv.org/abs/2411.06646",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "A Broader Look at Model Merging: Rethinking Implicit Regularization Induced by Task Arithmetic",
+      "url": "https://arxiv.org/abs/2610.07990",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "ECR-LoRA: Evolving Core LoRA and Complementary Residual LoRAs for Class-Incremental Learning",
+      "url": "https://arxiv.org/abs/2612.02986",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "EMemBench: Interactive Benchmarking of Episodic Memory for VLM Agents",
+      "url": "https://arxiv.org/abs/2601.16690",
+      "reason": "theme_cap"
+    },
+    {
+      "title": "JumpLoRA: Sparse Adapters for Continual Learning in Large Language Models",
+      "url": "https://arxiv.org/abs/2604.16171",
+      "reason": "theme_cap"
+    }
+  ],
+  "per_theme_counts": {
+    "cl_adapters": 7,
+    "routing_ood": 7,
+    "consolidation_memory": 7,
+    "byte_lm": 7,
+    "efficiency_fusion": 7,
+    "small_scaling": 7
+  },
+  "papers": [
+    {
+      "title": "Scaling Down the Scaling Laws: Parameter Efficiency and Compute-Optimal Training in Resource-Constrained Large Language Models",
+      "authors": [
+        "Joe Dwyer"
+      ],
+      "year": 2026,
+      "source_id": "2610.06387",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2610.06387",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:44Z",
+      "themes": [
+        "small_scaling"
+      ],
+      "abstract_snippet": "Large language models (LLMs) have achieved substantial performance gains through increases in model size, training data, and computational resources. However, traditional scaling approaches produce diminishing returns, rising financial and environmental costs, and barriers to participation for researchers operating outside large industrial laboratories. This review examines the evolution of LLM…"
+    },
+    {
+      "title": "ProbeScale: Probing Analysis to Optimize Neural Scaling Laws for Efficient Small Language Model Inference",
+      "authors": [
+        "Sourav Das"
+      ],
+      "year": 2026,
+      "source_id": "2606.01806",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2606.01806",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:44Z",
+      "themes": [
+        "small_scaling"
+      ],
+      "abstract_snippet": "Small Language Models (SLMs) offer a balance between capability and computational feasibility. Neural scaling laws inform their optimal training, suggesting that they possess rich internal representations that scale with their size. However, deploying even these SLMs can be challenging under strict resource constraints. Language model probing provides methods for analyzing the linguistic…"
+    },
+    {
+      "title": "Semi-parametric Memory Consolidation: Towards Brain-like Deep Continual Learning",
+      "authors": [
+        "Geng Liu",
+        "Fei Zhu",
+        "Rong Feng",
+        "Zhiqiang Yi",
+        "Shiqi Wang",
+        "Gaofeng Meng",
+        "Zhaoxiang Zhang"
+      ],
+      "year": 2025,
+      "source_id": "2504.14727",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2504.14727",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:45Z",
+      "themes": [
+        "consolidation_memory",
+        "cl_adapters"
+      ],
+      "abstract_snippet": "Humans and most animals inherently possess a distinctive capacity to continually acquire novel experiences and accumulate worldly knowledge over time. This ability, termed continual learning, is also critical for deep neural networks (DNNs) to adapt to the dynamically evolving world in open environments. However, DNNs notoriously suffer from catastrophic forgetting of previously learned…"
+    },
+    {
+      "title": "Inference Scaling Laws: An Empirical Analysis of Compute-Optimal Inference for Problem-Solving with Language Models",
+      "authors": [
+        "Yangzhen Wu",
+        "Zhiqing Sun",
+        "Shanda Li",
+        "Sean Welleck",
+        "Yiming Yang"
+      ],
+      "year": 2024,
+      "source_id": "2408.00724",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2408.00724",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:45Z",
+      "themes": [
+        "small_scaling"
+      ],
+      "abstract_snippet": "While the scaling laws of large language models (LLMs) training have been extensively studied, optimal inference configurations of LLMs remain underexplored. We study inference scaling laws (aka test-time scaling laws) and compute-optimal inference, focusing on the trade-offs between model sizes and generating additional tokens with different inference strategies. As a first step towards…"
+    },
+    {
+      "title": "Patch-Based Contrastive Learning and Memory Consolidation for Online Unsupervised Continual Learning",
+      "authors": [
+        "Cameron Taylor",
+        "Vassilis Vassiliades",
+        "Constantine Dovrolis"
+      ],
+      "year": 2024,
+      "source_id": "2409.16391",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2409.16391",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:45Z",
+      "themes": [
+        "consolidation_memory"
+      ],
+      "abstract_snippet": "We focus on a relatively unexplored learning paradigm known as {\\em Online Unsupervised Continual Learning} (O-UCL), where an agent receives a non-stationary, unlabeled data stream and progressively learns to identify an increasing number of classes. This paradigm is designed to model real-world applications where encountering novelty is the norm, such as exploring a terrain with several unknown…"
+    },
+    {
+      "title": "4+3 Phases of Compute-Optimal Neural Scaling Laws",
+      "authors": [
+        "Elliot Paquette",
+        "Courtney Paquette",
+        "Lechao Xiao",
+        "Jeffrey Pennington"
+      ],
+      "year": 2024,
+      "source_id": "2405.15074",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2405.15074",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:45Z",
+      "themes": [
+        "small_scaling"
+      ],
+      "abstract_snippet": "We consider the solvable neural scaling model with three parameters: data complexity, target complexity, and model-parameter-count. We use this neural scaling model to derive new predictions about the compute-limited, infinite-data scaling law regime. To train the neural scaling model, we run one-pass stochastic gradient descent on a mean-squared loss. We derive a representation of the loss…"
+    },
+    {
+      "title": "HiMEM: Hippocampus-Inspired Memory Consolidation, Pruning, and Composition for Vision-Language-Action Models in 3D Scenes",
+      "authors": [
+        "Boran Zhao",
+        "Yanbin Hu",
+        "Jun Ye",
+        "Zhenxian Hu",
+        "Yuxin Zhai",
+        "Jin Cui",
+        "Pengju Ren"
+      ],
+      "year": 2026,
+      "source_id": "2611.09355",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2611.09355",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:45Z",
+      "themes": [
+        "consolidation_memory"
+      ],
+      "abstract_snippet": "Memory plays a crucial role in long-horizon task execution and cross-task generalization for Vision-Language-Action (VLA) models operating in complex 3D scenes. However, existing VLA memory mechanisms suffer from memory noise, particularly in complex 3D scenes, as stored episodic memories contain extensive redundant details about scene layouts, object configurations, and robot-specific states…"
+    },
+    {
+      "title": "Expert Upcycling: Shifting the Compute-Efficient Frontier of Mixture-of-Experts",
+      "authors": [
+        "Chaitanya Dwivedi",
+        "Binxuan Huang",
+        "Himanshu Gupta",
+        "Pratik Jayarao",
+        "Neeraj Varshney",
+        "Bing Yin"
+      ],
+      "year": 2026,
+      "source_id": "2604.19835",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2604.19835",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:45Z",
+      "themes": [
+        "routing_ood",
+        "small_scaling"
+      ],
+      "abstract_snippet": "Mixture-of-Experts (MoE) has become the dominant architecture for scaling large language models: frontier models routinely decouple total parameters from per-token computation through sparse expert routing. Scaling laws show that under fixed active computation, model quality scales predictably with total parameters, and MoEs realize this by increasing expert count. However, training large MoEs…"
+    },
+    {
+      "title": "Time is Not Compute: Scaling Laws for Wall-Clock Constrained Training on Consumer GPUs",
+      "authors": [
+        "Yi Liu"
+      ],
+      "year": 2026,
+      "source_id": "2603.28823",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2603.28823",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:46Z",
+      "themes": [
+        "small_scaling"
+      ],
+      "abstract_snippet": "Scaling laws relate model quality to compute budget (FLOPs), but practitioners face wall-clock time constraints, not compute budgets. We study optimal model sizing under fixed time budgets from 5 minutes to 24 hours on consumer GPUs (RTX 4090). Across 70+ runs spanning 50M--1031M parameters, we find: (1)~at each time budget a U-shaped curve emerges where too-small models overfit and too-large…"
+    },
+    {
+      "title": "Task-Core Memory Management and Consolidation for Long-term Continual Learning",
+      "authors": [
+        "Tianyu Huai",
+        "Jie Zhou",
+        "Yuxuan Cai",
+        "Qin Chen",
+        "Wen Wu",
+        "Xingjiao Wu",
+        "Xipeng Qiu",
+        "Liang He"
+      ],
+      "year": 2025,
+      "source_id": "2505.09952",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2505.09952",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:46Z",
+      "themes": [
+        "consolidation_memory"
+      ],
+      "abstract_snippet": "In this paper, we focus on a long-term continual learning (CL) task, where a model learns sequentially from a stream of vast tasks over time, acquiring new knowledge while retaining previously learned information in a manner akin to human learning. Unlike traditional CL settings, long-term CL involves handling a significantly larger number of tasks, which exacerbates the issue of catastrophic…"
+    },
+    {
+      "title": "RecMem: Recurrence-based Memory Consolidation for Efficient and Effective Long-Running LLM Agents",
+      "authors": [
+        "Zijie Dai",
+        "Shiyuan Deng",
+        "Sheng Guan",
+        "Yizhou Tian",
+        "Xin Yao",
+        "Xiao Yan",
+        "James Cheng"
+      ],
+      "year": 2026,
+      "source_id": "2605.16045",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2605.16045",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:46Z",
+      "themes": [
+        "consolidation_memory"
+      ],
+      "abstract_snippet": "Memory systems often organize user-agent interactions as retrievable external memory and are crucial for long-running agents by overcoming the limited context windows of LLMs. However, existing memory systems invoke LLMs to process every incoming interaction for memory extraction, and such an eager memory consolidation scheme leads to substantial token consumption. To tackle this problem, we…"
+    },
+    {
+      "title": "SMELT: Scaling Laws for Compute-Matched MoE Looped Transformers",
+      "authors": [
+        "Shaowen Wang",
+        "Ge Zhang",
+        "Kairong Luo",
+        "Yuhao Wu",
+        "Shaofan Liu",
+        "Jiaheng Liu",
+        "Wenhao Huang",
+        "Shen Yan",
+        "Jian Li"
+      ],
+      "year": 2026,
+      "source_id": "2609.01343",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2609.01343",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:46Z",
+      "themes": [
+        "small_scaling"
+      ],
+      "abstract_snippet": "Looped Transformers increase effective depth by iterating a shared block of layers, but most evaluations compare at fixed model size, conflating architectural advantage with extra FLOPs. We study looping on Mixture-of-Experts Transformers while closely matching per-token FLOPs, total non-embedding parameters, and KV cache. Through a series of ablations, we arrive at a recipe we call SMELT…"
+    },
+    {
+      "title": "Router Upcycling: Leveraging Mixture-of-Routers in Mixture-of-Experts Upcycling",
+      "authors": [
+        "Junfeng Ran",
+        "Guangxiang Zhao",
+        "Yuhan Wu",
+        "Dawei Zhu",
+        "Longyun Wu",
+        "Yikai Zhao",
+        "Tong Yang",
+        "Lin Sun",
+        "Xiangzheng Zhang",
+        "Sujian Li"
+      ],
+      "year": 2025,
+      "source_id": "2509.00679",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2509.00679",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:46Z",
+      "themes": [
+        "routing_ood"
+      ],
+      "abstract_snippet": "The Mixture-of-Experts (MoE) models have gained significant attention in deep learning due to their dynamic resource allocation and superior performance across diverse tasks. However, efficiently training these models remains challenging. The MoE upcycling technique has been proposed to reuse and improve existing model components, thereby minimizing training overhead. Despite this, simple…"
+    },
+    {
+      "title": "Read-ME: Refactorizing LLMs as Router-Decoupled Mixture of Experts with System Co-Design",
+      "authors": [
+        "Ruisi Cai",
+        "Yeonju Ro",
+        "Geon-Woo Kim",
+        "Peihao Wang",
+        "Babak Ehteshami Bejnordi",
+        "Aditya Akella",
+        "Zhangyang Wang"
+      ],
+      "year": 2024,
+      "source_id": "2410.19123",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2410.19123",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:47Z",
+      "themes": [
+        "routing_ood"
+      ],
+      "abstract_snippet": "The proliferation of large language models (LLMs) has led to the adoption of Mixture-of-Experts (MoE) architectures that dynamically leverage specialized subnetworks for improved efficiency and performance. Despite their benefits, MoE models face significant challenges during inference, including inefficient memory management and suboptimal batching, due to misaligned design choices between the…"
+    },
+    {
+      "title": "Sloth: scaling laws for LLM skills to predict multi-benchmark performance across families",
+      "authors": [
+        "Felipe Maia Polo",
+        "Seamus Somerstep",
+        "Leshem Choshen",
+        "Yuekai Sun",
+        "Mikhail Yurochkin"
+      ],
+      "year": 2024,
+      "source_id": "2412.06540",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2412.06540",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:47Z",
+      "themes": [
+        "small_scaling"
+      ],
+      "abstract_snippet": "Scaling laws for large language models (LLMs) predict model performance based on parameters like size and training data. However, differences in training configurations and data processing across model families lead to significant variations in benchmark performance, making it difficult for a single scaling law to generalize across all LLMs. On the other hand, training family-specific scaling…"
+    },
+    {
+      "title": "ExpertRAG: Efficient RAG with Mixture of Experts -- Optimizing Context Retrieval for Adaptive LLM Responses",
+      "authors": [
+        "Esmail Gumaan"
+      ],
+      "year": 2025,
+      "source_id": "2504.08744",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2504.08744",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:47Z",
+      "themes": [
+        "routing_ood"
+      ],
+      "abstract_snippet": "ExpertRAG is a novel theoretical framework that integrates Mixture-of-Experts (MoE) architectures with Retrieval Augmented Generation (RAG) to advance the efficiency and accuracy of knowledge-intensive language modeling. We propose a dynamic retrieval gating mechanism coupled with expert routing, enabling the model to selectively consult an external knowledge store or rely on specialized…"
+    },
+    {
+      "title": "Improvements of Dark Experience Replay and Reservoir Sampling towards Better Balance between Consolidation and Plasticity",
+      "authors": [
+        "Taisuke Kobayashi"
+      ],
+      "year": 2025,
+      "source_id": "2504.20932",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2504.20932",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:47Z",
+      "themes": [
+        "consolidation_memory"
+      ],
+      "abstract_snippet": "Continual learning is the one of the most essential abilities for autonomous agents, which can incrementally learn daily-life skills. For this ultimate goal, a simple but powerful method, dark experience replay (DER), has been proposed recently. DER mitigates catastrophic forgetting, in which the skills acquired in the past are unintentionally forgotten, by stochastically storing the streaming…"
+    },
+    {
+      "title": "RepetitionCurse: Measuring and Understanding Router Imbalance in Mixture-of-Experts LLMs under DoS Stress",
+      "authors": [
+        "Ruixuan Huang",
+        "Qingyue Wang",
+        "Hantao Huang",
+        "Yudong Gao",
+        "Dong Chen",
+        "Shuai Wang",
+        "Wei Wang"
+      ],
+      "year": 2025,
+      "source_id": "2512.23995",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2512.23995",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:47Z",
+      "themes": [
+        "routing_ood"
+      ],
+      "abstract_snippet": "Mixture-of-Experts architectures have become the standard for scaling large language models due to their superior parameter efficiency. To accommodate the growing number of experts in practice, modern inference systems commonly adopt expert parallelism to distribute experts across devices. However, the absence of explicit load balancing constraints during inference allows adversarial inputs to…"
+    },
+    {
+      "title": "Upcycling Large Language Models into Mixture of Experts",
+      "authors": [
+        "Ethan He",
+        "Abhinav Khattar",
+        "Ryan Prenger",
+        "Vijay Korthikanti",
+        "Zijie Yan",
+        "Tong Liu",
+        "Shiqing Fan",
+        "Ashwath Aithal",
+        "Mohammad Shoeybi",
+        "Bryan Catanzaro"
+      ],
+      "year": 2024,
+      "source_id": "2410.07524",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2410.07524",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:47Z",
+      "themes": [
+        "routing_ood"
+      ],
+      "abstract_snippet": "Upcycling pre-trained dense language models into sparse mixture-of-experts (MoE) models is an efficient approach to increase the model capacity of already trained models. However, optimal techniques for upcycling at scale remain unclear. In this work, we conduct an extensive study of upcycling methods and hyperparameters for billion-parameter scale language models. We propose a novel \"virtual…"
+    },
+    {
+      "title": "RouteScan: A Non-Intrusive Approach to Auditing MoE LLMs Safety via Expert Routing Telemetry",
+      "authors": [
+        "Bo Lv",
+        "Zhiheng Xu",
+        "KeDong Xiu",
+        "Ruyi Ding",
+        "Tianhang Zheng",
+        "Zhibo Wang",
+        "Kui Ren"
+      ],
+      "year": 2026,
+      "source_id": "2605.24817",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2605.24817",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:48Z",
+      "themes": [
+        "routing_ood"
+      ],
+      "abstract_snippet": "As Mixture-of-Experts (MoE) architectures are increasingly adopted for scaling Large Language Models (LLMs), safety auditing becomes necessary to verify whether these models produce or facilitate harmful behaviors during operation. However, existing content-based auditing methods typically require access to user prompts, model internals, or outputs, potentially exposing sensitive user…"
+    },
+    {
+      "title": "CLoRA: Parameter-Efficient Continual Learning with Low-Rank Adaptation",
+      "authors": [
+        "Shishir Muralidhara",
+        "Didier Stricker",
+        "René Schuster"
+      ],
+      "year": 2025,
+      "source_id": "2507.19887",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2507.19887",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:48Z",
+      "themes": [
+        "cl_adapters"
+      ],
+      "abstract_snippet": "In the past, continual learning (CL) was mostly concerned with the problem of catastrophic forgetting in neural networks, that arises when incrementally learning a sequence of tasks. Current CL methods function within the confines of limited data access, without any restrictions imposed on computational resources. However, in real-world scenarios, the latter takes precedence as deployed systems…"
+    },
+    {
+      "title": "Auto-FlexSwitch: Efficient Dynamic Model Merging via Learnable Task Vector Compression",
+      "authors": [
+        "Junqi Gao",
+        "Dazhi Zhang",
+        "Zhichang Guo",
+        "Biqing Qi",
+        "Yi Ran",
+        "Wangmeng Zuo"
+      ],
+      "year": 2026,
+      "source_id": "2604.28109",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2604.28109",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:48Z",
+      "themes": [
+        "efficiency_fusion"
+      ],
+      "abstract_snippet": "Model merging has attracted attention as an effective path toward multi-task adaptation by integrating knowledge from multiple task-specific models. Among existing approaches, dynamic merging mitigates performance degradation caused by conflicting parameter updates across tasks by flexibly combining task-specific parameters at inference time, thereby maintaining high performance. However, these…"
+    },
+    {
+      "title": "Byte Patches versus BPE at Matched Data: A Matched-Twin Comparison at 350M Parameters",
+      "authors": [
+        "Asadullah Maliyawala",
+        "Andrej Lisal"
+      ],
+      "year": 2026,
+      "source_id": "2611.31790",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2611.31790",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:48Z",
+      "themes": [
+        "byte_lm"
+      ],
+      "abstract_snippet": "We compare a MEGABYTE-style byte-patch Transformer with a 64-byte sliding local decoder (local64) to a matched byte-level 8k BPE decoder (BPE-8k) under identical raw bytes, document order, and approximately matched bytes per optimizer step: 350M parameters and 10 billion training bytes. Under matched-span document sliding (identical scored byte ranges), BPE-8k leads with relative gaps of -5.2%…"
+    },
+    {
+      "title": "The impact of model size on catastrophic forgetting in Online Continual Learning",
+      "authors": [
+        "Eunhae Lee"
+      ],
+      "year": 2024,
+      "source_id": "2407.00176",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2407.00176",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:48Z",
+      "themes": [
+        "cl_adapters"
+      ],
+      "abstract_snippet": "This study investigates the impact of model size on Online Continual Learning performance, with a focus on catastrophic forgetting. Employing ResNet architectures of varying sizes, the research examines how network depth and width affect model performance in class-incremental learning using the SplitCIFAR-10 dataset. Key findings reveal that larger models do not guarantee better Continual…"
+    },
+    {
+      "title": "FM-LoRA: Factorized Low-Rank Meta-Prompting for Continual Learning",
+      "authors": [
+        "Xiaobing Yu",
+        "Jin Yang",
+        "Xiao Wu",
+        "Peijie Qiu",
+        "Xiaofeng Liu"
+      ],
+      "year": 2025,
+      "source_id": "2504.08823",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2504.08823",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:48Z",
+      "themes": [
+        "cl_adapters"
+      ],
+      "abstract_snippet": "How to adapt a pre-trained model continuously for sequential tasks with different prediction class labels and domains and finally learn a generalizable model across diverse tasks is a long-lasting challenge. Continual learning (CL) has emerged as a promising approach to leverage pre-trained models (e.g., Transformers) for sequential tasks. While many existing CL methods incrementally store…"
+    },
+    {
+      "title": "Neuroscience-Inspired Memory Replay for Continual Learning: A Comparative Study of Predictive Coding and Backpropagation-Based Strategies",
+      "authors": [
+        "Goutham Nalagatla",
+        "Shreyas Grandhe"
+      ],
+      "year": 2025,
+      "source_id": "2512.00619",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2512.00619",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:49Z",
+      "themes": [
+        "consolidation_memory"
+      ],
+      "abstract_snippet": "Continual learning remains a fundamental challenge in artificial intelligence, with catastrophic forgetting posing a significant barrier to deploying neural networks in dynamic environments. Inspired by biological memory consolidation mechanisms, we propose a novel framework for generative replay that leverages predictive coding principles to mitigate forgetting. We present a comprehensive…"
+    },
+    {
+      "title": "EntropyMoE: Entropy-Aware Sparse Expert Routing for Tokenizer-Free LLMs",
+      "authors": [
+        "Bo Liu",
+        "Muxuab Yu",
+        "Yu Zhang",
+        "Pengfei Gao",
+        "Yongping Zhang"
+      ],
+      "year": 2026,
+      "source_id": "2608.06398",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2608.06398",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:49Z",
+      "themes": [
+        "byte_lm",
+        "routing_ood"
+      ],
+      "abstract_snippet": "Recent byte-level large language models (LLMs) have made tokenizer-free modeling increasingly competitive by grouping bytes into dynamically sized patches. However, existing byte-patch architectures still apply the same dense feed-forward computation to every patch. This uniform computation cannot adapt model capacity to variations in patch semantics and granularity. We address this limitation…"
+    },
+    {
+      "title": "Gated Task Arithmetic: Controlling Task-Specific Input Information Flow in Model Merging",
+      "authors": [
+        "Seungho Lee",
+        "Kyungsu Lee",
+        "Zuchi Bazarvaani",
+        "Jeongmin Ahn",
+        "Insuk Seo",
+        "Inho Kang",
+        "Seung-Hoon Na"
+      ],
+      "year": 2026,
+      "source_id": "2612.30663",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2612.30663",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:49Z",
+      "themes": [
+        "efficiency_fusion"
+      ],
+      "abstract_snippet": "Data-free model merging combines multiple fine-tuned models into a single model without access to the original training data. A central challenge is to preserve task-specific knowledge while reducing interference among task vectors. Existing methods typically modify task vectors without explicitly controlling which input representations they act on. After merging, each task vector may therefore…"
+    },
+    {
+      "title": "On Catastrophic Forgetting in Low-Rank Decomposition-Based Parameter-Efficient Fine-Tuning",
+      "authors": [
+        "Muhammad Ahmad",
+        "Jingjing Zheng",
+        "Yankai Cao"
+      ],
+      "year": 2026,
+      "source_id": "2603.09684",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2603.09684",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:49Z",
+      "themes": [
+        "cl_adapters"
+      ],
+      "abstract_snippet": "Parameter-efficient fine-tuning (PEFT) based on low-rank decomposition, such as LoRA, has become a standard for adapting large pretrained models. However, its behavior in sequential learning -- specifically regarding catastrophic forgetting -- remains insufficiently understood. In this work, we present an empirical study showing that forgetting is strongly influenced by the geometry and…"
+    },
+    {
+      "title": "RASP: Read-All, Sparse-Plasticity Continual Learning in a Stationary-Size LoRA",
+      "authors": [
+        "Wen-Hsuan Liu",
+        "Amara Okonkwo",
+        "Tom Saliencro",
+        "Rohan Desai",
+        "Maya Lindqvist"
+      ],
+      "year": 2026,
+      "source_id": "2611.03513",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2611.03513",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:49Z",
+      "themes": [
+        "cl_adapters"
+      ],
+      "abstract_snippet": "Parameter-efficient continual learning on pre-trained Vision Transformers largely relies on a costly premise: preventing catastrophic forgetting requires either spawning a dedicated LoRA branch per session---causing adapter parameters to scale linearly with task horizon---or applying sparse Mixture-of-Experts gating symmetrically to both forward and backward passes, which sacrifices…"
+    },
+    {
+      "title": "Shared LoRA Subspaces for almost Strict Continual Learning",
+      "authors": [
+        "Prakhar Kaushik",
+        "Ankit Vaidya",
+        "Shravan Chaudhari",
+        "Rama Chellappa",
+        "Alan Yuille"
+      ],
+      "year": 2026,
+      "source_id": "2602.06043",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2602.06043",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:50Z",
+      "themes": [
+        "cl_adapters"
+      ],
+      "abstract_snippet": "Adapting large pretrained models to new tasks efficiently and continually is crucial for real-world deployment but remains challenging due to catastrophic forgetting and the high cost of retraining. While parameter-efficient tuning methods like low rank adaptation (LoRA) reduce computational demands, they lack mechanisms for strict continual learning and knowledge integration, without relying on…"
+    },
+    {
+      "title": "DisTaC: Conditioning Task Vectors via Distillation for Robust Model Merging",
+      "authors": [
+        "Kotaro Yoshida",
+        "Yuji Naraki",
+        "Takafumi Horie",
+        "Ryotaro Shimizu",
+        "Hiroki Naganuma"
+      ],
+      "year": 2025,
+      "source_id": "2508.01148",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2508.01148",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:50Z",
+      "themes": [
+        "efficiency_fusion"
+      ],
+      "abstract_snippet": "Model merging has emerged as an efficient and flexible paradigm for multi-task learning, with numerous methods being proposed in recent years. However, these state-of-the-art techniques are typically evaluated on benchmark suites that are highly favorable to model merging, and their robustness in more realistic settings remains largely unexplored. In this work, we first investigate the…"
+    },
+    {
+      "title": "Task Arithmetic in Trust Region: A Training-Free Model Merging Approach to Navigate Knowledge Conflicts",
+      "authors": [
+        "Wenju Sun",
+        "Qingyong Li",
+        "Wen Wang",
+        "Yangli-ao Geng",
+        "Boyang Li"
+      ],
+      "year": 2025,
+      "source_id": "2501.15065",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2501.15065",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:50Z",
+      "themes": [
+        "efficiency_fusion"
+      ],
+      "abstract_snippet": "Multi-task model merging offers an efficient solution for integrating knowledge from multiple fine-tuned models, mitigating the significant computational and storage demands associated with multi-task training. As a key technique in this field, Task Arithmetic (TA) defines task vectors by subtracting the pre-trained model ($θ_{\\text{pre}}$) from the fine-tuned task models in parameter space…"
+    },
+    {
+      "title": "Revisiting Weight Averaging for Model Merging",
+      "authors": [
+        "Jiho Choi",
+        "Donggyun Kim",
+        "Chanhyuk Lee",
+        "Seunghoon Hong"
+      ],
+      "year": 2024,
+      "source_id": "2412.12153",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2412.12153",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:50Z",
+      "themes": [
+        "efficiency_fusion"
+      ],
+      "abstract_snippet": "Model merging aims to build a multi-task learner by combining the parameters of individually fine-tuned models without additional training. While a straightforward approach is to average model parameters across tasks, this often results in suboptimal performance due to interference among parameters across tasks. In this paper, we present intriguing results that weight averaging implicitly…"
+    },
+    {
+      "title": "Hyperbolic Prototype Routing for Rehearsal-Free Class-Incremental Learning",
+      "authors": [
+        "HongWei Zhao",
+        "Rui Liu",
+        "Yong Chen"
+      ],
+      "year": 2026,
+      "source_id": "2609.39550",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2609.39550",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:50Z",
+      "themes": [
+        "cl_adapters"
+      ],
+      "abstract_snippet": "Class-Incremental Learning (CIL) aims to continually learn new classes while preserving prior knowledge. Parameter-efficient fine-tuning with pre-trained models enables CIL with minimal parameter updates, but existing approaches still suffer from catastrophic forgetting caused by cumulative interference and suboptimal module-sample matching at inference. We propose Hyperbolic Prototype Routing…"
+    },
+    {
+      "title": "Not All Task Vectors Need Equal Rank: Energy-Proportional Allocation for Model Merging",
+      "authors": [
+        "Hyunjoong Cho",
+        "Jinhyeok Jang"
+      ],
+      "year": 2026,
+      "source_id": "2609.24517",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2609.24517",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:50Z",
+      "themes": [
+        "efficiency_fusion"
+      ],
+      "abstract_snippet": "Model merging aims to combine multiple fine-tuned models derived from a common pretrained model into a single multi-task model without additional joint training. Recent spectral merging methods improve over simple weight averaging by exploiting low-rank structures of task-specific updates, but they commonly assign the same rank capacity to every task. This uniform allocation ignores that task…"
+    },
+    {
+      "title": "On Fairness of Task Arithmetic: The Role of Task Vectors",
+      "authors": [
+        "Hiroki Naganuma",
+        "Kotaro Yoshida",
+        "Laura Gomezjurado Gonzalez",
+        "Takafumi Horie",
+        "Yuji Naraki",
+        "Ryotaro Shimizu"
+      ],
+      "year": 2025,
+      "source_id": "2505.24262",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2505.24262",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:51Z",
+      "themes": [
+        "efficiency_fusion"
+      ],
+      "abstract_snippet": "Model editing techniques, particularly task arithmetic with task vectors, offer an efficient alternative to full fine-tuning by enabling direct parameter updates through simple arithmetic operations. While this approach promises substantial computational savings, its impact on fairness has remained largely unexplored -- despite growing concern over biased outcomes in high-stakes applications…"
+    },
+    {
+      "title": "TOFU: Tokens or Fragments of UTF-8? Inspecting Tokenizer Vocabularies at the Byte Level",
+      "authors": [
+        "Junhong Liang",
+        "Ethan Pan",
+        "Yizhan Huang",
+        "Sanhanat Sivapiromrat",
+        "Fajri Koto",
+        "Ej Zhou"
+      ],
+      "year": 2026,
+      "source_id": "2612.35311",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2612.35311",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:51Z",
+      "themes": [
+        "byte_lm"
+      ],
+      "abstract_snippet": "Byte-level tokenizers can encode any string, but they store only some characters as whole tokens and spell the rest with fragments of their UTF-8 bytes. Which characters are stored whole is a property of the vocabulary that existing tools, built around segmenting a given text, do not show. We present TOFU, an open-source browser tool that lays out each Unicode block by its UTF-8 byte structure…"
+    },
+    {
+      "title": "Decoupling the Benefits of Subword Tokenization for Language Model Training via Byte-level Simulation",
+      "authors": [
+        "Théo Gigant",
+        "Bowen Peng",
+        "Jeffrey Quesnelle"
+      ],
+      "year": 2026,
+      "source_id": "2604.27263",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2604.27263",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:51Z",
+      "themes": [
+        "byte_lm"
+      ],
+      "abstract_snippet": "Subword tokenization is an essential part of modern large language models (LLMs), yet its specific contributions to training efficiency and model performance remain poorly understood. In this work, we decouple the effects of subword tokenization by isolating them within a controlled byte-level pretraining pipeline. We formulate and test hypotheses across various dimensions, including sample…"
+    },
+    {
+      "title": "HoloByte: Continuous Hyperspherical Distillation for Tokenizer-Free Modeling",
+      "authors": [
+        "Vladimer Khasia"
+      ],
+      "year": 2026,
+      "source_id": "2603.16917",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2603.16917",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:51Z",
+      "themes": [
+        "byte_lm"
+      ],
+      "abstract_snippet": "Sequence modeling universally relies on discrete subword tokenization to circumvent the $\\mathcal{O}(N^2)$ computational intractability of native byte-level attention. However, this heuristic quantization imposes artificial morphological boundaries, enforces vocabulary dependence, and fractures the continuity of the optimization landscape. To resolve this dichotomy, we introduce…"
+    },
+    {
+      "title": "When Tokenizers Fail: Byte-Level Chunking for Zero-Shot Transfer to Low-Resource Languages",
+      "authors": [
+        "Sanjeev Kumar",
+        "Atsuki Yamaguchi",
+        "Nikolaos Aletras"
+      ],
+      "year": 2026,
+      "source_id": "2608.27658",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2608.27658",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:51Z",
+      "themes": [
+        "byte_lm"
+      ],
+      "abstract_snippet": "Subword tokenization hinders low-resource language processing by imposing frequency patterns from dominant languages onto script-sharing variants. Byte-level models bypass this issue by processing raw UTF-8 characters, yet they create a granularity mismatch for word-level tasks in non-Latin scripts. Hierarchical byte-level architectures address this mismatch by grouping bytes into word-aligned…"
+    },
+    {
+      "title": "H-Net++: Hierarchical Dynamic Chunking for Tokenizer-Free Language Modelling in Morphologically-Rich Languages",
+      "authors": [
+        "Mehrdad Zakershahrak",
+        "Samira Ghodratnama"
+      ],
+      "year": 2025,
+      "source_id": "2508.05628",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2508.05628",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-28T02:22:52Z",
+      "themes": [
+        "byte_lm"
+      ],
+      "abstract_snippet": "Byte-level language models eliminate fragile tokenizers but face computational challenges in morphologically-rich languages (MRLs), where words span many bytes. We propose H-NET++, a hierarchical dynamic-chunking model that learns linguistically-informed segmentation through end-to-end training. Key innovations include: (1) a lightweight Transformer context-mixer (1.9M parameters) for…"
+    }
+  ]
+}
