@@ -1150,3 +1150,31 @@ def test_arm_logprobs_matches_a_direct_forward():
                     model(ids)[0, -1].float(), dim=-1
                 ).numpy()
                 np.testing.assert_allclose(got[position], expected, atol=1e-4)
+
+
+@requires_torch
+def test_arm_logprobs_reuses_token_tensors_without_changing_slice_scores():
+    cfg = pretrain.PretrainConfig(
+        arm="window", d_model=16, n_layers=2, d_ff=24, window=4,
+        chunk=2, seq_len=8, batch_size=1, steps=1, precision="fp32",
+        extras={"n_heads": 2},
+    )
+    torch.manual_seed(123)
+    model = pretrain.ArmModel(cfg).eval()
+    data = bytes((i * 37 + 11) % 256 for i in range(97))
+    from tmt3.cl.eval import ArmLogprobs
+
+    adapter = ArmLogprobs(
+        model, block=16, device=torch.device("cpu")
+    )
+
+    first = adapter.logprobs(data)
+    first_ce = -first[1:, np.frombuffer(data, dtype=np.uint8)[1:]].mean()
+    assert adapter._token_tensor_cache_hits == 0
+    second = adapter.logprobs(data)
+    second_ce = -second[1:, np.frombuffer(data, dtype=np.uint8)[1:]].mean()
+
+    np.testing.assert_array_equal(first, second)
+    assert first_ce == second_ce
+    assert adapter._token_tensor_cache_hits == 1
+    assert adapter._token_tensor_bytes == len(data) * 9

@@ -62,6 +62,7 @@ import hashlib
 import math
 import operator
 import zipfile
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -97,6 +98,43 @@ VOCAB = 256
 MAX_CONTEXT = 8
 #: magic of the ruler-local checkpoint format
 CHECKPOINT_FORMAT = "tmt3.ce_checkpoint.v1"
+# Repeated CL stages score identical immutable slices against the same frozen
+# order-8 training bytes. Retain exact scalar results under a strict byte
+# budget; model logits and overlap validation are never cached.
+_NGRAM_CACHE_LIMIT_BYTES = 32 * 1024 * 1024
+_NGRAM_CACHE: OrderedDict[tuple[bytes, bytes | None], float] = OrderedDict()
+_NGRAM_CACHE_BYTES = 0
+
+
+def _cached_ngram_nll(data: bytes, train: bytes | None) -> float:
+    """Exact bounded memoization for frozen training-table n-gram scores."""
+    global _NGRAM_CACHE_BYTES
+    key = (data, train)
+    cached = _NGRAM_CACHE.get(key)
+    if cached is not None:
+        _NGRAM_CACHE.move_to_end(key)
+        return cached
+    result = order8_nll(data, train=train)
+    size = len(data) + (len(train) if train is not None else 0)
+    if size <= _NGRAM_CACHE_LIMIT_BYTES:
+        while (
+            _NGRAM_CACHE
+            and _NGRAM_CACHE_BYTES + size > _NGRAM_CACHE_LIMIT_BYTES
+        ):
+            old_key, _ = _NGRAM_CACHE.popitem(last=False)
+            _NGRAM_CACHE_BYTES -= len(old_key[0]) + (
+                len(old_key[1]) if old_key[1] is not None else 0
+            )
+        _NGRAM_CACHE[key] = result
+        _NGRAM_CACHE_BYTES += size
+    return result
+
+
+def _clear_ngram_cache() -> None:
+    """Clear memoized baseline scalars (used by deterministic parity tests)."""
+    global _NGRAM_CACHE_BYTES
+    _NGRAM_CACHE.clear()
+    _NGRAM_CACHE_BYTES = 0
 
 
 class CheckpointError(ValueError):
@@ -730,7 +768,7 @@ def evaluate_ce(model_or_ckpt: Any, slices: Any, *,
         per_domain_ces.setdefault(s.domain, []).append(
             _slice_ce(model, s.domain, data))
         per_domain_ng.setdefault(s.domain, []).append(
-            order8_nll(data, train=_effective_train(s, baseline_train)))
+            _cached_ngram_nll(data, _effective_train(s, baseline_train)))
         n_bytes += len(data) - 1
 
     nats, se, per_domain, per_domain_se = _aggregate(per_domain_ces)

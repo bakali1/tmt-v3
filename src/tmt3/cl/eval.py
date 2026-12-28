@@ -33,6 +33,7 @@ the raw per-stage measurements by :func:`compute_derived_metrics`.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import copy
 import hashlib
 import math
@@ -103,6 +104,43 @@ class ArmLogprobs:
         self.retrieval = retrieval
         self.retrieval_query_bytes = int(retrieval_query_bytes)
         self._caches: list[Any] = []
+        # The CL evaluator reuses one adapter while visiting the same eval
+        # slices at each stage. Keep only prepared byte-id tensors here: model
+        # activations and KV caches remain stage-local and are always rebuilt.
+        # Account for both the immutable key and the int64 tensor, and bound
+        # retained host/device memory so unusually large inputs bypass caching.
+        self._token_tensors: OrderedDict[bytes, Any] = OrderedDict()
+        self._token_tensor_bytes = 0
+        self._token_tensor_cache_limit = 8 * 1024 * 1024
+        self._token_tensor_cache_hits = 0
+
+    def _token_tensor(self, data: bytes):
+        """Return reusable device token IDs for an immutable eval input."""
+        torch = pretrain.torch
+        tensor = self._token_tensors.get(data)
+        if tensor is not None:
+            self._token_tensors.move_to_end(data)
+            self._token_tensor_cache_hits += 1
+            return tensor
+
+        # A full input tensor is transferred once, then sliced for each
+        # forward block. This avoids repeating uint8->int64 conversions and
+        # host-to-device copies for every block and every repeated stage.
+        arr = np.frombuffer(data, dtype=np.uint8).astype(np.int64)
+        tensor = torch.from_numpy(arr).to(self.device)
+        size = len(data) + arr.nbytes
+        if size <= self._token_tensor_cache_limit:
+            while (
+                self._token_tensors
+                and self._token_tensor_bytes + size > self._token_tensor_cache_limit
+            ):
+                old_data, old_tensor = self._token_tensors.popitem(last=False)
+                self._token_tensor_bytes -= (
+                    len(old_data) + old_tensor.numel() * old_tensor.element_size()
+                )
+            self._token_tensors[data] = tensor
+            self._token_tensor_bytes += size
+        return tensor
 
     def _forward(self, ids):
         model = self.model
@@ -126,7 +164,7 @@ class ArmLogprobs:
         torch = pretrain.torch
         if torch is None:  # pragma: no cover - callers gate on torch first
             raise RuntimeError("external eval needs torch")
-        buf = np.frombuffer(bytes(combined), dtype=np.uint8)
+        buf = np.frombuffer(combined, dtype=np.uint8)
         n = int(buf.size)
         out = np.full((n, self.vocab), -np.inf, dtype=np.float64)
         if n == 0:
@@ -134,15 +172,16 @@ class ArmLogprobs:
         out[0] = -math.log(self.vocab)  # row 0 is never scored by the ruler
         self._caches = [None] * len(self.model.blocks)
         carry = None
+        token_ids = self._token_tensor(combined)
         for start in range(0, n, self.block):
             stop = min(start + self.block, n)
-            ids = torch.from_numpy(buf[start:stop].astype(np.int64))[None]
+            ids = token_ids[start:stop][None]
             with torch.no_grad(), torch.autocast(
                 device_type=self.device.type,
                 dtype=torch.float16,
                 enabled=self.amp,
             ):
-                logits = self._forward(ids.to(self.device))
+                logits = self._forward(ids)
             logp = torch.log_softmax(logits[0].float(), dim=-1).cpu().numpy()
             if carry is not None:
                 out[start] = carry
