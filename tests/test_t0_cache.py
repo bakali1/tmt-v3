@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 
-def benchmark(root):
+def benchmark(root, *, centered=True):
     from test_phase35_upcycle import _make_fake_cl_dirs, _make_fake_upcycle_dir, p35, torch
 
     torch.set_num_threads(1)
@@ -33,7 +33,8 @@ def benchmark(root):
         "--data-dir", str(_make_fake_upcycle_dir(root)), "--cl-data-dir", str(cl),
         "--eval-dir", str(ev), "--eval-shift-dir", str(shift), "--out-dir", str(root),
         "--split-layer", "1", "--rank", "16", "--alpha", "32", "--expert-ranks", "32,16,16,16",
-        "--sim-threshold", "0.20", "--centered-l6-proto", "--proto-mean-source", "cl_train",
+        "--sim-threshold", "0.20",
+        *(["--centered-l6-proto", "--proto-mean-source", "cl_train",] if centered else []),
         "--seed", "0", "--batch-size", "8", "--grad-accum", "1", "--steps-per-task", "600",
         "--freeze-locked-slots", "--reserve-replay-slot", "--exclude-replay-slots-from-freeze",
         "--allow-diag-over-cap", "--max-steps", "0", "--max-eval-bytes", "128000",
@@ -136,6 +137,18 @@ def test_real_t0_cold_warm(tmp_path, monkeypatch):
         ("ruler_version", 3), ("n_slices", 5), ("arm", "B0"),
     ]:
         assert original_fingerprint(**{**captured, name: value}) != guard
+    for getter in ("flash_sdp_enabled", "math_sdp_enabled", "mem_efficient_sdp_enabled",
+                   "cudnn_sdp_enabled", "fp16_bf16_reduction_math_sdp_allowed"):
+        with monkeypatch.context() as m:
+            enabled = getattr(torch.backends.cuda, getter)()
+            m.setattr(torch.backends.cuda, getter, lambda: not enabled)
+            assert original_fingerprint(**captured) != guard
+    if hasattr(torch._C, "_get_sdp_priority_order"):
+        with monkeypatch.context() as m:
+            order = torch._C._get_sdp_priority_order()
+            m.setattr(torch._C, "_get_sdp_priority_order", lambda: order[::-1])
+            assert original_fingerprint(**captured) != guard
+
     corpus = captured["corpus"]
     with monkeypatch.context() as m:
         m.setattr(corpus, "task_eval_bytes", lambda task: b"other")
@@ -151,3 +164,32 @@ def test_real_t0_cold_warm(tmp_path, monkeypatch):
     assert original_fingerprint(**captured) == guard
     captured["stack"].router.proto_mean.add_(1)
     assert original_fingerprint(**captured) != guard
+
+
+def test_cpu_flash_change_recomputes_exact_uncached_t0(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    import pytest
+    from test_phase35_upcycle import p35, torch
+
+    if torch is None:
+        pytest.skip("requires torch")
+    cuda = torch.backends.cuda
+    initial = cuda.flash_sdp_enabled()
+    directory = tmp_path / "cache"
+    monkeypatch.setenv("TMT_T0_CACHE_DIR", str(directory))
+    try:
+        cuda.enable_flash_sdp(True)
+        benchmark(tmp_path, centered=False)
+        entry, = directory.glob("*.json")
+        original = entry.read_bytes()
+        cuda.enable_flash_sdp(False)
+        with patch.object(p35.phase4b, "evaluate_stage_moe",
+                          wraps=p35.phase4b.evaluate_stage_moe) as score:
+            changed = benchmark(tmp_path, centered=False)
+            score.assert_called_once()
+        assert entry.read_bytes() == original
+        monkeypatch.delenv("TMT_T0_CACHE_DIR")
+        assert changed == benchmark(tmp_path, centered=False)
+    finally:
+        cuda.enable_flash_sdp(initial)

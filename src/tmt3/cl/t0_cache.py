@@ -44,6 +44,29 @@ def _tensor(t):
     return [str(a.dtype), a.shape, _sha(a.tobytes())]
 
 
+def _sdpa_settings(torch):
+    # These switches also select kernels on CPU. Missing required readers
+    # raise into evaluate's cache bypass, even on a CPU-only build.
+    cuda = torch.backends.cuda
+    settings = {
+        "flash": cuda.flash_sdp_enabled(),
+        "math": cuda.math_sdp_enabled(),
+        "mem_efficient": cuda.mem_efficient_sdp_enabled(),
+        "cudnn": cuda.cudnn_sdp_enabled(),
+        "reduction": cuda.fp16_bf16_reduction_math_sdp_allowed(),
+    }
+    # Some versions expose additional switches only via torch._C. Never
+    # silently ignore a mutable setting if its getter is unavailable.
+    for name, getter, setter in (
+        ("overrideable", "_get_overrideable_sdp_enabled", "_set_sdp_use_overrideable"),
+        ("fa3", "_get_fa3_sdp_enabled", "_set_sdp_use_fa3"),
+        ("priority", "_get_sdp_priority_order", "_set_sdp_priority_order"),
+    ):
+        if hasattr(torch._C, getter) or hasattr(torch._C, setter):
+            settings[name] = getattr(torch._C, getter)()
+    return settings
+
+
 def fingerprint(*, torch, model, stack, device, cfg, corpus, train, ngram,
                 load_probes, ruler_version, n_slices, substrate, arm, anchor_sha):
     """Validate inputs outside the five-field lookup key, including ordering."""
@@ -52,7 +75,7 @@ def fingerprint(*, torch, model, stack, device, cfg, corpus, train, ngram,
         blobs = load_probes(path, cfg.max_eval_bytes) if path.exists() else {}
         probes.append([path.name, [(k, _sha(v)) for k, v in blobs.items()]])
     runtime = [
-        sys.version, platform.machine(), np.__version__, torch.__version__,
+        sys.version, platform.machine(), np.__version__, torch.__version__, _sdpa_settings(torch),
         torch.__config__.show(), torch.backends.cpu.get_cpu_capability(),
         torch.get_num_threads(), torch.get_float32_matmul_precision(),
         torch.are_deterministic_algorithms_enabled(), str(device), cfg.precision, cfg.compile,
