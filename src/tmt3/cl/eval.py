@@ -264,9 +264,11 @@ def evaluate_ce_sets(
         d: bpb_from_nats(v) for d, v in result.per_domain_se.items()
     }
     ngram_bpb = {d: bpb_from_nats(v) for d, v in result.ngram_baseline.items()}
+    row = result.as_row()
+    row["eval_max_bytes"] = max_eval_bytes
     return {
         "status": "MEASURED",
-        "row": result.as_row(),
+        "row": row,
         "nats_per_byte": result.nats_per_byte,
         "bpb": bpb_from_nats(result.nats_per_byte),
         "nats_per_byte_se": result.se,
@@ -293,6 +295,7 @@ def evaluate_ce_sets(
         ),
         "bounds": bounds,
         "max_eval_bytes": max_eval_bytes,
+        "eval_max_bytes": max_eval_bytes,
     }
 
 

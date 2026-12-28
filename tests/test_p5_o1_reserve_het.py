@@ -131,6 +131,27 @@ def test_max_eval_bytes_disjoint_minimum():
     assert p35.build_parser().get_default("max_eval_bytes") >= 80_003
 
 
+def test_eval_max_bytes_is_written_to_ruler_output(monkeypatch):
+    def fake_evaluate_ce(*args, **kwargs):
+        return ce_ruler.CEResult(
+            nats_per_byte=0.5,
+            se=0.1,
+            per_domain={"demo": 0.5},
+            per_domain_se={"demo": 0.1},
+            n_slices=1,
+            n_bytes=4,
+        )
+
+    monkeypatch.setattr(ce_ruler, "evaluate_ce", fake_evaluate_ce)
+    result = cl_eval.evaluate_ce_sets(
+        object(), {"demo": b"x" * 64}, n_slices=1, slice_bytes=4,
+        max_eval_bytes=32,
+    )
+
+    assert result["eval_max_bytes"] == 32
+    assert result["row"]["eval_max_bytes"] == 32
+
+
 def test_het_r32_param_budget_alpha_scaling_and_t1_to_s0_routing():
     torch = pytest.importorskip("torch")
     sub = cl_train.BASE_SUBSTRATE

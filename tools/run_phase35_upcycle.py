@@ -2293,85 +2293,6 @@ def _add_unpinned_derived(
     return derived
 
 
-def _record_ce_v1_legacy(
-    adapter: cl_eval.ArmLogprobs,
-    stack,
-    corpus: cl_data.Phase4aCorpus,
-    p4b_cfg: phase4b.Phase4bConfig,
-    primary_point: Mapping[str, Any],
-    device,
-    *,
-    all_train_bytes: bytes,
-    ngram_sample: bytes,
-) -> dict[str, Any]:
-    """Read-only secondary CE pass using legacy_overlap slicing (v1 ruler)."""
-    torch = pretrain.torch
-    is_proto = bool(getattr(stack.router, "is_proto", False))
-    oracle = p4b_cfg.arm_norm in ("B0", "B0_R64", "B0_ASYM")
-    prev_idx = stack.router._proto_idx if is_proto else None
-    out: dict[str, Any] = {}
-    sets: list[tuple[str, dict[str, bytes]]] = []
-    for set_name, path in (
-        ("probes_eval", p4b_cfg.eval_dir_path),
-        ("probes_eval_shift", p4b_cfg.eval_shift_dir_path),
-    ):
-        if Path(path).exists():
-            sets.append((set_name, phase4a._load_probe_blobs(Path(path), p4b_cfg.max_eval_bytes)))
-    for task in TASK_ORDER:
-        sets.append((f"{task}_eval", {task: corpus.task_eval_bytes(task)}))
-    sets.append(("fw_retain_eval", {"fw_retain_eval": corpus.fw_retain_bytes}))
-    try:
-        for set_name, blobs in sets:
-            entry = primary_point.get(set_name)
-            if not isinstance(entry, Mapping) or entry.get("status") != "MEASURED":
-                out[set_name] = {"status": "SKIPPED", "ce_slice_mode": ce_ruler.SLICE_MODE_LEGACY_OVERLAP}
-                continue
-            routed = entry.get("routed_expert")
-            if is_proto and routed is not None:
-                stack.router._proto_idx = torch.tensor(
-                    [[int(routed)]], dtype=torch.long, device=device
-                )
-            elif oracle and entry.get("routed_label") is not None:
-                stack.set_label_policy(int(entry["routed_label"]))
-            try:
-                res = cl_eval.evaluate_ce_sets(
-                    adapter,
-                    blobs,
-                    train_data=all_train_bytes,
-                    ngram_train=ngram_sample,
-                    max_eval_bytes=int(p4b_cfg.max_eval_bytes),
-                    slice_mode=ce_ruler.SLICE_MODE_LEGACY_OVERLAP,
-                )
-                row: dict[str, Any] = {
-                    "status": res.get("status"),
-                    "ce_slice_mode": ce_ruler.SLICE_MODE_LEGACY_OVERLAP,
-                    "n_slices": res.get("n_slices"),
-                    "n_bytes": res.get("n_bytes"),
-                    "routed_expert": routed,
-                }
-                if set_name.endswith("_eval") and set_name[:2] in ("T1", "T2", "T3"):
-                    tkey = set_name[:2]
-                    row["bpb"] = (res.get("per_domain_bpb") or {}).get(tkey)
-                    row["se_bpb"] = (res.get("per_domain_se_bpb") or {}).get(tkey)
-                else:
-                    row["bpb"] = res.get("bpb", res.get("mean_bpb"))
-                    row["se_bpb"] = res.get("se_bpb", res.get("se"))
-                    row["per_domain_bpb"] = res.get("per_domain_bpb")
-                out[set_name] = row
-            except Exception as exc:  # noqa: BLE001 - strictly read-only secondary log
-                out[set_name] = {
-                    "status": "FAILED",
-                    "ce_slice_mode": ce_ruler.SLICE_MODE_LEGACY_OVERLAP,
-                    "reason": f"{type(exc).__name__}: {exc}",
-                }
-    finally:
-        if is_proto:
-            stack.router._proto_idx = prev_idx
-        if oracle:
-            stack.set_label_policy(-1)
-    return out
-
-
 def _replay_protected_slots(
     source_routing: Mapping[str, Sequence[int]],
     *,
@@ -3365,13 +3286,10 @@ def run_cl_eval(args) -> dict[str, Any]:
         else None
     )
     eval_points: dict[str, Any] = {}
+    evaluation_stage_seconds: dict[str, float] = {}
+    t_eval = time.perf_counter()
     eval_points["T0"] = phase4b.evaluate_stage_moe(
         p4b_cfg, corpus, model, stack, device,
-        all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
-    )
-    eval_points["T0"]["ce_v1_legacy"] = _record_ce_v1_legacy(
-        unpinned_adapter or cl_eval.ArmLogprobs(model, block=max(seq_len, 256), device=device, amp=eval_amp),
-        stack, corpus, p4b_cfg, eval_points["T0"], device,
         all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
     )
     if is_proto:
@@ -3392,6 +3310,7 @@ def run_cl_eval(args) -> dict[str, Any]:
             seq_len=seq_len,
             n_experts=n_experts,
         )
+    evaluation_stage_seconds["T0"] = time.perf_counter() - t_eval
 
     stages_done: dict[str, Any] = {}
     global_step = 0
@@ -3442,10 +3361,12 @@ def run_cl_eval(args) -> dict[str, Any]:
             stages_done[stage_name] = {
                 "stage": stage_name, "steps": 0, "steps_completed": 0,
                 "tokens": 0, "loss": None, "router": {},
+                "eval_elapsed_s": 0.0,
             }
             eval_points[stage_label] = phase4a._deepcopy_eval(
                 eval_points[previous_label], copied_from=previous_label
             )
+            evaluation_stage_seconds[stage_label] = 0.0
             previous_label = stage_label
             continue
 
@@ -3751,13 +3672,9 @@ def run_cl_eval(args) -> dict[str, Any]:
             stage_report["locked_slot_skipped_slot1_by_source"] = locked_slot1_by_source
             stage_report["locked_slot_skipped_totals"] = stage_locked_skipped["totals"]
         stages_done[stage_name] = stage_report
+        t_eval = time.perf_counter()
         eval_points[stage_label] = phase4b.evaluate_stage_moe(
             p4b_cfg, corpus, model, stack, device,
-            all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
-        )
-        eval_points[stage_label]["ce_v1_legacy"] = _record_ce_v1_legacy(
-            unpinned_adapter or cl_eval.ArmLogprobs(model, block=max(seq_len, 256), device=device, amp=eval_amp),
-            stack, corpus, p4b_cfg, eval_points[stage_label], device,
             all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
         )
         if is_proto:
@@ -3780,6 +3697,8 @@ def run_cl_eval(args) -> dict[str, Any]:
                 seq_len=seq_len,
                 n_experts=n_experts,
             )
+        evaluation_stage_seconds[stage_label] = time.perf_counter() - t_eval
+        stage_report["eval_elapsed_s"] = evaluation_stage_seconds[stage_label]
         previous_label = stage_label
 
     derived = cl_eval.compute_derived_metrics(eval_points, task_order=task_order)
@@ -4037,6 +3956,11 @@ def run_cl_eval(args) -> dict[str, Any]:
             },
             "graph_breaks": int(dynamo["graph_breaks"]),
             "recompiles": int(dynamo["recompiles"]),
+        },
+        "eval_max_bytes": int(args.max_eval_bytes),
+        "evaluation": {
+            "elapsed_s": float(sum(evaluation_stage_seconds.values())),
+            "stages": _jsonable(evaluation_stage_seconds),
         },
         "eval": _jsonable(eval_points),
         "derived": _jsonable(derived),
