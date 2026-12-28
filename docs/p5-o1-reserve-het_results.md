@@ -192,3 +192,16 @@ Re-downloaded and SHA-256 verified under
 reserved slot 1 (16/16 diagnostic windows and 3/3 unpinned slices). After T2
 and after T3 it used slot 2 exclusively. The reservation masks training
 assignments and does not prevent evaluation from selecting slot 1.
+
+**Why unpinned BWT rose.** Compared with uniform-rank `CL_rsv_s0` at
+128k, the rise from +0.0671 to +0.0728 comes entirely from the improved
+slot-0 reference on T1 slice #1 (1.1881 → 1.1372 bpb). The misrouted
+slot-3 score stayed at 1.7920. The larger penalty contributes
+(1.1881 − 1.1372) / (3 slices × 3 tasks) ≈ +0.0057 to BWT.
+
+**Training cost.** T2 took 57.7 s longer and T3 took 61.3 s longer than
+the uniform-rank run, even though both used rank 16. In `experts.py`,
+`delta_for_target` computes both projections for each rank group before
+masking unmatched routes. Freezing slot 0 in `run_phase35_upcycle.py`
+protects its weights but leaves that work in the forward pass. This is a
+plausible contributor. No kernel profile isolates its share of the slowdown.
