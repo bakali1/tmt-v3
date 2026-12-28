@@ -92,18 +92,33 @@ def _parse_task_order(spec: str | None) -> tuple[str, ...]:
     return parts
 
 
-def _validate_v3_task_eval_bytes(corpus, n_slices: int) -> int:
+def _validate_v3_task_eval_bytes(corpus, n_slices: int, probe_paths=()) -> int:
     """Fail before model construction when a real task cannot support CE v3."""
     required = ce_ruler.min_disjoint_bytes(n_slices, cl_eval.DEFAULT_SLICE_BYTES)
-    for task in TASK_ORDER:
-        available = len(corpus.task_eval_bytes(task))
+
+
+    def check(domain, data):
+        available = len(data)
         if available < required:
             raise ValueError(
-                f"CE ruler v3 task domain {task}_eval has {available:,} bytes; "
+                f"CE ruler v3 domain {domain} has {available:,} bytes; "
                 f"needs at least {required:,} bytes for "
                 f"{n_slices} disjoint {cl_eval.DEFAULT_SLICE_BYTES:,}-byte slices"
             )
+    for task in TASK_ORDER:
+        check(f"{task}_eval", corpus.task_eval_bytes(task))
+    check("fw_retain_eval", corpus.fw_retain_bytes)
+    for name, path in probe_paths:
+        if not path.exists():  # Same optional sets as evaluate_stage_moe.
+            continue
+        blobs = phase4a._load_probe_blobs(path, required)
+        if not blobs:
+            raise ValueError(f"CE ruler v3 found no probe domains in {path}")
+        for domain, blob in blobs.items():
+            check(f"{name}/{domain}", blob)
     return required
+
+
 ADR0027_CAP = 0.15
 CORE_V1_PARAMS = 49_362_560
 LN2 = math.log(2.0)
@@ -2987,7 +3002,10 @@ def run_cl_eval(args) -> dict[str, Any]:
         getattr(args, "ce_ruler_version", 2),
     )
     if ruler_version == ce_ruler.PHASE5_RULER_VERSION:
-        required = _validate_v3_task_eval_bytes(corpus, ce_slices)
+        required = _validate_v3_task_eval_bytes(corpus, ce_slices, (
+            ("probes_eval", Path(args.eval_dir or phase4b.DEFAULT_EVAL_DIR)),
+            ("probes_eval_shift", Path(args.eval_shift_dir or phase4b.DEFAULT_EVAL_SHIFT_DIR)),
+        ))
         if args.max_eval_bytes is not None and args.max_eval_bytes < required:
             raise ValueError(f"CE ruler v3 needs --max-eval-bytes >= {required}")
     prereg = _prereg_dict(args, mode=f"cl_eval:{cl_arm}", data_identity=corpus.file_identity())

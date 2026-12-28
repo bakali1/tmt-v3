@@ -268,3 +268,21 @@ def test_driver_timeout_while_stdout_open(tmp_path):
     assert rc == -signal.SIGKILL
     assert out == path.read_text() == "ready\n"
     assert driver.ACTIVE_PROC[0] is None
+
+
+def test_v3_preflight_checks_retention_and_each_nested_probe(tmp_path):
+    n = ce_ruler.min_disjoint_bytes(16, 20_000)
+    data = b"x" * n
+    corpus = SimpleNamespace(task_eval_bytes=lambda _: data, fw_retain_bytes=data[:-1])
+    with pytest.raises(ValueError, match="fw_retain_eval"):
+        p35._validate_v3_task_eval_bytes(corpus, 16)
+    corpus.fw_retain_bytes = data
+    paths = [("probes_eval", tmp_path / "missing"), ("probes_eval_shift", tmp_path / "shift")]
+    nested = tmp_path / "shift" / "nested"
+    nested.mkdir(parents=True)
+    (nested / "a").write_bytes(data)
+    (nested / "b").write_bytes(data[:-1])
+    with pytest.raises(ValueError, match="probes_eval_shift/nested/b"):
+        p35._validate_v3_task_eval_bytes(corpus, 16, paths)
+    (nested / "b").write_bytes(data)
+    assert p35._validate_v3_task_eval_bytes(corpus, 16, paths) == n
