@@ -1025,6 +1025,8 @@ def _eval_ce_for_set(
     all_train_bytes: bytes,
     ngram_sample: bytes,
     max_eval_bytes: int,
+    n_slices: int = cl_eval.DEFAULT_N_SLICES,
+    ruler_version: int = 2,
 ) -> dict[str, Any]:
     if not blobs:
         return {"status": "SKIPPED", "reason": "probe set contains no files"}
@@ -1035,6 +1037,8 @@ def _eval_ce_for_set(
             train_data=all_train_bytes,
             ngram_train=ngram_sample,
             max_eval_bytes=max_eval_bytes,
+            n_slices=n_slices,
+            ruler_version=ruler_version,
         )
     except Exception as exc:  # noqa: BLE001 - recorded, never fatal
         return {"status": "FAILED", "reason": f"{type(exc).__name__}: {exc}"}

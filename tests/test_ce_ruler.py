@@ -73,6 +73,30 @@ def test_known_distribution_exact_ce():
     assert r.n_bytes == 3 * SLICE
 
 
+def test_v3_ruler_is_opt_in_and_enforces_disjoint_minimum():
+    from tmt3.eval.ce_ruler import (
+        PHASE5_RULER_VERSION,
+        min_disjoint_bytes,
+        validate_ruler_config,
+    )
+
+    assert validate_ruler_config(3) == (2, 3)
+    assert validate_ruler_config(16, PHASE5_RULER_VERSION) == (3, 16)
+    assert min_disjoint_bytes(16, SLICE) == 340_016
+    with pytest.raises(ValueError, match="16–32"):
+        validate_ruler_config(15, PHASE5_RULER_VERSION)
+    with pytest.raises(ValueError, match="16–32"):
+        validate_ruler_config(33, PHASE5_RULER_VERSION)
+    with pytest.raises(ValueError, match="disjoint"):
+        evaluate_ce(
+            FixedModel(four_symbol_probs([0.25] * 4)),
+            {"d": b"x" * min_disjoint_bytes(16, SLICE)},
+            n_slices=16,
+            ruler_version=PHASE5_RULER_VERSION,
+            slice_mode="legacy_overlap",
+        )
+
+
 def test_ce_se_shrinks_with_slice_count():
     p = np.array([0.5, 0.3, 0.15, 0.05])      # data
     q = np.array([0.6, 0.25, 0.1, 0.05])      # model: same support, wrong shape

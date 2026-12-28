@@ -1330,6 +1330,11 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
         payload["order_free_joint"] = True
         payload["order_free_joint_perm_seed"] = int(args.seed) + 100003
     if str(mode).startswith("cl_eval"):
+        if int(getattr(args, "ce_ruler_version", 2)) != 2 or int(
+            getattr(args, "ce_slices", cl_eval.DEFAULT_N_SLICES)
+        ) != cl_eval.DEFAULT_N_SLICES:
+            payload["ce_ruler_version"] = int(args.ce_ruler_version)
+            payload["ce_slices"] = int(args.ce_slices)
         parsed_ranks = _parse_expert_ranks(getattr(args, "expert_ranks", None))
         if parsed_ranks is not None:
             payload["expert_ranks"] = list(parsed_ranks)
@@ -1689,6 +1694,14 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
     )
     n_slices = int(_take(("n_slices",), default=cl_eval.DEFAULT_N_SLICES))
     slice_bytes = int(_take(("slice_bytes",), default=cl_eval.DEFAULT_SLICE_BYTES))
+    ruler_version, n_slices = ce_ruler.validate_ruler_config(
+        n_slices, int(_take(("ruler_version", "ce_ruler_version"), default=2))
+    )
+    slice_mode = ce_ruler._validate_slice_mode(
+        _take(("slice_mode",), default=ce_ruler.DEFAULT_SLICE_MODE)
+    )
+    if ruler_version == ce_ruler.PHASE5_RULER_VERSION and slice_mode != ce_ruler.SLICE_MODE_DISJOINT:
+        raise ValueError("CE ruler v3 requires disjoint slices")
     prefix_len_raw = _take(
         ("prefix_len", "route_prefix_len", "query_prefix_bytes",
          "max_prefix_bytes", "seq_len"),
@@ -1881,7 +1894,7 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
                 if isinstance(value, (bytes, bytearray, memoryview, np.ndarray)):
                     bounded = cl_eval.bounded_blob(bytes(value), max_eval_bytes)
                     slice_list = ce_ruler._split_slices(
-                        bounded, n_slices, slice_bytes
+                        bounded, n_slices, slice_bytes, slice_mode=slice_mode
                     )
                 elif isinstance(value, Sequence) and not isinstance(value, str):
                     slice_list = []
@@ -1985,6 +1998,8 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
     out = {
         "status": status,
         "mode": "unpinned_per_query",
+        "ce_ruler_version": int(ruler_version),
+        "n_slices_per_domain": int(n_slices),
         "bpb": float(bpb),
         "se_bpb": float(se_bpb),
         "nats_per_byte": float(nats),
@@ -2062,6 +2077,8 @@ def _record_unpinned_eval_point(
     layer: int,
     seq_len: int,
     n_experts: int,
+    n_slices: int = cl_eval.DEFAULT_N_SLICES,
+    ruler_version: int = 2,
 ) -> dict[str, Any]:
     """Evaluate all 7 eval sets with per-slice/query unpinned routing."""
     expected_task_slots = dict(expected_task_slots or {})
@@ -2080,6 +2097,8 @@ def _record_unpinned_eval_point(
                 prefix_len=seq_len,
                 n_experts=n_experts,
                 max_eval_bytes=max_eval_bytes,
+                n_slices=n_slices,
+                ruler_version=ruler_version,
                 **kwargs,
             )
         except Exception as exc:  # noqa: BLE001
@@ -3293,6 +3312,7 @@ def run_cl_eval(args) -> dict[str, Any]:
     eval_points["T0"] = phase4b.evaluate_stage_moe(
         p4b_cfg, corpus, model, stack, device,
         all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
+        n_slices=args.ce_slices, ruler_version=args.ce_ruler_version,
     )
     if is_proto:
         eval_points["T0"]["eval_routing"] = _record_proto_eval_routing(
@@ -3311,6 +3331,8 @@ def run_cl_eval(args) -> dict[str, Any]:
             layer=split_layer,
             seq_len=seq_len,
             n_experts=n_experts,
+            n_slices=args.ce_slices,
+            ruler_version=args.ce_ruler_version,
         )
     evaluation_stage_seconds["T0"] = time.perf_counter() - t_eval
 
@@ -3678,6 +3700,7 @@ def run_cl_eval(args) -> dict[str, Any]:
         eval_points[stage_label] = phase4b.evaluate_stage_moe(
             p4b_cfg, corpus, model, stack, device,
             all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
+            n_slices=args.ce_slices, ruler_version=args.ce_ruler_version,
         )
         if is_proto:
             eval_points[stage_label]["eval_routing"] = _record_proto_eval_routing(
@@ -3698,6 +3721,8 @@ def run_cl_eval(args) -> dict[str, Any]:
                 layer=split_layer,
                 seq_len=seq_len,
                 n_experts=n_experts,
+                n_slices=args.ce_slices,
+                ruler_version=args.ce_ruler_version,
             )
         evaluation_stage_seconds[stage_label] = time.perf_counter() - t_eval
         stage_report["eval_elapsed_s"] = evaluation_stage_seconds[stage_label]
@@ -4144,6 +4169,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--max-steps", type=int, default=None)
     p.add_argument("--max-eval-bytes", type=int, default=120000)
+    p.add_argument(
+        "--ce-ruler-version", type=int, choices=(2, 3), default=2,
+        help="cl_eval: v2 keeps the 3-slice default; opt in to v3 with --ce-slices 16..32",
+    )
+    p.add_argument(
+        "--ce-slices", type=int, default=cl_eval.DEFAULT_N_SLICES,
+        help="cl_eval disjoint CE slice count (v3 requires 16..32)",
+    )
     p.add_argument("--device", default="cpu", choices=("cpu", "cuda", "auto"))
     p.add_argument("--precision", default="fp32", choices=pretrain.PRECISIONS)
     p.add_argument("--compile", action="store_true")
@@ -4174,6 +4207,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    ce_ruler.validate_ruler_config(args.ce_slices, args.ce_ruler_version)
+    if args.ce_ruler_version == ce_ruler.PHASE5_RULER_VERSION:
+        minimum = ce_ruler.min_disjoint_bytes(args.ce_slices, cl_eval.DEFAULT_SLICE_BYTES)
+        if args.max_eval_bytes is not None and args.max_eval_bytes < minimum:
+            raise ValueError(
+                f"CE ruler v3 with {args.ce_slices} slices needs --max-eval-bytes "
+                f">= {minimum}; got {args.max_eval_bytes}"
+            )
     if args.mode in ("upcycle", "cpt"):
         result = run_upcycle_or_cpt(args)
     else:

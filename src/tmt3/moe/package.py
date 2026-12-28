@@ -49,6 +49,38 @@ PROTO_BUFFER_NAMES = (
 OPTIONAL_PROTO_BUFFER_NAMES = ("proto_mean",)
 
 
+def k8_package_contract(
+    *, n_experts: int, reserved_replay_slot: int | None, resumable: bool = False
+) -> dict[str, Any]:
+    """Return the opt-in K>4 package contract without changing package v2.
+
+    This is a contract probe for the planned K8 path: K is bounded at eight,
+    logical expert IDs remain stable across slot eviction/spawn, one physical
+    slot is reserved for replay, and exported packages remain weights-only.
+    AdamW state therefore stays with the live training process and packages
+    explicitly cannot resume training.
+    """
+    count = int(n_experts)
+    if isinstance(n_experts, bool) or not 5 <= count <= 8:
+        raise PackageError("K8 contract requires 5–8 logical experts")
+    if reserved_replay_slot is None or isinstance(reserved_replay_slot, bool):
+        raise PackageError("K8 contract requires a reserved replay slot")
+    if not 0 <= int(reserved_replay_slot) < count:
+        raise PackageError("reserved replay slot must address a logical expert")
+    if resumable:
+        raise PackageError("adapter packages do not carry AdamW state and cannot resume")
+    return {
+        "max_experts": 8,
+        "n_experts": count,
+        "reserved_replay_slot": int(reserved_replay_slot),
+        "stable_expert_uids": True,
+        "slot_growth": "dynamic_with_reserved_replay",
+        "optimizer_state": "per_expert_adamw_live_only",
+        "resumable": False,
+        "dying_uid_policy": "stable_until_retired",
+    }
+
+
 class PackageError(ValueError):
     """Base error for adapter-package misuse."""
 

@@ -1114,7 +1114,10 @@ def test_eval_routes_synth_and_fw_slot_probes_before_scoring_and_restores(
 
     eval_calls: list[tuple[tuple[str, ...], int]] = []
 
-    def fake_eval(adapter, blobs, *, all_train_bytes, ngram_sample, max_eval_bytes):
+    def fake_eval(
+        adapter, blobs, *, all_train_bytes, ngram_sample, max_eval_bytes,
+        n_slices=3, ruler_version=2,
+    ):
         names = tuple(sorted(blobs))
         active = int(stack.router._proto_idx.reshape(-1)[0].item())
         eval_calls.append((names, active))
