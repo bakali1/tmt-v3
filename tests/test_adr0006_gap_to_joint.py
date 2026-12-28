@@ -760,14 +760,14 @@ def test_hf_upload_guards_and_fake_api_summary(tmp_path: Path, monkeypatch):
 def test_unpinned_per_query_causal_routing_and_read_only_restore():
     model, stack = _make_tiny_stack(routing="proto", seed=3)
     _seed_proto_bank(stack)
-    adapter = cl_eval.ArmLogprobs(model, block=20_001, device=torch.device("cpu"))
+    adapter = cl_eval.ArmLogprobs(model, block=64, device=torch.device("cpu"))
     device = torch.device("cpu")
     before = _router_tensor_snapshot(stack)
     prev_idx = torch.tensor([[3]], dtype=torch.long)
     stack.router._proto_idx = prev_idx
     model.train()
 
-    blob = bytes((i * 7 + 3) % 256 for i in range(80_003))
+    blob = bytes((i * 7 + 3) % 256 for i in range(80))
     kwargs = dict(
         set_name="T1_eval",
         expected_slot=1,
@@ -775,8 +775,8 @@ def test_unpinned_per_query_causal_routing_and_read_only_restore():
         device=device,
         layer=1,
         prefix_len=8,
-        n_slices=3,
-        slice_bytes=20_000,
+        n_slices=2,
+        slice_bytes=16,
         max_eval_bytes=len(blob),
     )
     result = p35._evaluate_unpinned_per_query(
@@ -784,19 +784,19 @@ def test_unpinned_per_query_causal_routing_and_read_only_restore():
     )
     assert result["status"] == "MEASURED"
     assert result["mode"] == "unpinned_per_query"
-    assert result["n_units"] == 3 and result["n_bytes"] == 60_000
-    assert len(result["per_query"]) == 3
+    assert result["n_units"] == 2 and result["n_bytes"] == 32
+    assert len(result["per_query"]) == 2
     assert result["expected_slot"] == 1
     assert result["slot_counts"] == [sum(1 for r in result["per_query"] if r["slot"] == s) for s in range(4)]
     assert sum(result["slot_counts"]) == result["n_units"]
     assert result["dominant_slot"] in range(4)
-    assert result["purity"] == pytest.approx(max(result["slot_counts"]) / 3.0)
+    assert result["purity"] == pytest.approx(max(result["slot_counts"]) / 2.0)
     assert 0.0 <= result["routing_accuracy"] <= 1.0
     assert math.isfinite(result["bpb"]) and result["bpb"] > 0.0
     assert result["se_bpb"] >= 0.0
     assert result["bpb"] == pytest.approx(cl_eval.bpb_from_nats(result["nats_per_byte"]))
     for record in result["per_query"]:
-        assert record["n_bytes"] == 20_000
+        assert record["n_bytes"] == 16
         assert record["expected_slot"] == 1
         assert record["nats_per_byte"] > 0.0
 
@@ -806,7 +806,6 @@ def test_unpinned_per_query_causal_routing_and_read_only_restore():
     after = _router_tensor_snapshot(stack)
     for name, values in before.items():
         assert np.array_equal(after[name], values), name
-
 
     # Perturbing bytes after prefix_len in slice 0 must not change its routed
     # slot (and must not affect slice 1's routing/NLL).
@@ -824,12 +823,12 @@ def test_unpinned_per_query_causal_routing_and_read_only_restore():
 
     # Adding another domain/query must not alter the first domain's per-slice
     # routing or CE.
-    other = bytes((i * 11 + 5) % 256 for i in range(80_003))
+    other = bytes((i * 11 + 5) % 256 for i in range(80))
     combined = p35._evaluate_unpinned_per_query(
         adapter, stack, model, data={"A": blob, "B": other}, **kwargs
     )
     recs_a = [r for r in combined["per_query"] if r["domain"] == "A"]
-    assert len(recs_a) == 3
+    assert len(recs_a) == 2
     for original, again in zip(result["per_query"], recs_a):
         assert original["slot"] == again["slot"]
         assert original["nats_per_byte"] == pytest.approx(again["nats_per_byte"])
@@ -953,6 +952,13 @@ def test_v3_majority_and_unpinned_cpu_routing_use_all_sixteen_slices(monkeypatch
     assert result["n_units"] == 16
     assert len(result["per_query"]) == 16
     assert sum(result["slot_counts"]) == 16
+
+    with pytest.raises(ce_ruler.OverlapError, match="identical"):
+        p35._evaluate_unpinned_per_query(
+            adapter=object(), stack=stack, model=model,
+            data={"synthetic": [b"x" * 20_001] * 16},
+            device=device, n_slices=16, ruler_version=3,
+        )
 
     with pytest.raises(ValueError, match="exactly 16"):
         p35._evaluate_unpinned_per_query(

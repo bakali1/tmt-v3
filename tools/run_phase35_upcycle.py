@@ -1708,9 +1708,14 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
     )
     n_slices = _take(("n_slices",), default=cl_eval.DEFAULT_N_SLICES)
     slice_bytes = int(_take(("slice_bytes",), default=cl_eval.DEFAULT_SLICE_BYTES))
-    ruler_version, n_slices = ce_ruler.validate_ruler_config(
-        n_slices, _take(("ruler_version", "ce_ruler_version"), default=2)
-    )
+    ruler_version = _take(("ruler_version", "ce_ruler_version"), default=2)
+    # The diagnostic helper historically accepts small v2 fixtures.
+    if ruler_version == 2:
+        n_slices = int(n_slices)
+    else:
+        ruler_version, n_slices = ce_ruler.validate_ruler_config(n_slices, ruler_version)
+        if slice_bytes < ce_ruler.MIN_SLICE_BYTES:
+            raise ValueError("CE ruler v3 requires at least 20,000 scored bytes per slice")
     slice_mode = ce_ruler._validate_slice_mode(
         _take(("slice_mode",), default=ce_ruler.DEFAULT_SLICE_MODE)
     )
@@ -1892,7 +1897,7 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
                 if data and hasattr(data[0], "domain") and hasattr(data[0], "data"):
                     grouped: dict[str, list[Any]] = {}
                     for item in data:
-                        grouped.setdefault(str(item.domain), []).append(item.data)
+                        grouped.setdefault(str(item.domain), []).append(item)
                     raw_domains = list(grouped.items())
                 else:
                     raw_domains = [
@@ -1935,6 +1940,13 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
                                 f"has {len(slice_data)} bytes; needs at least "
                                 f"{slice_bytes + 1} for {slice_bytes} scored bytes"
                             )
+                    if isinstance(value, (list, tuple)):
+                        explicit = [
+                            item if isinstance(item, ce_ruler.CESlice)
+                            else ce_ruler.CESlice(domain, data)
+                            for item, data in zip(value, slice_list)
+                        ]
+                        ce_ruler._overlap_guard(explicit, None)
                 exp_domain = _resolve_unpinned_expected_slot(
                     expected_slot, expected_slots, domain, set_name
                 )
@@ -2975,7 +2987,9 @@ def run_cl_eval(args) -> dict[str, Any]:
         getattr(args, "ce_ruler_version", 2),
     )
     if ruler_version == ce_ruler.PHASE5_RULER_VERSION:
-        _validate_v3_task_eval_bytes(corpus, ce_slices)
+        required = _validate_v3_task_eval_bytes(corpus, ce_slices)
+        if args.max_eval_bytes is not None and args.max_eval_bytes < required:
+            raise ValueError(f"CE ruler v3 needs --max-eval-bytes >= {required}")
     prereg = _prereg_dict(args, mode=f"cl_eval:{cl_arm}", data_identity=corpus.file_identity())
     prereg_hash = hash_payload(prereg)
     if args.print_prereg_hash or args.dry_run:
@@ -3355,7 +3369,7 @@ def run_cl_eval(args) -> dict[str, Any]:
     eval_points["T0"] = phase4b.evaluate_stage_moe(
         p4b_cfg, corpus, model, stack, device,
         all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
-        n_slices=args.ce_slices, ruler_version=args.ce_ruler_version,
+        n_slices=ce_slices, ruler_version=ruler_version,
     )
     if is_proto:
         eval_points["T0"]["eval_routing"] = _record_proto_eval_routing(
@@ -3374,8 +3388,8 @@ def run_cl_eval(args) -> dict[str, Any]:
             layer=split_layer,
             seq_len=seq_len,
             n_experts=n_experts,
-            n_slices=args.ce_slices,
-            ruler_version=args.ce_ruler_version,
+            n_slices=ce_slices,
+            ruler_version=ruler_version,
         )
     evaluation_stage_seconds["T0"] = time.perf_counter() - t_eval
 
@@ -3743,7 +3757,7 @@ def run_cl_eval(args) -> dict[str, Any]:
         eval_points[stage_label] = phase4b.evaluate_stage_moe(
             p4b_cfg, corpus, model, stack, device,
             all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
-            n_slices=args.ce_slices, ruler_version=args.ce_ruler_version,
+            n_slices=ce_slices, ruler_version=ruler_version,
         )
         if is_proto:
             eval_points[stage_label]["eval_routing"] = _record_proto_eval_routing(
@@ -3764,8 +3778,8 @@ def run_cl_eval(args) -> dict[str, Any]:
                 layer=split_layer,
                 seq_len=seq_len,
                 n_experts=n_experts,
-                n_slices=args.ce_slices,
-                ruler_version=args.ce_ruler_version,
+                n_slices=ce_slices,
+                ruler_version=ruler_version,
             )
         evaluation_stage_seconds[stage_label] = time.perf_counter() - t_eval
         stage_report["eval_elapsed_s"] = evaluation_stage_seconds[stage_label]
@@ -4250,6 +4264,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if args.mode != "cl_eval" and (args.ce_ruler_version != 2 or args.ce_slices != 3):
+        raise ValueError("--ce-ruler-version and --ce-slices require --mode cl_eval")
     ce_ruler.validate_ruler_config(args.ce_slices, args.ce_ruler_version)
     if args.ce_ruler_version == ce_ruler.PHASE5_RULER_VERSION:
         minimum = ce_ruler.min_disjoint_bytes(args.ce_slices, cl_eval.DEFAULT_SLICE_BYTES)

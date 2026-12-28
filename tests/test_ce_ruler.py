@@ -644,3 +644,19 @@ def test_gram_key_matches_python_count():
             gram = tuple(int(key).to_bytes(8, "big")[:order])
             assert py[gram] == count
 
+
+
+@pytest.mark.parametrize("count", [16, 32])
+def test_v3_disjoint_known_ce_at_minimum(count):
+    from tmt3.eval.ce_ruler import min_disjoint_bytes
+
+    model = FixedModel(four_symbol_probs([0.25] * 4))
+    raw = blob(np.random.default_rng(84), [0.25] * 4, count)
+    assert len(raw) == min_disjoint_bytes(count, SLICE)
+    result = evaluate_ce(model, {"domain": raw}, n_slices=count, ruler_version=3)
+    assert result.n_slices == count
+    assert result.n_bytes == count * SLICE
+    assert result.nats_per_byte == pytest.approx(math.log(4))
+    assert result.as_row()["ce_ruler_version"] == 3
+    with pytest.raises(ValueError):
+        evaluate_ce(model, {"domain": raw[:-1]}, n_slices=count, ruler_version=3)
