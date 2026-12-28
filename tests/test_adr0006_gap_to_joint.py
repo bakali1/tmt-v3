@@ -953,6 +953,14 @@ def test_v3_majority_and_unpinned_cpu_routing_use_all_sixteen_slices(monkeypatch
     assert len(result["per_query"]) == 16
     assert sum(result["slot_counts"]) == 16
 
+    for blob, train in ((b"x" * len(raw), None), (raw, raw[-40_001:-20_000])):
+        with pytest.raises(ce_ruler.OverlapError):
+            p35._evaluate_unpinned_per_query(
+                adapter=object(), stack=stack, model=model, data={"synthetic": blob},
+                train_data=train, max_eval_bytes=len(raw), device=device,
+                n_slices=16, ruler_version=3,
+            )
+
     with pytest.raises(ce_ruler.OverlapError, match="identical"):
         p35._evaluate_unpinned_per_query(
             adapter=object(), stack=stack, model=model,

@@ -1707,6 +1707,7 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
             "slices", "blobs", "domains", "domain_blobs", "inputs",
         )
     )
+    train_data = _take(("train_data", "all_train_bytes"))
     cards = _take(("cards", "synth_cards", "synth_eval_cards"))
     queries = _take(("queries", "synth_queries", "synth_eval_queries"))
     set_name = _take(("set_name", "name", "eval_set", "label"))
@@ -1924,6 +1925,29 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
             per_domain_ces: dict[str, list[float]] = {}
             per_domain_records: dict[str, list[dict[str, Any]]] = {}
             n_bytes_total = 0
+            if ruler_version == ce_ruler.PHASE5_RULER_VERSION:
+                # Use the primary ruler's exact spans and guard the whole set
+                # before routing any window, including across probe files.
+                guarded = []
+                prepared = []
+                for domain, value in raw_domains:
+                    if isinstance(value, (bytes, bytearray, memoryview, np.ndarray)):
+                        bounded = cl_eval.bounded_blob(bytes(value), max_eval_bytes)
+                        windows = ce_ruler._expand_slices(
+                            {domain: bounded}, n_slices, slice_bytes, slice_mode=slice_mode
+                        )
+                    else:
+                        windows = [
+                            item if isinstance(item, ce_ruler.CESlice)
+                            else ce_ruler.CESlice(domain, bytes(getattr(item, "data", item)))
+                            for item in value
+                        ]
+                    guarded.extend(windows)
+                    prepared.append((domain, windows))
+                ce_ruler._validate_slices(guarded, ruler_version=ruler_version, n_slices=n_slices)
+                ce_ruler._overlap_guard(guarded, train_data, slice_mode=slice_mode)
+                raw_domains = prepared
+
             for domain, value in raw_domains:
                 if isinstance(value, (bytes, bytearray, memoryview, np.ndarray)):
                     bounded = cl_eval.bounded_blob(bytes(value), max_eval_bytes)
@@ -1955,13 +1979,6 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
                                 f"has {len(slice_data)} bytes; needs at least "
                                 f"{slice_bytes + 1} for {slice_bytes} scored bytes"
                             )
-                    if isinstance(value, (list, tuple)):
-                        explicit = [
-                            item if isinstance(item, ce_ruler.CESlice)
-                            else ce_ruler.CESlice(domain, data)
-                            for item, data in zip(value, slice_list)
-                        ]
-                        ce_ruler._overlap_guard(explicit, None)
                 exp_domain = _resolve_unpinned_expected_slot(
                     expected_slot, expected_slots, domain, set_name
                 )
@@ -2140,6 +2157,7 @@ def _record_unpinned_eval_point(
     n_experts: int,
     n_slices: int = cl_eval.DEFAULT_N_SLICES,
     ruler_version: int = 2,
+    all_train_bytes: bytes | None = None,
 ) -> dict[str, Any]:
     """Evaluate all 7 eval sets with per-slice/query unpinned routing."""
     expected_task_slots = dict(expected_task_slots or {})
@@ -2160,6 +2178,7 @@ def _record_unpinned_eval_point(
                 max_eval_bytes=max_eval_bytes,
                 n_slices=n_slices,
                 ruler_version=ruler_version,
+                train_data=all_train_bytes,
                 **kwargs,
             )
         except Exception as exc:  # noqa: BLE001
@@ -3001,6 +3020,8 @@ def run_cl_eval(args) -> dict[str, Any]:
         getattr(args, "ce_slices", cl_eval.DEFAULT_N_SLICES),
         getattr(args, "ce_ruler_version", 2),
     )
+    if ruler_version == 2 and ce_slices != cl_eval.DEFAULT_N_SLICES:
+        raise ValueError("nondefault --ce-slices requires --ce-ruler-version 3")
     if ruler_version == ce_ruler.PHASE5_RULER_VERSION:
         required = _validate_v3_task_eval_bytes(corpus, ce_slices, (
             ("probes_eval", Path(args.eval_dir or phase4b.DEFAULT_EVAL_DIR)),
@@ -3407,6 +3428,7 @@ def run_cl_eval(args) -> dict[str, Any]:
             seq_len=seq_len,
             n_experts=n_experts,
             n_slices=ce_slices,
+            all_train_bytes=all_train_bytes,
             ruler_version=ruler_version,
         )
     evaluation_stage_seconds["T0"] = time.perf_counter() - t_eval
@@ -3797,6 +3819,7 @@ def run_cl_eval(args) -> dict[str, Any]:
                 seq_len=seq_len,
                 n_experts=n_experts,
                 n_slices=ce_slices,
+                all_train_bytes=all_train_bytes,
                 ruler_version=ruler_version,
             )
         evaluation_stage_seconds[stage_label] = time.perf_counter() - t_eval
@@ -4282,6 +4305,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if args.ce_ruler_version == 2 and args.ce_slices != cl_eval.DEFAULT_N_SLICES:
+        raise ValueError("nondefault --ce-slices requires --ce-ruler-version 3")
     if args.mode != "cl_eval" and (args.ce_ruler_version != 2 or args.ce_slices != 3):
         raise ValueError("--ce-ruler-version and --ce-slices require --mode cl_eval")
     ce_ruler.validate_ruler_config(args.ce_slices, args.ce_ruler_version)

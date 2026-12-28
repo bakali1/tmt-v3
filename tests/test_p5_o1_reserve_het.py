@@ -286,3 +286,8 @@ def test_v3_preflight_checks_retention_and_each_nested_probe(tmp_path):
         p35._validate_v3_task_eval_bytes(corpus, 16, paths)
     (nested / "b").write_bytes(data)
     assert p35._validate_v3_task_eval_bytes(corpus, 16, paths) == n
+
+
+def test_v2_cli_rejects_large_slice_count_without_opt_in():
+    with pytest.raises(ValueError, match="requires --ce-ruler-version 3"):
+        p35.main(["--mode", "cl_eval", "--ce-slices", "16"])
