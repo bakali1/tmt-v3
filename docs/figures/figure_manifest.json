@@ -214,6 +214,31 @@
       "path": "/tmp/tmt3_swarm_wt/s5-data/upstream/pr44_47_cpu_parity_2026-12-29.json",
       "origin": "origin/wip/swarm-s1-backlog:docs/benchmarks/pr44_47_cpu_parity_2026-12-29.json",
       "sha256": "ff1ec897a7fe0de64811dd058affc1ac1ebf803f1734130f1fd3baee32dbc9ae"
+    },
+    {
+      "origin": "origin/wip/swarm-s3-fuzz-evals@2ca9838fcc54ab077695dc3b939817b23c2e6af4:docs/fuzz_mutation_report_2026-12-29.md",
+      "path": "/tmp/tmt3_swarm_wt/s5-data/upstream_final/fuzz_mutation_report_2026-12-29.md",
+      "sha256": "4acf62bc3f8445b02fc9d54ae5339e7a346a438fe3351dc3262dc6b18a44b158"
+    },
+    {
+      "origin": "origin/wip/swarm-s3-refill-core-train@a87c887d9da73b3ed39a7e7cef60f5f6e7d98a6e:docs/fuzz_mutation_report_round2_2026-12-29.md",
+      "path": "/tmp/tmt3_swarm_wt/s5-data/upstream_final/fuzz_mutation_report_round2_2026-12-29.md",
+      "sha256": "36c1e0194eae3686ebd010ad174928167266c862580ae1d1efb60f2c23fa252a"
+    },
+    {
+      "origin": "origin/wip/swarm-s3-refill-core-train@a87c887d9da73b3ed39a7e7cef60f5f6e7d98a6e:docs/fuzz_mutation_report_round3_2026-12-29.md",
+      "path": "/tmp/tmt3_swarm_wt/s5-data/upstream_final/fuzz_mutation_report_round3_2026-12-29.md",
+      "sha256": "08de26c16ab8b855cd02ee4d25b2336b1224515901cad8baefe2f801538ca99e"
+    },
+    {
+      "origin": "origin/wip/swarm-s4-research@16093c2fa96ef70440cf5124d32dbc3eb28eda60:docs/research/idea_portfolio_2026-12-29.md",
+      "path": "/tmp/tmt3_swarm_wt/s5-data/upstream_final/idea_portfolio_2026-12-29.md",
+      "sha256": "c94f87af2e0816fc392bc045e4f704e1707b72dc9a5d4412464800859edd4ae6"
+    },
+    {
+      "origin": "origin/wip/swarm-s4-research@16093c2fa96ef70440cf5124d32dbc3eb28eda60:docs/research/prereg_top5_2026-12-29.md",
+      "path": "/tmp/tmt3_swarm_wt/s5-data/upstream_final/prereg_top5_2026-12-29.md",
+      "sha256": "45872e905aaeb252a5779c22929d596d0c87d029ef8bfc14ec2802fe9cb3a9bb"
     }
   ],
   "figures": [
@@ -265,6 +290,16 @@
       ],
       "size_bytes": 190159,
       "sha256": "ebbdb7d74aaae8a84fe2c79366864a5a14a1677674933732786276b7ca8ebd06",
+      "status": "VERIFIED_FULL"
+    },
+    {
+      "path": "docs/figures/fig6_swarm_verification_and_falsification.png",
+      "dimensions_px": [
+        3555,
+        2369
+      ],
+      "size_bytes": 276238,
+      "sha256": "56e78611bc79ec841ccd8408b5213c0e0c95121978da4db30826765147b6c180",
       "status": "VERIFIED_FULL"
     }
   ],

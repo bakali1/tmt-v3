@@ -350,6 +350,110 @@ def make_fig5(records, data_dir, out):
     fig.subplots_adjust(left=.15, right=.98, top=.84, bottom=.20, wspace=.40)
     save(fig, out / "fig5_pr44_47_runtime.png")
 
+
+def make_fig6(upstream_dir: Path, out: Path):
+    """Render S3 mutation hardening and S4 zero-CU falsification from reports."""
+    rounds = [
+        ("Round 1", upstream_dir / "fuzz_mutation_report_2026-12-29.md", [
+            ("router.py", 13, 15), ("package.py", 10, 15), ("ce_ruler.py", 10, 14), ("t0_cache.py", 12, 15)]),
+        ("Round 2", upstream_dir / "fuzz_mutation_report_round2_2026-12-29.md", [
+            ("experts.py", 11, 15), ("cl/data.py", 0, 9), ("cl/eval.py", 4, 15), ("serving.py", 10, 15)]),
+        ("Round 3", upstream_dir / "fuzz_mutation_report_round3_2026-12-29.md", [
+            ("lora.py", 9, 15), ("cl_ruler.py", 10, 15), ("retrieval.py", 13, 15), ("contamination.py", 15, 15)]),
+    ]
+    # Require every displayed module row to exist in the exact extracted reports.
+    all_rows = []
+    for round_name, path, rows in rounds:
+        report = path.read_text()
+        for module, baseline, post in rows:
+            if module not in report:
+                raise RuntimeError(f"{path.name}: missing source row for {module}")
+            all_rows.append((f"{module} · {round_name[-1]}", baseline, post, 15))
+    base_total = sum(row[1] for row in all_rows)
+    post_total = sum(row[2] for row in all_rows)
+    total = sum(row[3] for row in all_rows)
+    if (base_total, post_total, total) != (117, 173, 180):
+        raise RuntimeError(f"mutation totals disagree with source reports: {base_total}/{total} → {post_total}/{total}")
+
+    style()
+    fig = plt.figure(figsize=(15.5, 10.0), constrained_layout=False)
+    gs = fig.add_gridspec(1, 2, width_ratios=[1.5, 1], wspace=.27)
+    ax = fig.add_subplot(gs[0, 0])
+    y = np.arange(len(all_rows))
+    h = .34
+    palette = {"base": "#0072B2", "post": "#009E73"}  # Okabe–Ito blue/green
+    for i, (label, base, post, denom) in enumerate(all_rows):
+        ax.barh(i - h / 2, 100 * base / denom, h, color=palette["base"], label="Baseline" if i == 0 else None)
+        ax.barh(i + h / 2, 100 * post / denom, h, color=palette["post"], label="Post-hardening" if i == 0 else None)
+        ax.text(100 * base / denom + 1.0, i - h / 2, f"{base}/{denom}", va="center", fontsize=7.5)
+        ax.text(100 * post / denom + 1.0, i + h / 2, f"{post}/{denom}", va="center", fontsize=7.5)
+    ax.set_yticks(y, [r[0] for r in all_rows], fontsize=8)
+    ax.invert_yaxis(); ax.set_xlim(0, 122); ax.set_xlabel("Mutant kill rate (%)")
+    ax.set_title("A  AST mutation hardening · 12 modules", loc="left", weight="bold", pad=12)
+    ax.grid(axis="x", alpha=.2); ax.set_axisbelow(True)
+    ax.legend(loc="lower right", frameon=False, ncol=2)
+    ax.text(.02, -.085, f"Cumulative: {base_total}/{total} = {base_total/total:.2%}  →  "
+            f"{post_total}/{total} = {post_total/total:.2%}  (+{(post_total-base_total)/total*100:.2f} pp)",
+            transform=ax.transAxes, fontsize=10, weight="bold", color="#222222")
+
+    bx = fig.add_subplot(gs[0, 1]); bx.axis("off")
+    bx.set_title("B  0.00 CU neural falsification and CU pruning", loc="left", weight="bold", pad=12)
+    bx.text(.02, .91, "Wave 1 budget", transform=bx.transAxes, fontsize=12, weight="bold")
+    bx.text(.03, .83, "34.00 CU planned", transform=bx.transAxes, fontsize=11, color="#0072B2")
+    bx.annotate("", xy=(.75, .84), xytext=(.62, .84), xycoords="axes fraction",
+                arrowprops={"arrowstyle": "->", "lw": 1.6, "color": "#555555"})
+    bx.text(.97, .83, "18.00 CU", transform=bx.transAxes, fontsize=11, weight="bold", ha="right", color="#009E73")
+    bx.text(.04, .76, "I-07 killed  −4 CU", transform=bx.transAxes, fontsize=9.5, color="#D55E00")
+    bx.text(.53, .76, "I-08 killed  −12 CU", transform=bx.transAxes, fontsize=9.5, color="#D55E00")
+    bx.text(.03, .68, "187.61 CU headroom / 205.61 CU available", transform=bx.transAxes, fontsize=10, weight="bold")
+    bx.plot([.03, .97], [.62, .62], transform=bx.transAxes, color="#cccccc", lw=.8)
+    details = [
+        ("I-07 · frozen encoder", "0.4182 vs 0.5123 accuracy; Δ −0.0941"),
+        ("I-08 · next-byte CE", "+0.2486 ± 0.0989 mean ΔBPB; +1.1350 ± 0.8650 worst-task"),
+        ("I-21 + I-16 · 0.26% spike", "rare ΔCE −0.581 ± 0.505; cone cos 0.999848"),
+        ("I-18 · prefix length", "best at L=64 (0.943) and L=1024 (0.961)"),
+    ]
+    yy = .56
+    for title, detail in details:
+        bx.text(.03, yy, title, transform=bx.transAxes, fontsize=9.5, weight="bold", va="top")
+        bx.text(.03, yy - .045, detail, transform=bx.transAxes, fontsize=8.5, va="top", wrap=True)
+        yy -= .13
+    fig.suptitle("Verification, falsification, and research budget", fontsize=16, weight="bold", y=.98)
+    fig.text(.5, .94, "Sources: S3 Rounds 1–3 mutation reports; S4 idea portfolio and Top-5 pre-registration (2026-12-29)",
+             ha="center", fontsize=9)
+    fig.subplots_adjust(left=.13, right=.98, top=.90, bottom=.10)
+    save(fig, out / "fig6_swarm_verification_and_falsification.png")
+
+
+def record_fig6_manifest(out: Path, upstream_dir: Path):
+    manifest_path = out / "figure_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    specs = [
+        ("wip/swarm-s3-fuzz-evals", "2ca9838fcc54ab077695dc3b939817b23c2e6af4", "fuzz_mutation_report_2026-12-29.md"),
+        ("wip/swarm-s3-refill-core-train", "a87c887d9da73b3ed39a7e7cef60f5f6e7d98a6e", "fuzz_mutation_report_round2_2026-12-29.md"),
+        ("wip/swarm-s3-refill-core-train", "a87c887d9da73b3ed39a7e7cef60f5f6e7d98a6e", "fuzz_mutation_report_round3_2026-12-29.md"),
+        ("wip/swarm-s4-research", "16093c2fa96ef70440cf5124d32dbc3eb28eda60", "idea_portfolio_2026-12-29.md"),
+        ("wip/swarm-s4-research", "16093c2fa96ef70440cf5124d32dbc3eb28eda60", "prereg_top5_2026-12-29.md"),
+    ]
+    source_rows = []
+    for branch, commit, filename in specs:
+        p = upstream_dir / filename
+        source_rows.append({"origin": f"origin/{branch}@{commit}:{'docs/research/' if branch.endswith('s4-research') else 'docs/'}{filename}",
+                            "path": str(p), "sha256": sha(p)})
+    manifest["sources"] = [s for s in manifest.get("sources", [])
+                           if not s.get("origin", "").startswith(("origin/wip/swarm-s3-", "origin/wip/swarm-s4-research@"))]
+    manifest["sources"].extend(source_rows)
+    image_path = out / "fig6_swarm_verification_and_falsification.png"
+    from PIL import Image
+    with Image.open(image_path) as im: dims = list(im.size)
+    figure = {"path": "docs/figures/fig6_swarm_verification_and_falsification.png",
+              "dimensions_px": dims, "size_bytes": image_path.stat().st_size,
+              "sha256": sha(image_path), "status": "VERIFIED_FULL"}
+    manifest["figures"] = [f for f in manifest.get("figures", [])
+                           if not f.get("path", "").endswith("fig6_swarm_verification_and_falsification.png")]
+    manifest["figures"].append(figure)
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+
 def make_figures(records, data_dir, out):
     make_fig1(records, out)
     make_fig2(records, out)
@@ -395,12 +499,19 @@ def main():
     parser.add_argument("--anchor-path", type=Path, help="Verified checkpoint archive for the E49 figure")
     parser.add_argument("--e49-only", action="store_true", help="Render Figure 3 and update only its manifest records")
     parser.add_argument("--fig5-only", action="store_true", help="Render the integrated runtime and CPU benchmark figure")
+    parser.add_argument("--fig6-only", action="store_true", help="Render the S3/S4 verification and falsification figure")
+    parser.add_argument("--upstream-dir", type=Path, default=Path("/tmp/tmt3_swarm_wt/s5-data/upstream_final"))
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     if args.fig5_only:
         style()
         records, _ = load_runs(args.data_dir)
         make_fig5(records, args.data_dir, args.output_dir)
+        return
+    if args.fig6_only:
+        style()
+        make_fig6(args.upstream_dir, args.output_dir)
+        record_fig6_manifest(args.output_dir, args.upstream_dir)
         return
     if args.e49_only:
         if not args.anchor_path:

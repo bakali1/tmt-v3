@@ -99,6 +99,79 @@ def main():
             if not found: failures.append(f'citation metadata mismatch ({source}): missing {field!r}')
         if match.get('http_status')!=200: failures.append(f'citation is not HTTP 200: {match["source_id"]}')
     if set(counts.values())=={0} or any(v==0 for v in counts.values()): failures.append(f'citation source coverage incomplete: {counts}')
+    # Final preprint closeout: source files were extracted from these exact refs.
+    final=DATA/'upstream_final'
+    upstream_specs={
+        'fuzz_mutation_report_2026-12-29.md':('wip/swarm-s3-fuzz-evals','2ca9838fcc54ab077695dc3b939817b23c2e6af4'),
+        'fuzz_mutation_report_round2_2026-12-29.md':('wip/swarm-s3-refill-core-train','a87c887d9da73b3ed39a7e7cef60f5f6e7d98a6e'),
+        'fuzz_mutation_report_round3_2026-12-29.md':('wip/swarm-s3-refill-core-train','a87c887d9da73b3ed39a7e7cef60f5f6e7d98a6e'),
+        'idea_portfolio_2026-12-29.md':('wip/swarm-s4-research','16093c2fa96ef70440cf5124d32dbc3eb28eda60'),
+        'prereg_top5_2026-12-29.md':('wip/swarm-s4-research','16093c2fa96ef70440cf5124d32dbc3eb28eda60'),
+    }
+    for filename,(branch,commit) in upstream_specs.items():
+        checks+=1; p=final/filename
+        expected=f'origin/{branch}@{commit}:'
+        src=next((x for x in manifest['sources'] if x.get('origin','').startswith(expected) and x.get('path','').endswith(filename)),None)
+        if not p.is_file() or not src or src.get('sha256')!=sha(p): failures.append(f'{filename}: exact upstream source/hash missing')
+    # Parse and validate every Round 1–3 per-module killed count used in Figure 6.
+    module_expect={
+        'router.py':(13,15),'package.py':(10,15),'ce_ruler.py':(10,14),'t0_cache.py':(12,15),
+        'experts.py':(11,15),'cl/data.py':(0,9),'cl/eval.py':(4,15),'serving.py':(10,15),
+        'lora.py':(9,15),'cl_ruler.py':(10,15),'retrieval.py':(13,15),'contamination.py':(15,15),
+    }
+    parsed={}
+    round_files=[('fuzz_mutation_report_2026-12-29.md',1),('fuzz_mutation_report_round2_2026-12-29.md',2),('fuzz_mutation_report_round3_2026-12-29.md',3)]
+    for filename,round_no in round_files:
+        for line in (final/filename).read_text().splitlines():
+            if not line.startswith('|') or '---' in line: continue
+            cells=[x.strip().strip('`') for x in line.strip('|').split('|')]
+            if not cells: continue
+            module=next((m for m in module_expect if cells[0].endswith(m)),None)
+            if not module or len(cells)<5 or cells[1]!='15' or (round_no==2 and len(cells)<10): continue
+            try:
+                if round_no==1: base=int(cells[2].split('/')[0]); post=int(cells[4].split('/')[0])
+                elif round_no==2: base=int(cells[2]); post=int(cells[8])
+                else:
+                    b,p=re.search(r'(\d+)\s*→\s*(\d+)',cells[2]).groups(); base,post=int(b),int(p)
+                parsed[module]=(base,post)
+            except Exception as exc: failures.append(f'{filename}:{module}: cannot parse killed counts ({exc})')
+    for module,expected in module_expect.items():
+        checks+=2
+        if parsed.get(module)!=expected: failures.append(f'AST {module}: source={parsed.get(module)}, figure={expected}')
+    checks+=3
+    totals=(sum(x[0] for x in parsed.values()),sum(x[1] for x in parsed.values()),len(parsed)*15)
+    if totals!=(117,173,180): failures.append(f'AST cumulative totals mismatch: {totals}')
+    # Six milestone facts: require exact source phrases, and paper/corpus values.
+    def require_phrase(filename,phrase,label):
+        nonlocal checks
+        checks+=1
+        if phrase not in (final/filename).read_text(): failures.append(f'{label}: source phrase missing: {phrase}')
+    for phrase in ('17/17 FIX_VERIFIED','16 CONFIRMED_REAL','1 PARTIAL','1 ALREADY_FIXED','0 FALSE_POSITIVE','0 FIX_INCOMPLETE'):
+        require_phrase('issue_verification_report_2026-12-29.md',phrase,'V1-R4')
+    for phrase in ('1,063','regressions','4 failures + 5 setup errors','exit 0','3ff68a8'):
+        require_phrase('pr_integration_matrix_2026-12-29.md',phrase,'S2-12')
+    for phrase in ('9/9','18 passed, 0 failed, 0 skipped','86 passed','26 passed','82 collected','0.0','4027 MiB'):
+        require_phrase('rima_mx150_verification_2026-12-29.md',phrase,'S1-RIMA')
+    for phrase in ('+0.2486 ± 0.0989','+1.1350 ± 0.8650','-0.0941','0.4182','0.5123','-0.581 ± 0.505','0.999848','L=64','0.943','L=1024','0.961'):
+        require_phrase('idea_portfolio_2026-12-29.md',phrase,'S4')
+    for phrase in ('34.00 CU','18.00 CU','187.61 CU','205.61 CU','TOTAL_INVALID_FLAGS=0'):
+        require_phrase('prereg_top5_2026-12-29.md',phrase,'S4')
+    checks+=1
+    verified_count=len(json.loads((final/'verified_papers.json').read_text()).get('papers',[]))
+    if verified_count!=144: failures.append(f'S4 verified-paper corpus count={verified_count}, expected 144')
+    for phrase in ('None found','configs/example.yaml','PASS'):
+        require_phrase('manifest_and_config_audit_2026-12-29.md' if phrase!='Four proposed append-only' else 'proposed_results_and_adr0019_sync_2026-12-29.md',phrase,'S6-03')
+    require_phrase('proposed_results_and_adr0019_sync_2026-12-29.md','Proposed append-only `RESULTS.md` candidate rows','S6-03')
+    # Figure 6 dimensions, byte count, digest, and status are computed from the PNG.
+    checks+=1
+    fig6=next((f for f in manifest['figures'] if f.get('path','').endswith('fig6_swarm_verification_and_falsification.png')),None)
+    p6=ROOT/'docs/figures/fig6_swarm_verification_and_falsification.png'
+    if not fig6 or not p6.is_file(): failures.append('fig6 absent from manifest or filesystem')
+    else:
+        from PIL import Image
+        with Image.open(p6) as im: dims=list(im.size)
+        if fig6.get('dimensions_px')!=dims or fig6.get('size_bytes')!=p6.stat().st_size or fig6.get('sha256')!=sha(p6) or fig6.get('status')!='VERIFIED_FULL':
+            failures.append('fig6 manifest metadata mismatch')
     if failures:
         print(f'FAIL: {checks-len(failures)}/{checks} checks passed; {len(failures)} failed')
         for failure in failures: print('  MISMATCH:',failure)

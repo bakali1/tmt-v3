@@ -74,24 +74,51 @@ Table~\ref{tab:cpu} reports direct values from the S1-05 JSON for commits 7e2deb
 \begin{table}[htbp]\centering\small
 \caption{Exact \#44--\#47 CPU measurements on Mac M4.}\label{tab:cpu}
 \begin{tabular}{lrrr}\toprule
-Benchmark & Baseline (s) & Optimized (s) & Speedup \\\midrule
+Benchmark & Baseline (s) & Optimized (s) & Speedup \\
+\midrule
 Combined eval (median) & 8.180194417 & 5.924501959 & 1.3807$\times$ \\
 T0 cache cold/warm & 6.048625958 & 0.069267958 & 87.3221$\times$ \\
 CE n-gram cache & \vbench{ce_ngram_cache.base_s}{2.561775} & \vbench{ce_ngram_cache.opt_s}{0.646581} & \vbench{ce_ngram_cache.speedup}{3.9620}$\times$ \\
 Eval token reuse & \vbench{eval_token_reuse.base_s}{0.043290} & \vbench{eval_token_reuse.opt_s}{0.043624} & \vbench{eval_token_reuse.speedup}{0.9923}$\times$ \\
 \bottomrule\end{tabular}\end{table}
 
-\section{Research shortlist and adversarial updates}
-The S4-03 portfolio retained five proposed experiments but adversarial stress tests revised their verdicts. \texttt{I-08}, energy-proportional per-expert rank allocation, \textbf{SURVIVED}: its simulated active parameters were 13.477\% under the 15\% cap and it beat uniform allocation in all 36 tested configurations. \texttt{I-07}, proto-router claim-threshold annealing, was \textbf{TIGHTENED}: the 10$\times$ skew simulation improved load balance but reduced T1 retention; the revised requirement adds explicit slot locking and at least 0.90 retention. \texttt{I-21}, frozen-base anchoring for the E49 cluster, was \textbf{TIGHTENED}: it must meet rare-byte and common-byte thresholds at both 0.26\% and 10\% spike rates. \texttt{I-18}, short-prefix routing, was \textbf{TIGHTENED}: at prefix lengths 16 and 32 it requires OOD accuracy at least 0.70, collisions at most 0.15, and load ratio at most 1.25. \texttt{I-16}, rare-byte logit calibration as a standalone intervention, was \textbf{KILLED}: no tested alpha met both improvement and common-penalty thresholds at 10\% spike; it remains eligible only paired with I-21 and a code-byte probe.
+\section{Research shortlist after neural falsification}
+The final S4 pre-registration reduces Wave 1 from the original 34.00 CU plan to 18.00 CU. Neural falsification killed I-07 and I-08 before GPU allocation, removing 4 CU and 12 CU respectively; the remaining budget has 187.61 CU headroom within 205.61 CU available. I-07's frozen-encoder non-oracle arm reached 0.4182 accuracy versus 0.5123 for both fixed and cosine-unlocked routing (difference $-0.0941$). I-08 regressed under next-byte cross-entropy by $+0.2486\pm0.0989$ mean BPB and $+1.1350\pm0.8650$ worst-task BPB, with all three seeds worse. The paired I-21+I-16 arm at the 0.26\% rare-byte spike measured rare-byte $\Delta$CE $-0.581\pm0.505$ and cone cosine 0.999848. I-18 was strongest at $L=64$ (0.943 OOD accuracy) and $L=1024$ (0.961); the preregistration keeps the $L\ge64$ / long-prefix trimmed-mean gate. Six CLI invocations were AST-checked with \texttt{TOTAL\_INVALID\_FLAGS=0}. These are small neural simulations and gates for future work, not full-model results.
 
-\section{Independent issue and fuzz verification}
-The independent D1-V1 review classified 18 issues as 16 confirmed real, one partial (\#36), one already fixed (\#29), and zero false positives. Fix verdicts were 13 verified, four incomplete (\#37, \#40, \#54, \#59), and one no-PR (\#29). The partial \#36 result still lacks the real CUDA/MX150 smoke. These are issue-level findings and do not imply all fixes are complete.
-The S3 fuzz report records 45 passing tests across five suites and zero failures. AST mutation testing selected 60 mutants: 45/60 were killed at baseline and 59/60 after hardening, increasing the kill rate from 75.00\% to 98.33\%. The remaining CE-ruler mutant was assessed as behaviorally equivalent for the covered empty-input contract. The report also records a passing Bash 3.2-compatible secret scan and no modified source tree from the mutation run.
+\section{Four-host closeout}
+Figure~\ref{fig:swarm-closeout} summarizes the S3 mutation campaign and S4 falsification. Table~\ref{tab:closeout} records the six final milestones. The source reports are cited by branch and commit in the figure manifest; the verifier checks their hashes and the values shown here.
+
+\clearpage
+\begin{figure}[htbp]\centering
+\includegraphics[width=\textwidth]{../figures/fig6_swarm_verification_and_falsification.png}
+\caption{S3 AST mutation hardening across all 12 modules and S4 neural falsification / CU pruning (source PNG: \texttt{fig6\_swarm\_verification\_and\_falsification.png}). Per-module killed/total counts and the budget callouts are read from the final Round 1--3, idea-portfolio, and pre-registration reports.}\label{fig:swarm-closeout}
+\end{figure}
+
+\begin{table}[htbp]\centering\small
+\caption{Final cross-host verification milestones.}\label{tab:closeout}
+\begin{tabular}{p{0.13\linewidth}p{0.81\linewidth}}
+\toprule
+Milestone & Verified result \\
+\midrule
+V1-R4 & Across 18 issues: 16 CONFIRMED\_REAL, one PARTIAL (\#36), one ALREADY\_FIXED (\#29), zero FALSE\_POSITIVE; 17/17 PR fixes FIX\_VERIFIED, zero FIX\_INCOMPLETE. V1-R4 recorded \#36 as PARTIAL at its review snapshot; the later RIMA-03 run passed 18 tests on the real MX150. \\
+\midrule
+S2-12 & Seven-PR stack \#64$\to$\#62$\to$\#63$\to$\#61$\to$\#65$\to$\#66$\to$\#67 on origin/main 3ff68a8: 1,063 tests, zero regressions, Bash 3.2 secret scan exit 0. The run also recorded four environment-baseline failures and five setup errors, not regressions. \\
+\midrule
+S1-RIMA & Batch 1 and 2 closed PENDING\_RIMA.md at 9/9 DONE on NVIDIA GeForce MX150 (sm\_61), PyTorch 2.7.1+cu126, Triton 3.3.1; zero CUDA bugs. RIMA-03: 18 passed; RIMA-04 packed/grouped forward and gradient max difference 0.0; RIMA-06 AdamW restore max difference 0.0; RIMA-07: 86 passed; RIMA-08: 26 passed with frozen slots bit-equal; RIMA-09: 82 collected, zero failures. \\
+\midrule
+S3-01--06 & Three AST mutation rounds covered 12 modules and 180 mutants. Cumulative kills rose from 117/180 (65.00\%) to 173/180 (96.11\%), a gain of 31.11 percentage points. All mutations ran on temporary copies; the reports record zero changed bytes in \texttt{src/} and zero real source bugs. \\
+\midrule
+S4-04--08 & Zero CU spent on neural falsification; Wave 1 pruned from 34.00 to 18.00 CU after I-07 ($-4$ CU) and I-08 ($-12$ CU) were killed; remaining headroom is 187.61/205.61 CU. The CLI audit found TOTAL\_INVALID\_FLAGS=0; the verified paper corpus contains 144 live HTTP-200 records. \\
+\midrule
+S6-03 & The two tracked manifests had zero defects; \texttt{configs/example.yaml} passed load and validation. The report supplies four proposed append-only RESULTS.md candidate rows and two ADR-0019 options: checker exemptions preserving the ADR (Option A), or four qualifier edits only if append-only is waived (Option B). \\
+\bottomrule
+\end{tabular}
+\end{table}
 
 \section{Limitations and missing evidence}
 The evaluation is small: three fixed slices of 20,000 bytes per CE set, with shared slices across arms. The resulting standard errors and pooled comparisons are not a broad population estimate. There is no prefix-length sweep from 64 to 1024 in the archived data, so Figure 2 reports final unpinned counts only. The E49 evidence is a single verified anchor tensor and does not establish model behavior after further training. Older run JSONs do not allocate elapsed time into complete phase totals. CPU benchmark timings are from a small synthetic fixture and are not a full-corpus performance estimate. Finally, Arm 4 has n=1, so its T1 difference is exploratory. No missing evidence is reconstructed.
 
-For reproducibility, the figure manifest records the source paths and SHA-256 digest for each JSON, adapter bundle, and rendered figure used here. The accompanying verifier checks the report's numeric macros and matching-slot LoRA cosine values against those archived inputs; it does not validate interpretations or replace the limits of the fixed evaluation slices.
+For reproducibility, the figure manifest records the source paths and SHA-256 digest for each JSON, adapter bundle, and rendered figure used here. The accompanying verifier checks the report's numeric macros, matching-slot LoRA cosine values, final milestone sources, and Figure 6 manifest metadata against archived inputs; it does not validate interpretations or replace the limits of the fixed evaluation slices.
 
 \clearpage
 \section{Verified references}
