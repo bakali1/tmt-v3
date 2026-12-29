@@ -45,6 +45,10 @@ DEFAULT_MODULE_TESTS: Dict[str, List[str]] = {
     "src/tmt3/eval/cl_ruler.py": ["tests/test_cl_ruler.py"],
     "src/tmt3/eval/retrieval.py": ["tests/test_retrieval.py"],
     "src/tmt3/data/contamination.py": ["tests/test_contamination.py"],
+    "src/tmt3/config.py": ["tests/test_config.py"],
+    "src/tmt3/consolidate/sync.py": ["tests/test_sync.py"],
+    "src/tmt3/train/tracer.py": ["tests/test_tracer.py"],
+    "src/tmt3/core/rope.py": ["tests/test_assembly.py"],
 }
 
 DEFAULT_MODULES = list(DEFAULT_MODULE_TESTS.keys())
@@ -734,7 +738,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             mutant_file = mutant_src_root / mod_rel
         orig_source = (repo_root / mod).read_text(encoding="utf-8")
-        tests = list(DEFAULT_MODULE_TESTS.get(mod, [])) + extra_tests
+        tests = extra_tests + list(DEFAULT_MODULE_TESTS.get(mod, []))
         mod_sites = [s for s in all_sites if s.module == mod]
         if not tests:
             for s in mod_sites:
