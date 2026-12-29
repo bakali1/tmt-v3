@@ -210,6 +210,25 @@ Added 4th arm `cosine_locked_sim_infer`: slot locking during training only; **pu
 
 Python AST audit of all **6** CLI commands in [`docs/research/prereg_top5_2026-12-29.md`](prereg_top5_2026-12-29.md) against `tools/run_phase4_cl.py`, `tools/run_phase4b_moe.py`, and `tools/calibrate_phase4b_router.py` at `3ff68a86ffc682acd41fef19f2c1dc71016c7e23`: **`TOTAL_INVALID_FLAGS=0`**.
 
+---
+
+## 11. `S4-07` Frozen-Encoder Realism Test for `I-07` (`B2_PROTO` Geometry)
+
+Matches `tmt-v3` `B2_PROTO` frozen-core geometry (`encoder` set `requires_grad=False`, excluded from `AdamW`, asserted `encoder_max_drift == 0.0` on all 12 runs; **Mac M4**, `Python 3.12.16`, `PyTorch 2.16.0`, `1.186 s`, commits `54eee78` + `ff0fa57`).
+
+| Arm | `mean_final_acc` | `rare_final_acc` | `t1_bwt` | `load_ratio` | `dead_frac` | `replay_collisions` | `routing_agree_vs_oracle` | `enc_drift` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fixed` | `0.5123 ± 0.0114` | `0.4757` | `+0.0052` | `2.606` | `0.143` | `0.0000` | `0.0952` | `0.0` |
+| `cosine_unlocked` | `0.5123 ± 0.0114` | `0.4757` | `+0.0052` | `2.606` | `0.143` | `0.0000` | `0.0952` | `0.0` |
+| `cosine_locked_oracle` *(upper bound)* | `0.5227 ± 0.0110` | `0.4931` | `+0.0495` | `2.178` | `0.000` | `0.0000` | `1.0000` | `0.0` |
+| **`cosine_locked_sim_infer` *(non-oracle)*** | **`0.4182 ± 0.0124`** | **`0.4115`** | **`-0.0677`** | **`2.178`** | **`0.000`** | **`0.0000`** | **`0.5227`** | `0.0` |
+
+**Definitive Verdict: `I-07` STAYS `KILLED` (excluded from Wave 1; `30.00 CU` / `205.61 CU` unchanged, `175.61 CU` headroom).**  
+Freezing the encoder **strongly recovered** non-oracle `cosine_locked_sim_infer` relative to `S4-06` (`mean_final_acc 0.3054 → 0.4182`, `t1_bwt -0.5078 → -0.0677`, `routing_agree 0.2083 → 0.5227`) and cut `load_ratio` (`2.178` vs `2.606`) and `dead_frac` (`0.000` vs `0.143`), **but** per-sample similarity inference still trailed both `fixed` (`0.5123`) and `cosine_unlocked` (`0.5123`) by **`-0.0941`**. Slot locking should NOT enter Wave 1 GPU spend unless paired with a stronger non-oracle router (e.g., `I-18` `L >= 64` `margin_gated`).
+
+**Cross-Model Audit (`s4-07-audit-deepseek`, `opencode/deepseek-v4.1-flash-free`, `PASS`):** Confirmed `encoder` truly frozen (`requires_grad=False`, excluded from `AdamW`, `encoder_max_drift == 0.0` on all 12/12 runs), zero `task_id` oracle lookup in `cosine_locked_sim_infer`, exact 6-decimal raw↔summary match, identical training `slot_counts` between `sim_infer` and `oracle` (proving degradation comes strictly from ~48% inference misrouting), and `check_secrets: OK` (exit `0`, zero `*.jsonl`/`*.npz`/`*.pt` blobs). Note: `fixed` and `cosine_unlocked` matched identically because no threshold-gated decision differed under frozen geometry.
+
+
 
 
 
