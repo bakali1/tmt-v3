@@ -83,7 +83,7 @@ def _build_tiny_tmt3(seed: int, device: torch.device, seq_len: int = 1024, preci
 
 def _extract_hidden(model, ids: torch.Tensor) -> torch.Tensor:
     """Run real tmt3 forward blocks (no grad) and return final hidden states [B, T, D]."""
-    h = model.frontend(ids)
+    h = model.frontend.embed(ids)
     for blk in model.blocks:
         out = blk(h)
         h = out[0] if isinstance(out, tuple) else out
@@ -152,7 +152,7 @@ def _eval_e49_ce(model, batches: list[torch.Tensor]) -> dict[str, float]:
     per_e49 = {b: [0.0, 0] for b in E49_BYTES}
     for seq in batches:
         h = _extract_hidden(model, seq[:, :-1])
-        logits = model.frontend.project(h) if hasattr(model.frontend, "project") else F.linear(h, model.frontend.embedding.weight)
+        logits = model.frontend.logits(h)
         tgt = seq[:, 1:].reshape(-1)
         losses = F.cross_entropy(logits.reshape(-1, VOCAB_SIZE), tgt, reduction="none")
         is_common = torch.ones_like(tgt, dtype=torch.bool)
@@ -227,7 +227,7 @@ def run_probe_a(device: torch.device) -> dict:
             with torch.no_grad():
                 h_ev = _extract_hidden(model, ev_x).mean(dim=1)
                 ro = router.route(h_ev, step=1)
-                preds = ro.expert_indices[:, 0].detach().cpu().tolist()
+                preds = ro.top_idx[:, 0].detach().cpu().tolist()
             if device.type == "cuda":
                 torch.cuda.synchronize()
             lat_ms = 1000.0 * (time.perf_counter() - t0) / len(ev_labels)
@@ -294,7 +294,7 @@ def run_probe_b(device: torch.device, precision: str = "fp32") -> dict:
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                         h = _extract_hidden(model, seq[:, :-1])
-                        logits = model.frontend.project(h) if hasattr(model.frontend, "project") else F.linear(h, model.frontend.embedding.weight)
+                        logits = model.frontend.logits(h)
                         loss = F.cross_entropy(logits.reshape(-1, VOCAB_SIZE), seq[:, 1:].reshape(-1), weight=weights)
                         if arm in ("i21_anchor", "i21_plus_i16"):
                             cur_e49 = model.frontend.embedding.weight.index_select(0, e49_idx)
@@ -341,7 +341,8 @@ def main() -> None:
     t0 = time.perf_counter()
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(device)
+        torch.cuda.init()
+        torch.cuda.reset_peak_memory_stats(0)
     probe_a = run_probe_a(device)
     probe_b_fp32 = run_probe_b(device, precision="fp32")
     probe_b_amp = run_probe_b(device, precision="fp16-amp") if device.type == "cuda" else None
