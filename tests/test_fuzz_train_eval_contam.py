@@ -402,7 +402,7 @@ def test_lora_adapters_export_and_hotswap():
         assert param is params_before[name]
         assert torch.allclose(param, expected[name])
     bad = dict(mutated)
-    bad["blocks.0.o_B"] = torch.zeros(3)
+    bad["lora.blocks.0.o_B"] = torch.zeros(3)
     with pytest.raises(ValueError):
         adapters.hotswap_(bad)
     with pytest.raises(ValueError):

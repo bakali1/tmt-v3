@@ -36,3 +36,14 @@ hardening: 0.
 18 cases on the clean source tree. `git diff -- src/` was empty after both
 mutation campaigns. The Bash 3.2-compatible temporary copy of
 `tools/check_secrets.sh` passed with `check_secrets: OK`.
+
+## Mac M4 verification — 2026-12-29
+
+Using Python 3.12.16 and pytest 9.2.0, `tests/test_fuzz_train_eval_contam.py`
+passed **58/58** and `tests/test_mutation_hardening_r3.py` passed **18/18**
+(76 passed total). One test-only fix was needed: the malformed LoRA tensor in
+`test_lora_adapters_export_and_hotswap` now overrides the prefixed key already
+present in the state dict, so the intended shape validation is reached.
+**0 real `src/` bugs found.** Cross-model review verdict: assertions check
+observable behavior and shape bounds; the LoRA mock is minimal for constructor
+shape discovery, with no material tautological assertions or bad mocks found.
