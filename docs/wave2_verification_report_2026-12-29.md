@@ -95,4 +95,33 @@ Global remaining budget at verification time: **`8/20` issues** (`12/20` reserve
 - **Targeted pytest** (extracted archive of `bc949a63`): **`56 passed in 0.31s`**.
 - **Pairwise Mergeability (`bc949a63` vs `#61–#67`):** **`7/7 CLEAN`**.
 - **Cleanup:** `v1-pr74-r2-astra` released; all `/tmp/v1_pr74_r2_*` and pairwise worktrees removed cleanly.
-- **Recommendation:** Retain `#69` as blocking until the durable `UPLOADING` state distinguishes a retry awaiting execution from one that has already run.
+- **Recommendation:** Retain `#69` as blocking until the durable `UPLOADING` state distinguishes a retry awaiting execution from one that has already run. *(Resolved in `V1-PR74-R3` at `77105d66`.)*
+
+## Draft PR `#74` Round-3 Final Certification (`V1-PR74-R3` @ `77105d66`)
+
+**Scope:** PR `#74` (`origin/wip/fix-w2-p1-sync-corpus-smoke` @ `77105d666fe34e8355c1561d7d9918dd54050f2c`, delta vs `bc949a63`: `2 files, +89/-10`) verified by `codex/gpt-6.3-astra` (medium, `archlinux`; zero `Mac M4` Codex used).
+
+### `V1-PR74-R3` Verdict Table — **`4/4 FIX_VERIFIED`**
+
+| Issue | ID | Prior R2 | R3 Verdict | Evidence |
+|---|---|---|---|---|
+| `#68` | `W2-01` | `FIX_VERIFIED` | **`FIX_VERIFIED`** | Empty diff vs `bc949a63`; regression tests passed. |
+| `#69` | `W2-02` | `FIX_INCOMPLETE` | **`FIX_VERIFIED`** | `5/5` required crash points `PASS`; edge case #6 is `FAIL-CLOSED` (zero 3rd upload ever). |
+| `#70` | `W2-03` | `FIX_VERIFIED` | **`FIX_VERIFIED`** | Empty diff vs `bc949a63`; corpus tests passed. |
+| `#71` | `W2-04` | `FIX_VERIFIED` | **`FIX_VERIFIED`** | Empty diff vs `bc949a63`; smoke tests passed. |
+
+### `#69` Crash-Injection Matrix (`77105d66`)
+
+| # | Interruption Point | Remote Accepts | Final State | Uploads | Result |
+|---|---|---|---|---:|---|
+| 1 | Persisted `CORRUPT` | #3 | `FAILED` | 2 | **PASS** |
+| 2 | Persisted `CORRUPT` | #2 | `SYNCED` | 2 | **PASS** |
+| 3 | Legacy `UPLOADING` before retry | #3 | `FAILED` | 2 | **PASS** |
+| 4 | Legacy `UPLOADING` before retry | #2 | `SYNCED` | 2 | **PASS** |
+| 5 | Second mismatch before `_append(FAILED)` | #3 | `FAILED` | 2 | **PASS** |
+| 6 | Retry marker persisted before remote upload #2 | #2 | `FAILED` | 1 | **FAIL-CLOSED** |
+
+- **Note on #6:** Recovery sacrifices the unused retry (`attempts=2` despite 1 actual upload); cases #5 and #6 retain `UPLOADING` on disk but replay as terminal `FAILED` across two consecutive reopens and drains (no 3rd upload permitted).
+- **Targeted pytest** (extracted archive of `77105d66`): **`57 passed in 0.32s`**.
+- **Pairwise Mergeability (`77105d66` vs `#61–#67`):** **`7/7 CLEAN`**.
+- **Cleanup:** `v1-pr74-r3-astra` released; all `/tmp/v1_pr74_r3_*` and pairwise worktrees removed cleanly.
