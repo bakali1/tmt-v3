@@ -116,3 +116,28 @@
   - `--help` confirms CPU-only fixture (no `--device` flag); default CPU run passed — rank `0` mean **`0.1583 s/step`**, rank `2` mean **`0.1570 s/step`**.
 - **Secrets check on stacked tree:** `check_secrets: OK (no secrets, corpora, or checkpoint blobs tracked)` (exit **`0`**).
 - **Cleanup:** `/tmp/tmt3_swarm_wt/rima-stack7` removed and pruned; GPU returned to **`4027 MiB / 4096 MiB` free**; root checkout untouched on `wip/phase4b-v2`.
+
+---
+
+## 8-PR Stacked MX150 `sm_61` Integration Verification (`S1-RIMA-STACK8`)
+
+- **Base:** `origin/main` @ `3ff68a86ffc682acd41fef19f2c1dc71016c7e23`
+- **Local stacked merge HEAD (not pushed; worktree removed):** `998c300aabfd0f837afc11470df44920e5eee01b`
+- **Runner:** `antigravity/gemini-helium` (`thought_level: "low"`, approved outage fallback)
+- **GPU (pre → post):** `NVIDIA GeForce MX150, 4027 MiB / 4096 MiB free` (`30°C → 31°C`)
+- **Merge order & outcomes (`--no-edit`):**
+  1. PR `#64` (`adc680c0`) — clean (`ort`)
+  2. PR `#62` (`d8b8e8b0`) — clean (`ort`)
+  3. PR `#63` (`6cd2c8a2`) — clean (`ort`, auto-merged `src/tmt3/moe/package.py`)
+  4. PR `#61` (`6b88d192`) — clean (`ort`, auto-merged `tools/run_phase35_upcycle.py`)
+  5. PR `#65` (`e69af8a1`) — clean (`ort`, auto-merged `src/tmt3/eval/cl_ruler.py`, `src/tmt3/train/tracer.py`)
+  6. PR `#66` (`0f55efc9`) — expected 1-hunk conflict resolved in `tools/run_phase4b_moe.py` (kept `#61`'s `try/finally` around `stack.restore_unselected(optimizer)` and `#66`'s `completed_step_indices.append(int(local_step))` right after `finally:`), commit `bc83940`
+  7. PR `#67` (`2ca9838f`) — clean (`ort`)
+  8. PR `#74` (`77105d66`) — clean (`ort`)
+- **14-suite pytest bundle (`flock /tmp/rima_mx150.lock`, `--tb=short`):**
+  - Suites: `test_fix_36_triton_hook_guards.py`, `test_fix_34_swiglu_hook_guard.py`, `test_s2_p0_p1_p2_guards.py`, `test_s2_moe_guards.py`, `test_s2_04_eval_bench.py`, `test_s2_05_phase4b_integrity.py`, `test_phase5_package_contract.py`, `test_mixed_rank_dispatch.py`, `test_t0_cache.py`, `test_eval_v2plus.py`, `test_mutation_hardening.py`, `test_w2_p1_sync_corpus_smoke.py`, `test_sync.py`, `test_corpus.py`
+  - Result: **`202 passed in 571.91s (0:09:31)`** (`575.04 s` wall time, peak GPU VRAM **`92 MiB`**, exit **`0`**, **0 failures**)
+- **Secrets check on stacked tree:** `check_secrets: OK (no secrets, corpora, or checkpoint blobs tracked)` (exit **`0`**).
+- **Local checkpoint cache check (read-only, zero downloads):**
+  - `find ~/.cache/huggingface /home/baku -maxdepth 5 \( -name "*3003b015*" -o -name "*step061035*" \) 2>/dev/null` → **`ABSENT`**.
+- **Cleanup:** `/tmp/tmt3_swarm_wt/rima-stack8` removed and pruned; GPU returned to **`4027 MiB / 4096 MiB` free** (`31°C`); root checkout untouched on `wip/phase4b-v2`.
