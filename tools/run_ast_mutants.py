@@ -35,7 +35,11 @@ DEFAULT_WORKDIR = "/tmp/tmt3_swarm_wt/mutants-run"
 DEFAULT_MODULE_TESTS: Dict[str, List[str]] = {
     "src/tmt3/moe/router.py": ["tests/test_phase4b_moe.py"],
     "src/tmt3/moe/package.py": ["tests/test_phase5_package_contract.py"],
+    "src/tmt3/moe/experts.py": ["tests/test_phase4b_moe.py"],
+    "src/tmt3/moe/serving.py": ["tests/test_phase4b_moe.py"],
     "src/tmt3/eval/ce_ruler.py": ["tests/test_ce_ruler.py"],
+    "src/tmt3/cl/data.py": ["tests/test_fix_24_29_data_sep.py"],
+    "src/tmt3/cl/eval.py": ["tests/test_phase4_cl.py"],
     "src/tmt3/cl/t0_cache.py": ["tests/test_t0_cache.py"],
 }
 
