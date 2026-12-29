@@ -330,6 +330,18 @@ def test_b2_proto_n_experts_validation_and_prereg_parity():
         ])
         with pytest.raises(ValueError, match="positive int"):
             p35.run_cl_eval(args)
+    for bad_prog in (True, np.bool_(True), 4.7):
+        with pytest.raises(ValueError, match="positive int"):
+            p35._prereg_dict(SimpleNamespace(**base_kwargs, n_experts=bad_prog), mode="cl_eval:B2_PROTO")
+    # Invalid B2_PROTO geometry must fail BEFORE preregistration / --dry-run.
+    for argv, pattern in (
+        (["--mode", "cl_eval", "--cl-arm", "B2_PROTO", "--n-experts", "1", "--reserve-replay-slot", "--dry-run"], "requires --n-experts >= 2"),
+        (["--mode", "cl_eval", "--cl-arm", "B2_PROTO", "--n-experts", "8", "--reserve-replay-slot", "--replay-slot", "8", "--dry-run"], "out of range for n_experts=8"),
+        (["--mode", "cl_eval", "--cl-arm", "B2_PROTO", "--n-experts", "8", "--expert-ranks", "16,16,16,16", "--dry-run"], "expected 8 for --cl-arm B2_PROTO"),
+    ):
+        args = p35.build_parser().parse_args(argv)
+        with pytest.raises(ValueError, match=pattern):
+            p35.run_cl_eval(args)
     args_up = p35.build_parser().parse_args([
         "--mode", "upcycle", "--n-experts", "8",
     ])
@@ -412,6 +424,8 @@ def test_b2_proto_k8_r12_smoke_and_t0_cache_isolation(tmp_path: Path, monkeypatc
             assert len(counts) == 8
     for slot in (4, 5, 6, 7):
         assert slot not in res_cold["freeze_locked_slots"]["frozen_slots_final"]
+        for st in ("T1", "T2", "T3"):
+            assert res_cold["training"]["stages"][st]["router"]["assignment_counts"][slot] == 0
     saved_cfg = json.loads((adapter_dir / "config.json").read_text())
     assert saved_cfg["n_experts"] == 8
     assert saved_cfg["max_experts"] == 8
@@ -419,12 +433,14 @@ def test_b2_proto_k8_r12_smoke_and_t0_cache_isolation(tmp_path: Path, monkeypatc
     assert saved_cfg["expert_ranks"] == [12] * 8
     manifest = json.loads((adapter_dir / "manifest.json").read_text())
     assert manifest["files"]["adapter.npz"]["sha256"]
-    # Verify unused slots in saved adapter.npz remain finite with exact (8, ...) shape.
+    # Verify unused slots in saved adapter.npz remain finite with exact (8, ...) shape and zero B weights.
     arr = np.load(adapter_dir / "adapter.npz")
     moe_keys = [k for k in arr.files if k.startswith("moe.blocks.")]
     assert moe_keys and all(arr[k].shape[0] == 8 for k in moe_keys)
-    # Verify #44 upload helper reuses manifest sha256 without re-hashing during upload.
-    import huggingface_hub
+    assert all(bool(np.all(np.isfinite(arr[k]))) for k in moe_keys)
+    b_keys = [k for k in moe_keys if k.endswith("_B")]
+    assert b_keys and all(float(np.abs(arr[k][4:]).max()) == 0.0 for k in b_keys)
+    # Verify #44 upload helper reuses manifest sha256 without importing optional huggingface_hub.
     hash_calls = []
     real_sha = p35._sha256_file
     def counting_sha(path):
@@ -435,7 +451,7 @@ def test_b2_proto_k8_r12_smoke_and_t0_cache_isolation(tmp_path: Path, monkeypatc
         def upload_file(self, **kwargs):
             uploaded.append(kwargs["path_in_repo"])
             return SimpleNamespace(commit_url="fake://ok")
-    monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(HfApi=FakeApi))
     monkeypatch.setattr(p35, "_sha256_file", counting_sha)
     p35.upload_adapter_bundle_to_hf(
         adapter_dir,
@@ -448,7 +464,8 @@ def test_b2_proto_k8_r12_smoke_and_t0_cache_isolation(tmp_path: Path, monkeypatc
     assert hash_calls.count("manifest.json") == 1
     assert len(uploaded) == 3
     monkeypatch.setattr(p35, "_sha256_file", real_sha)
-    # Warm K=8 r=12 run matches T0 scores/statuses exactly (4 KB fixture is UNMEASURED for CE sets).
+    # Second K=8 r=12 run matches T0 output deterministically (4 KB fixture is below v2 CE minimum;
+    # measured T0 publish/warm/K=4-miss isolation is verified directly via t0_cache.evaluate below).
     out_k8_warm = out_dir / "k8_warm.json"
     args_warm = p35.build_parser().parse_args(common + [
         "--n-experts", "8", "--out", str(out_k8_warm),
