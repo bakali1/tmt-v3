@@ -187,5 +187,29 @@ Exact total LoRA param parity across all 3 seeds: `uniform_lora_params == energy
 - **`I-08`: `SURVIVED` (Clean Pass)** — Exact param parity (`6,144 == 6,144`, `12.50% <= 15%`), zero leakage, beats uniform on all 3 seeds on both mean and worst-task MSE.
 - **`I-07`: `TIGHTENED` (Upper Bound Only\*)** — **\*Material Audit Warning:** in `neural_i07_proto_lock.py`, `cosine_locked` looked up `locked_slots[task_id]` at both train and eval time, bypassing cosine similarity routing used by `fixed` and `cosine_unlocked`. Treat the `cosine_locked` gain (`+0.074` mean acc, `0.000` collisions) as an **upper bound**; Wave-1 pre-reg **must** evaluate slot locking with **similarity-only inference routing** (no oracle `task_id`).
 
+---
+
+## 10. `S4-06` Non-Oracle `I-07` Falsification & Deterministic CLI Verification
+
+### 10.1 4-Arm `I-07` Result (`Mac M4`, `Python 3.12.16`, `PyTorch 2.16.0`, `1.896 s`, commits `1322a99` + `a25dc29`)
+
+Added 4th arm `cosine_locked_sim_infer`: slot locking during training only; **pure per-sample cosine-similarity routing at eval (zero `task_id` oracle)**.
+
+| Arm | `mean_final_acc` | `rare_final_acc` | `t1_bwt` | `load_ratio` | `dead_frac` | `replay_collisions` | `routing_agree_vs_oracle` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `fixed` | `0.5815 ± 0.0138` | `0.4366` | `-0.1745` | `2.699` | `0.000` | `0.0016` | `0.0476` |
+| `cosine_unlocked` | `0.5945 ± 0.0142` | `0.4748` | `+0.0469` | `3.686` | `0.048` | `0.0310` | `0.0952` |
+| `cosine_locked` *(oracle upper bound)* | `0.6559 ± 0.0172` | `0.4965` | `-0.0755` | `2.178` | `0.000` | `0.0000` | `1.0000` |
+| **`cosine_locked_sim_infer` *(non-oracle)*** | **`0.3054 ± 0.0482`** | **`0.3403`** | **`-0.5078`** | `2.178` | `0.000` | `0.0000` | **`0.2083`** |
+
+**Verdict: `I-07` (naive slot-locking without oracle `task_id` or EMA prototype tracking) is `KILLED`.** The `S4-05` `0.656` result was an artifact of oracle `task_id` routing; under pure similarity-only inference, `mean_final_acc` collapsed to `0.3054` (`-0.5078` `t1_bwt`, `20.8%` routing agreement vs locked slots — barely above random `14.3%`). **Wave 1 budget drops from `34.00 CU` → `30.00 CU` (`175.61 CU` headroom).**
+
+**Cross-Model Audit (`s4-06-audit-nemo`, `PASS` with `WARN`):** Confirmed zero `task_id` oracle lookup in `cosine_locked_sim_infer` eval, all 4 arms × 3 seeds finite and raw↔summary exact, and confirmed exact root cause: locked-slot training bypassed the EMA prototype update (`protos[chosen] = 0.92*protos[chosen] + 0.08*z_mean`) while `encoder` kept drifting via AdamW — yielding stale prototypes at inference. Any future revisit of `I-07` requires keeping prototype EMA updates active post-lock (or freezing the routing encoder).
+
+### 10.2 Deterministic CLI Flag Verification (`origin/main` `3ff68a86`)
+
+Python AST audit of all **6** CLI commands in [`docs/research/prereg_top5_2026-12-29.md`](prereg_top5_2026-12-29.md) against `tools/run_phase4_cl.py`, `tools/run_phase4b_moe.py`, and `tools/calibrate_phase4b_router.py` at `3ff68a86ffc682acd41fef19f2c1dc71016c7e23`: **`TOTAL_INVALID_FLAGS=0`**.
+
+
 
 
