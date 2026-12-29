@@ -67,3 +67,7 @@
 | `tools/make_synth_facts.py:38` | Docstring grammar order (`qid\|kind\|fid`) contradicts parser (`qid\|fid\|kind`). |
 | `tools/run_phase3.py:1782` | `scaffold_artifact(data_files=...)` ignores supplied `data_files`. |
 | `tools/run_4m_life.py:1734` | `_retain_way(name, ...)` ignores `name`. |
+
+## S3-07 Minor Non-PR Fuzz Observation (`origin/wip/swarm-s3-refill-core-train` @ `e46d20be`)
+
+- **Audit-only (NO new issue / PR):** `SyncQueue.backoff_delay` (`src/tmt3/consolidate/sync.py`) raises `OverflowError` for `attempts > 1023` because `2 ** exponent` evaluates as an unbounded int converted to float before `min(..., self.backoff_max_s)`. Practical impact is nil under normal `max_attempts=5`, so logged here only as a minor defensive note.
