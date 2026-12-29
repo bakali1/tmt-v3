@@ -89,9 +89,25 @@ Full null controls, module touchpoints, and kill switches are detailed in [`docs
 
 ---
 
-## 6. Recommended `0-CU` Next Steps Before Spending 1 CU
+## 6. S4-03 Adversarial Stress-Test Results & Revised Top-5 Verdicts
 
-1. Pull Mac M4 `tools/toy_sims/` commit `6169c829fdd0c39157844f143669205896126a42` into `wip/swarm-s4-research` (or a dedicated PR) if permanent archival of the sim scripts is desired.
-2. Pair `I-21` and `I-16` with `S3-03`'s `E49` code-byte probe so rare-byte drift is actually measured on `{`, `\t`, `\r` (not masked by `probes_128k` having `0%` hits).
+`S4-03a` pushed `tools/toy_sims/` (`f08eefc671dc23298a197e50eedbcf49577eeece`) and `S4-03b` added `tools/toy_sims/stress_top5/` (`70f42877cd600d1c3e96b8d6410122e7afb6b4a3`). On inspection, two `S4-03b` stubs (`stress_i07_proto_skew.py`, which produced impossible negative load ratios `-0.103`/`-0.188` at `K=32`, and `stress_i08_adr0027_cap.py`, which emitted identical rows across `r_min`/`r_max`) were **replaced with real seeded stochastic simulations** (stdlib-only, verified on `archlinux`):
+
+| Idea | Verdict | Key Evidence | Revised Pre-Reg Gate |
+|---|---|---|---|
+| `I-21` (E49 frozen-base anchor) | **TIGHTENED** | Closed-form joint sweep (`stress_i21_i16_joint.py`): at 10% rare spike, rare CE Δ ranged `-0.172` to `+0.202`, common penalty up to `+0.0143` | Must pass rare CE Δ `≤ +0.15` & common `≤ +0.005` at **both** `0.26%` and `10%` spike; report worst-byte Δ |
+| `I-16` (rare-byte logit cal.) | **KILLED** (standalone) | Closed-form joint sweep: no tested `alpha` robustly cleared both `≥ 0.05` improvement and common penalty `≤ +0.005` at 10% spike | Reject standalone; only consider paired with `I-21` anchor + `E49` code-byte probe |
+| `I-08` (energy-prop. rank alloc.) | **SURVIVED** | **Real SVD-spectrum sim:** active params `13.477% ≤ 15%` ADR-0027 cap; beats uniform across all 36 configs (`-0.0264` power-law `K=8`, `-0.0487` bimodal `K=16`, `-0.0005` flat) | Keep `≤ 15%` cap, mean loss non-worse than uniform, worst-task loss regression `≤ +0.12` |
+| `I-18` (short-prefix routing) | **TIGHTENED** | Closed-form confound sweep (`L=16`): entropy-gated hit `0.66` OOD acc, `1.14` load ratio, `0.07` dead frac, `0.19` collision | At `L=16/32`, require OOD acc `≥ 0.70`, collision `≤ 0.15`, load ratio `≤ 1.25` |
+| `I-07` (proto claim-thr. anneal) | **TIGHTENED** *(flipped from SURVIVED)* | **Real 10×-skew sim:** load ratio physically valid (`1.523–2.595`), `0.000` dead experts, cosine improved balance (`1.523–1.781` vs `2.030–2.207` fixed), **but hurt T1 retention** (`0.081–0.330` vs `0.097–0.765` fixed) | Require explicit slot-locking alongside annealing, replay collisions `≤ 0.10`, and `T1` retention `≥ 0.90` |
+
+> **Transparency note:** `stress_i07_proto_skew.py` and `stress_i08_adr0027_cap.py` are real seeded simulations. `stress_i21_i16_joint.py` and `stress_i18_short_prefix_ood.py` remain closed-form response-surface toy models (useful for gate framing, not real LLM measurements).
+> **Portability note:** `tools/check_secrets.sh` passed exit `0` on Linux (`archlinux` / `agroaudit`), while macOS stock Bash 3.2 lacks `${f,,}` lowercase expansion (flagged for S2/S6).
+
+## 7. Recommended `0-CU` Next Steps Before Spending 1 CU
+
+1. Pair `I-21` (with `I-16` demoted from standalone) with `S3-03`'s `E49` code-byte probe so rare-byte drift is measured on `{`, `\t`, `\r` (not masked by `probes_128k` having `0%` hits).
+2. Add explicit slot-locking to `I-07`'s proto-router annealing before spending GPU CU (our real 10×-skew sim exposed `T1` slot-drift forgetting under naive annealing).
 3. Complete contract design for `K=8 → K=16+` in `src/tmt3/moe/package.py` before running any `K>8` GPU experiment.
 4. Keep `I-31` scoped to **MLX / GPU backends only** — do not chase grouped LoRA dispatch speedups on Torch CPU.
+
