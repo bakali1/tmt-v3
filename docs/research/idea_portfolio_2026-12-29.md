@@ -265,6 +265,49 @@ The `r_min=4` floor eliminated the catastrophic regression from low-rank starvat
 
 **Cross-Model Audit (`s4-09-audit-deepseek`, `opencode/deepseek-v4.1-flash-free`, `PASS`):** Verified zero eval leakage across all 24 `(seed, task)` pairs, exact `9,216 == 9,216 == 9,216` parity (`10.8271% <= 15.0%`), `backbone_max_drift == 0.0`, exact raw↔summary match, reproducible `ce_floored_ranks` from `init_train_ce` (Pearson `-0.108` vs `energy_ranks`), and `check_secrets: OK` (exit `0`, zero blobs).
 
+---
+
+## 14. `S4-10` Real `src/tmt3/` Tiny-Model MX150 `sm_61` CUDA Validation (`rima`)
+
+Executed on **`rima`** (`NVIDIA GeForce MX150`, `cuda:0`, `PyTorch 2.7.1+cu126`, peak VRAM **`206.53 MiB < 512 MiB`**, `4027 MiB` free afterward, `65.622 s`, commit `e4442f64e9e8dff414f7c6bc5727eb2accb2d308`, `flock /tmp/rima_mx150.lock`, isolated worktree removed cleanly).
+
+### 14.1 Probe A (`I-18` on real `tmt3` tiny model + `MoERouter(mode="proto")`)
+
+| `L` | `OOD acc` | `collision` | `load_ratio` | `dead_frac` | `ms/query` (`cuda:0`) | Speedup vs `L=1024` |
+|---:|---:|---:|---:|---:|---:|---:|
+| `16` | `0.25` | `0.75` | `4.00` | `0.75` | `0.0533` | `69.02×` |
+| `32` | `0.25` | `0.75` | `4.00` | `0.75` | `0.0535` | `68.79×` |
+| `64` | `0.25` | `0.75` | `4.00` | `0.75` | **`0.0658`** | **`55.94×`** |
+| `128` | `0.25` | `0.75` | `4.00` | `0.75` | `0.1300` | `28.30×` |
+| `256` | `0.25` | `0.75` | `4.00` | `0.75` | `0.3723` | `9.88×` |
+| `512` | `0.25` | `0.75` | `4.00` | `0.75` | `1.1301` | `3.26×` |
+| `1024` | `0.25` | `0.75` | `4.00` | `0.75` | `3.6795` | `1.00×` |
+
+**Finding:** Real `cuda:0` latency scaling is **confirmed** (`55.94×` faster at `L=64` vs `L=1024`). Accuracy stayed at `0.25` (`load_ratio=4.00`, `dead=0.75`) because `rima_tmt3_wave1_probe.py` called `router.route(h_tr, labels=tr_y, step=0)` without calling host-side **`proto_assign()`** — in `src/tmt3/moe/router.py:828`, `_route_proto()` ignores `labels` and falls back to expert `0` when `proto_filled` is empty! **`I-18` OOD accuracy remains untested on real `MoERouter` (`TIGHTENED` — call `proto_assign()` before spending `8.00 CU`).**
+
+### 14.2 Probe B (`I-21 + I-16` on real `tmt3` `FrontEnd`, `init_cos=0.999948`)
+
+| Precision | Spike | Arm | Rare ΔCE | Common ΔCE | Worst E49 ΔCE | Final `cos_min` |
+|---|---:|---|---:|---:|---:|---:|
+| `fp32` | `0.26%` | `unconstrained` | `+1.0968` | `-2.1270` | `+1.4384` | `0.99920` |
+| `fp32` | `0.26%` | `i21_anchor` | `+1.1433` | `-2.1269` | `+1.4017` | **`0.99980`** |
+| `fp32` | `0.26%` | `i16_calib` | `-0.2501` | `-2.1145` | `+0.0621` | `0.99910` |
+| `fp32` | `0.26%` | **`i21_plus_i16`** | **`-0.2525`** | `-2.1145` | **`+0.0186`** | **`0.99974`** |
+| `fp32` | `10.0%` | `unconstrained` | `-2.1479` | `-2.0193` | `-2.0614` | `0.99971` |
+| `fp32` | `10.0%` | `i21_anchor` | `-2.1479` | `-2.0192` | `-2.0607` | **`0.99984`** |
+| `fp32` | `10.0%` | `i16_calib` | `-3.1777` | `-1.7917` | `-3.0524` | `0.99965` |
+| `fp32` | `10.0%` | **`i21_plus_i16`** | **`-3.1801`** | `-1.7913` | **`-3.0541`** | **`0.99975`** |
+| `fp16-amp` | `0.26%` | `unconstrained` | `+1.0974` | — | `+1.4391` | `0.99920` |
+| `fp16-amp` | `0.26%` | **`i21_plus_i16`** | **`-0.2531`** | — | **`+0.0181`** | **`0.99974`** |
+| `fp16-amp` | `10.0%` | `unconstrained` | `-2.1464` | — | `-2.0604` | `0.99971` |
+| `fp16-amp` | `10.0%` | **`i16_calib`** | **`-3.3271`** | `-1.7252` | **`-3.2224`** | `0.99963` |
+| `fp16-amp` | `10.0%` | `i21_plus_i16` | `-3.1519` | **`-1.7994`** | `-3.0330` | **`0.99975`** |
+
+**Verdict: `I-21 + I-16` is `CONFIRMED / SURVIVED` on real `src/tmt3` MX150 `cuda:0` (`fp32` dominant at both spikes; `fp16-amp` strong with disclosed 10% ranking nuance).** At `0.26%` (`fp32` & `fp16-amp`), `I-21 + I-16` beats unconstrained by **`-1.35` rare CE** and **`-1.42` worst E49 byte CE** while keeping `cos_min=0.99974` and only `+0.0125` common-byte trade-off. At `10%` `fp16-amp`, `i16_calib` beat `i21_plus_i16` on rare ΔCE (`-3.3271` vs `-3.1519`), while `i21_plus_i16` kept better common CE (`-1.7994` vs `-1.7252`) and tighter cone (`0.99975`).
+
+**Cross-Model Audit (`s4-10-audit-deepseek`, `opencode/deepseek-v4.1-flash-free`, `WARN`):** Verified `schema`/integrity, exact 6-decimal raw↔summary match, zero NaN/Inf, `peak_vram_mib = 206.53 < 512`, `init_cos_min = 0.999948`, exact latency speedups (`L=64: 55.942×`), zero leakage, and `check_secrets: OK` (exit `0`, zero blobs). Flagged the two real nuances recorded above: missing `proto_assign()` in Probe A (`router.py:828` ignores `labels`) and approximate (not exact) `fp16-amp` vs `fp32` parity at `10%` spike.
+
+
 
 
 
