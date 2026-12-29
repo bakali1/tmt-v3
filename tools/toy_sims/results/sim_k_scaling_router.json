@@ -1,0 +1,608 @@
+{
+  "rows": [
+    {
+      "dead_experts": 0,
+      "entropy": 0.9992238327698891,
+      "k": 4,
+      "max_mean_load": 1.048828125,
+      "ood_accuracy": 0.9775390625,
+      "prefix_len": 8,
+      "strategy": "vanilla_top1",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9989502669841811,
+      "k": 4,
+      "max_mean_load": 1.0595703125,
+      "ood_accuracy": 0.97314453125,
+      "prefix_len": 8,
+      "strategy": "entropy_regularized",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9998859838491969,
+      "k": 4,
+      "max_mean_load": 1.02734375,
+      "ood_accuracy": 1.0,
+      "prefix_len": 8,
+      "strategy": "cosine_prototype",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.999336356567087,
+      "k": 4,
+      "max_mean_load": 1.0478515625,
+      "ood_accuracy": 0.979248046875,
+      "prefix_len": 8,
+      "strategy": "bias_balanced",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9992238327698891,
+      "k": 4,
+      "max_mean_load": 1.048828125,
+      "ood_accuracy": 0.9775390625,
+      "prefix_len": 8,
+      "strategy": "coarse_to_fine",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9980793772052187,
+      "k": 4,
+      "max_mean_load": 1.072265625,
+      "ood_accuracy": 0.98828125,
+      "prefix_len": 32,
+      "strategy": "vanilla_top1",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9972151923136217,
+      "k": 4,
+      "max_mean_load": 1.0869140625,
+      "ood_accuracy": 0.978759765625,
+      "prefix_len": 32,
+      "strategy": "entropy_regularized",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9981959106076117,
+      "k": 4,
+      "max_mean_load": 1.0927734375,
+      "ood_accuracy": 1.0,
+      "prefix_len": 32,
+      "strategy": "cosine_prototype",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9984862294471356,
+      "k": 4,
+      "max_mean_load": 1.0625,
+      "ood_accuracy": 0.986572265625,
+      "prefix_len": 32,
+      "strategy": "bias_balanced",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9980793772052187,
+      "k": 4,
+      "max_mean_load": 1.072265625,
+      "ood_accuracy": 0.98828125,
+      "prefix_len": 32,
+      "strategy": "coarse_to_fine",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9997576253709017,
+      "k": 4,
+      "max_mean_load": 1.0302734375,
+      "ood_accuracy": 0.997314453125,
+      "prefix_len": 128,
+      "strategy": "vanilla_top1",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9997491632080535,
+      "k": 4,
+      "max_mean_load": 1.0302734375,
+      "ood_accuracy": 0.995361328125,
+      "prefix_len": 128,
+      "strategy": "entropy_regularized",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9997787801844438,
+      "k": 4,
+      "max_mean_load": 1.0302734375,
+      "ood_accuracy": 1.0,
+      "prefix_len": 128,
+      "strategy": "cosine_prototype",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9997497779987037,
+      "k": 4,
+      "max_mean_load": 1.03125,
+      "ood_accuracy": 0.99755859375,
+      "prefix_len": 128,
+      "strategy": "bias_balanced",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9997576253709017,
+      "k": 4,
+      "max_mean_load": 1.0302734375,
+      "ood_accuracy": 0.997314453125,
+      "prefix_len": 128,
+      "strategy": "coarse_to_fine",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9991167735814671,
+      "k": 8,
+      "max_mean_load": 1.109375,
+      "ood_accuracy": 0.975830078125,
+      "prefix_len": 8,
+      "strategy": "vanilla_top1",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9984748848826143,
+      "k": 8,
+      "max_mean_load": 1.1484375,
+      "ood_accuracy": 0.96435546875,
+      "prefix_len": 8,
+      "strategy": "entropy_regularized",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9998968322230848,
+      "k": 8,
+      "max_mean_load": 1.0234375,
+      "ood_accuracy": 1.0,
+      "prefix_len": 8,
+      "strategy": "cosine_prototype",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9991888021463786,
+      "k": 8,
+      "max_mean_load": 1.103515625,
+      "ood_accuracy": 0.976806640625,
+      "prefix_len": 8,
+      "strategy": "bias_balanced",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9991167735814671,
+      "k": 8,
+      "max_mean_load": 1.109375,
+      "ood_accuracy": 0.975830078125,
+      "prefix_len": 8,
+      "strategy": "coarse_to_fine",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9437323619901165,
+      "k": 8,
+      "max_mean_load": 1.97265625,
+      "ood_accuracy": 0.84521484375,
+      "prefix_len": 32,
+      "strategy": "vanilla_top1",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9448460343422822,
+      "k": 8,
+      "max_mean_load": 1.984375,
+      "ood_accuracy": 0.836181640625,
+      "prefix_len": 32,
+      "strategy": "entropy_regularized",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.99661831667453,
+      "k": 8,
+      "max_mean_load": 1.125,
+      "ood_accuracy": 1.0,
+      "prefix_len": 32,
+      "strategy": "cosine_prototype",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9617775938065486,
+      "k": 8,
+      "max_mean_load": 1.783203125,
+      "ood_accuracy": 0.876220703125,
+      "prefix_len": 32,
+      "strategy": "bias_balanced",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9437323619901165,
+      "k": 8,
+      "max_mean_load": 1.97265625,
+      "ood_accuracy": 0.84521484375,
+      "prefix_len": 32,
+      "strategy": "coarse_to_fine",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9997975961803839,
+      "k": 8,
+      "max_mean_load": 1.041015625,
+      "ood_accuracy": 0.990478515625,
+      "prefix_len": 128,
+      "strategy": "vanilla_top1",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9996893023535909,
+      "k": 8,
+      "max_mean_load": 1.046875,
+      "ood_accuracy": 0.9814453125,
+      "prefix_len": 128,
+      "strategy": "entropy_regularized",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9998226180409723,
+      "k": 8,
+      "max_mean_load": 1.03515625,
+      "ood_accuracy": 1.0,
+      "prefix_len": 128,
+      "strategy": "cosine_prototype",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9998129824841735,
+      "k": 8,
+      "max_mean_load": 1.0390625,
+      "ood_accuracy": 0.9912109375,
+      "prefix_len": 128,
+      "strategy": "bias_balanced",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9997975961803839,
+      "k": 8,
+      "max_mean_load": 1.041015625,
+      "ood_accuracy": 0.990478515625,
+      "prefix_len": 128,
+      "strategy": "coarse_to_fine",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.965176310874588,
+      "k": 16,
+      "max_mean_load": 2.1875,
+      "ood_accuracy": 0.88232421875,
+      "prefix_len": 8,
+      "strategy": "vanilla_top1",
+      "verdict": "KILL"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9637642881102869,
+      "k": 16,
+      "max_mean_load": 2.23046875,
+      "ood_accuracy": 0.868408203125,
+      "prefix_len": 8,
+      "strategy": "entropy_regularized",
+      "verdict": "KILL"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9958879974584912,
+      "k": 16,
+      "max_mean_load": 1.359375,
+      "ood_accuracy": 1.0,
+      "prefix_len": 8,
+      "strategy": "cosine_prototype",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9732703723540925,
+      "k": 16,
+      "max_mean_load": 2.0078125,
+      "ood_accuracy": 0.899658203125,
+      "prefix_len": 8,
+      "strategy": "bias_balanced",
+      "verdict": "KILL"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.965176310874588,
+      "k": 16,
+      "max_mean_load": 2.1875,
+      "ood_accuracy": 0.88232421875,
+      "prefix_len": 8,
+      "strategy": "coarse_to_fine",
+      "verdict": "KILL"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9883604822517811,
+      "k": 16,
+      "max_mean_load": 1.390625,
+      "ood_accuracy": 0.92626953125,
+      "prefix_len": 32,
+      "strategy": "vanilla_top1",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9868757976683699,
+      "k": 16,
+      "max_mean_load": 1.43359375,
+      "ood_accuracy": 0.905029296875,
+      "prefix_len": 32,
+      "strategy": "entropy_regularized",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9982609421835096,
+      "k": 16,
+      "max_mean_load": 1.12890625,
+      "ood_accuracy": 1.0,
+      "prefix_len": 32,
+      "strategy": "cosine_prototype",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9901450688712093,
+      "k": 16,
+      "max_mean_load": 1.37109375,
+      "ood_accuracy": 0.93212890625,
+      "prefix_len": 32,
+      "strategy": "bias_balanced",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9883604822517811,
+      "k": 16,
+      "max_mean_load": 1.390625,
+      "ood_accuracy": 0.92626953125,
+      "prefix_len": 32,
+      "strategy": "coarse_to_fine",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.986017465188208,
+      "k": 16,
+      "max_mean_load": 1.4765625,
+      "ood_accuracy": 0.925048828125,
+      "prefix_len": 128,
+      "strategy": "vanilla_top1",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9849292996403372,
+      "k": 16,
+      "max_mean_load": 1.48046875,
+      "ood_accuracy": 0.910888671875,
+      "prefix_len": 128,
+      "strategy": "entropy_regularized",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.998816255470154,
+      "k": 16,
+      "max_mean_load": 1.1484375,
+      "ood_accuracy": 1.0,
+      "prefix_len": 128,
+      "strategy": "cosine_prototype",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9881085522029863,
+      "k": 16,
+      "max_mean_load": 1.4375,
+      "ood_accuracy": 0.9306640625,
+      "prefix_len": 128,
+      "strategy": "bias_balanced",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.986017465188208,
+      "k": 16,
+      "max_mean_load": 1.4765625,
+      "ood_accuracy": 0.925048828125,
+      "prefix_len": 128,
+      "strategy": "coarse_to_fine",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 2,
+      "entropy": 0.9601442927922514,
+      "k": 32,
+      "max_mean_load": 2.71875,
+      "ood_accuracy": 0.845703125,
+      "prefix_len": 8,
+      "strategy": "vanilla_top1",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 2,
+      "entropy": 0.9594209306608688,
+      "k": 32,
+      "max_mean_load": 2.6640625,
+      "ood_accuracy": 0.8271484375,
+      "prefix_len": 8,
+      "strategy": "entropy_regularized",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9969700969865115,
+      "k": 32,
+      "max_mean_load": 1.40625,
+      "ood_accuracy": 1.0,
+      "prefix_len": 8,
+      "strategy": "cosine_prototype",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 2,
+      "entropy": 0.9637471063970043,
+      "k": 32,
+      "max_mean_load": 2.5859375,
+      "ood_accuracy": 0.854736328125,
+      "prefix_len": 8,
+      "strategy": "bias_balanced",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 2,
+      "entropy": 0.9601442927922514,
+      "k": 32,
+      "max_mean_load": 2.71875,
+      "ood_accuracy": 0.845703125,
+      "prefix_len": 8,
+      "strategy": "coarse_to_fine",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 3,
+      "entropy": 0.9667642840856058,
+      "k": 32,
+      "max_mean_load": 1.6328125,
+      "ood_accuracy": 0.879150390625,
+      "prefix_len": 32,
+      "strategy": "vanilla_top1",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 3,
+      "entropy": 0.9659572822871503,
+      "k": 32,
+      "max_mean_load": 1.6875,
+      "ood_accuracy": 0.865966796875,
+      "prefix_len": 32,
+      "strategy": "entropy_regularized",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9959103238559267,
+      "k": 32,
+      "max_mean_load": 1.21875,
+      "ood_accuracy": 1.0,
+      "prefix_len": 32,
+      "strategy": "cosine_prototype",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 3,
+      "entropy": 0.9685089172757424,
+      "k": 32,
+      "max_mean_load": 1.6171875,
+      "ood_accuracy": 0.8828125,
+      "prefix_len": 32,
+      "strategy": "bias_balanced",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 3,
+      "entropy": 0.9667642840856058,
+      "k": 32,
+      "max_mean_load": 1.6328125,
+      "ood_accuracy": 0.879150390625,
+      "prefix_len": 32,
+      "strategy": "coarse_to_fine",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 1,
+      "entropy": 0.9899407900972818,
+      "k": 32,
+      "max_mean_load": 1.3125,
+      "ood_accuracy": 0.943603515625,
+      "prefix_len": 128,
+      "strategy": "vanilla_top1",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 1,
+      "entropy": 0.9889254550349027,
+      "k": 32,
+      "max_mean_load": 1.34375,
+      "ood_accuracy": 0.927734375,
+      "prefix_len": 128,
+      "strategy": "entropy_regularized",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 0,
+      "entropy": 0.9978368099832068,
+      "k": 32,
+      "max_mean_load": 1.2578125,
+      "ood_accuracy": 1.0,
+      "prefix_len": 128,
+      "strategy": "cosine_prototype",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 1,
+      "entropy": 0.9905956424493063,
+      "k": 32,
+      "max_mean_load": 1.296875,
+      "ood_accuracy": 0.944580078125,
+      "prefix_len": 128,
+      "strategy": "bias_balanced",
+      "verdict": "KEEP"
+    },
+    {
+      "dead_experts": 1,
+      "entropy": 0.9899407900972818,
+      "k": 32,
+      "max_mean_load": 1.3125,
+      "ood_accuracy": 0.943603515625,
+      "prefix_len": 128,
+      "strategy": "coarse_to_fine",
+      "verdict": "KEEP"
+    }
+  ],
+  "seed": 46046,
+  "threshold": {
+    "at_k16": "dead_experts == 0 and max_mean_load <= 1.8"
+  }
+}

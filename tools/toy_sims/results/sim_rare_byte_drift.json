@@ -1,0 +1,48 @@
+{
+  "base": {
+    "common_ce": 1.0490021678544013,
+    "overall_ce": 1.0489645542977188,
+    "rare_ce": 1.0313708131594812
+  },
+  "rare_byte_ids": [
+    9,
+    13,
+    27,
+    29
+  ],
+  "rows": [
+    {
+      "common_ce": 1.1356928758201497,
+      "common_ce_penalty_vs_base": 0.0866907079657484,
+      "overall_retention_ce_delta_vs_base": 0.0880206281061997,
+      "rare_ce_delta_vs_base": 0.7100907738022433,
+      "strategy": "unconstrained_baseline",
+      "verdict": "KILL"
+    },
+    {
+      "common_ce": 1.1645685921662308,
+      "common_ce_penalty_vs_base": 0.11556642431182951,
+      "overall_retention_ce_delta_vs_base": 0.11584158008427292,
+      "rare_ce_delta_vs_base": 0.24454569264469983,
+      "strategy": "inverse_frequency_weighting",
+      "verdict": "KEEP"
+    },
+    {
+      "common_ce": 1.1891875667812282,
+      "common_ce_penalty_vs_base": 0.1401853989268269,
+      "overall_retention_ce_delta_vs_base": 0.13995100611082756,
+      "rare_ce_delta_vs_base": 0.030313766427264133,
+      "strategy": "posthoc_bias_calibration",
+      "verdict": "KEEP"
+    },
+    {
+      "common_ce": 1.049662044385787,
+      "common_ce_penalty_vs_base": 0.0006598765313856614,
+      "overall_retention_ce_delta_vs_base": 0.0008763977793992961,
+      "rare_ce_delta_vs_base": 0.10215421153782422,
+      "strategy": "frozen_base_kl_anchor",
+      "verdict": "KEEP"
+    }
+  ],
+  "seed": 46047
+}
