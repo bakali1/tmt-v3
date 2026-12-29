@@ -1,10 +1,12 @@
 {
   "schema_version": 2,
-  "updated_utc": "2026-12-29T16:27:58Z",
+  "updated_utc": "2026-12-29T17:12:23Z",
   "global_limits": {
     "max_depth2_total": 15,
     "max_helium_low": 6,
     "max_luna_mac_m4": 3,
+    "max_luna_global": 5,
+    "max_astra_archlinux": 3,
     "max_draft_prs": 10,
     "max_new_issues": 20
   },
@@ -38,10 +40,170 @@
   "cuda_locks": {
     "rima_mx150": "/tmp/rima_mx150.lock"
   },
-  "active_workers": {},
-  "file_locks": {},
+  "active_workers": {
+    "s3-mac-exec-luna": {
+      "host": "mac_m4",
+      "domain": "S3",
+      "model": "codex/gpt-6-luna",
+      "heavy": true,
+      "helium_low": false,
+      "luna": true,
+      "files": [
+        "docs/fuzz_mutation_report_2026-12-29.md",
+        "tests/test_mutation_hardening.py"
+      ],
+      "acquired_utc": "2026-12-29T16:44:07Z"
+    },
+    "s5-04a-e49": {
+      "host": "mac_m4",
+      "domain": "S5",
+      "model": "codex/gpt-6-luna",
+      "heavy": true,
+      "helium_low": false,
+      "luna": true,
+      "files": [
+        "docs/figures/fig3_e49_byte_clique.png",
+        "docs/figures/figure_manifest.json",
+        "tools/render_swarm_figures.py"
+      ],
+      "acquired_utc": "2026-12-29T17:07:48Z"
+    },
+    "s4-01-finalize": {
+      "host": "agroaudit",
+      "domain": "S4",
+      "model": "opencode/flint-v1.1-free",
+      "heavy": false,
+      "helium_low": false,
+      "luna": false,
+      "files": [
+        "docs/research/README.md",
+        "docs/research/verified_papers.json",
+        "docs/research/verified_papers.ndjson",
+        "tools/scout_papers.py"
+      ],
+      "acquired_utc": "2026-12-29T17:08:07Z"
+    },
+    "s1-d2-s105a-exec-luna": {
+      "host": "mac_m4",
+      "domain": "S1",
+      "model": "codex/gpt-6-luna",
+      "heavy": true,
+      "helium_low": false,
+      "luna": true,
+      "files": [
+        "docs/benchmarks/pr44_47_cpu_parity_2026-12-29.json",
+        "docs/benchmarks/pr44_47_cpu_parity_2026-12-29.md"
+      ],
+      "acquired_utc": "2026-12-29T17:11:12Z"
+    }
+  },
+  "file_locks": {
+    "docs/fuzz_mutation_report_2026-12-29.md": "s3-mac-exec-luna",
+    "tests/test_mutation_hardening.py": "s3-mac-exec-luna",
+    "docs/figures/fig3_e49_byte_clique.png": "s5-04a-e49",
+    "docs/figures/figure_manifest.json": "s5-04a-e49",
+    "tools/render_swarm_figures.py": "s5-04a-e49",
+    "docs/research/README.md": "s4-01-finalize",
+    "docs/research/verified_papers.json": "s4-01-finalize",
+    "docs/research/verified_papers.ndjson": "s4-01-finalize",
+    "tools/scout_papers.py": "s4-01-finalize",
+    "docs/benchmarks/pr44_47_cpu_parity_2026-12-29.json": "s1-d2-s105a-exec-luna",
+    "docs/benchmarks/pr44_47_cpu_parity_2026-12-29.md": "s1-d2-s105a-exec-luna"
+  },
   "budgets": {
-    "draft_prs_reserved": [],
-    "issues_reserved": []
+    "draft_prs_reserved": [
+      {
+        "worker": "s2-03a-moe-guards",
+        "title": "fix(moe,router,package): resolve #37, #38, #39, #40 safety guards",
+        "ts": "2026-12-29T16:32:48Z"
+      },
+      {
+        "worker": "s2-03b-fixes",
+        "title": "fix(moe,eval,config,tools): resolve #58, #60, #49, #51, #52, #56, #29 guards",
+        "ts": "2026-12-29T16:44:17Z"
+      },
+      {
+        "worker": "s1-d2-s103-pr",
+        "title": "[NEEDS rima MX150 SMOKE] fix(core): guard remaining Triton FP32 fast paths for _forward_hooks (#36)",
+        "ts": "2026-12-29T16:58:46Z"
+      },
+      {
+        "worker": "s1-d2-s104-pr",
+        "title": "feat(moe): opt-in Phase 5 resumable manifest, AdamW moment parity, and K=8 r=12 preflight",
+        "ts": "2026-12-29T16:58:47Z"
+      },
+      {
+        "worker": "s2-04-eval-bench",
+        "title": "fix(eval,tracer,bench): resolve #48, #50, #53 and bench protect/restore guard",
+        "ts": "2026-12-29T16:59:27Z"
+      },
+      {
+        "worker": "s2-05-phase4b-integrity",
+        "title": "fix(phase4b): resolve #59, #54, #55 and remove unused --force-hashing",
+        "ts": "2026-12-29T16:59:27Z"
+      }
+    ],
+    "issues_reserved": [
+      {
+        "worker": "s2-02-issues",
+        "title": "[P1/Eval] ce_ruler._overlap_guard misses partial overlap between held-out slices and training bytes",
+        "ts": "2026-12-29T16:43:36Z"
+      },
+      {
+        "worker": "s2-02-issues",
+        "title": "[P1/Eval] cl_ruler.no_regression_verdict accepts non-finite NaN/Inf inputs (PASS on inf)",
+        "ts": "2026-12-29T16:43:38Z"
+      },
+      {
+        "worker": "s2-02-issues",
+        "title": "[P2/Eval] cl_ruler.make_fitted_cell passes full len(Y) to _se_per_byte instead of test-row count",
+        "ts": "2026-12-29T16:43:40Z"
+      },
+      {
+        "worker": "s2-02-issues",
+        "title": "[P2/Config] config._as_number accepts non-finite NaN/Inf values in Config.from_dict",
+        "ts": "2026-12-29T16:43:42Z"
+      },
+      {
+        "worker": "s2-02-issues",
+        "title": "[P2/Eval] tracer.fit_context_to_window omits prefix-to-tail newline from budget (1-byte overflow)",
+        "ts": "2026-12-29T16:43:44Z"
+      },
+      {
+        "worker": "s2-02-issues",
+        "title": "[P2/Eval] tracer.py no_store control prompt omits fact_id prefix used in trained/eval tail",
+        "ts": "2026-12-29T16:43:46Z"
+      },
+      {
+        "worker": "s2-02-issues",
+        "title": "[P2/Integrity] run_phase4b_moe custom --base-checkpoint bypasses SHA verification",
+        "ts": "2026-12-29T16:43:48Z"
+      },
+      {
+        "worker": "s2-02-issues",
+        "title": "[P2/Reporting] run_phase4b_moe source_counts includes overflow-skipped steps",
+        "ts": "2026-12-29T16:43:51Z"
+      },
+      {
+        "worker": "s2-02-issues",
+        "title": "[P2/Security] check_secrets.sh skips missing tracked files and fails on macOS Bash 3.2 (${f,,})",
+        "ts": "2026-12-29T16:43:53Z"
+      },
+      {
+        "worker": "s2-02-issues",
+        "title": "[P0/MoE] Missing try/finally around protect_unselected/restore_unselected can corrupt unselected experts",
+        "ts": "2026-12-29T16:44:02Z"
+      },
+      {
+        "worker": "s2-02-issues",
+        "title": "[P1/Eval] run_phase4b_moe eval-only loads lexicographically-latest *.npz without arm/seed/config check",
+        "ts": "2026-12-29T16:44:04Z"
+      },
+      {
+        "worker": "s2-02-issues",
+        "title": "[P2/MoE] run_phase35_upcycle set_routed_keep(0.0) not restored in try/finally on exception",
+        "ts": "2026-12-29T16:44:06Z"
+      }
+    ]
   }
 }

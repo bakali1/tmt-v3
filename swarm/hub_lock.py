@@ -65,6 +65,8 @@ def _default_locks() -> dict:
             "max_depth2_total": 15,
             "max_helium_low": 6,
             "max_luna_mac_m4": 3,
+            "max_luna_global": 5,
+            "max_astra_archlinux": 3,
             "max_draft_prs": 10,
             "max_new_issues": 20,
         },
@@ -113,11 +115,11 @@ def cmd_acquire(args: argparse.Namespace) -> int:
 
         model_low = args.model.lower()
         is_luna = "gpt-6-luna" in model_low
+        is_astra = "gpt-6.3-astra" in model_low
         banned_substrings = (
             "claude-opus",
             "unorouter/",
             "iceman-free",
-            "gpt-6.3-astra",
             "gpt-6.2-sol",
             "gpt-6.1-terra",
         )
@@ -126,14 +128,27 @@ def cmd_acquire(args: argparse.Namespace) -> int:
             return 5
 
         gl = locks["global_limits"]
-        if is_luna:
-            if args.host != "mac_m4":
-                print("DENIED: gpt-6-luna is allowed on mac_m4 only", file=sys.stderr)
+        if is_astra:
+            if args.host != "archlinux":
+                print("DENIED: gpt-6.3-astra is allowed on archlinux only", file=sys.stderr)
                 return 5
-            cur_luna = sum(1 for w in workers.values() if w.get("luna") or "gpt-6-luna" in w.get("model", "").lower())
-            luna_cap = gl.get("max_luna_mac_m4", 3)
-            if cur_luna >= luna_cap:
-                print(f"DENIED: mac_m4 luna cap reached ({cur_luna}/{luna_cap})", file=sys.stderr)
+            cur_astra = sum(1 for w in workers.values() if w.get("astra") or "gpt-6.3-astra" in w.get("model", "").lower())
+            astra_cap = gl.get("max_astra_archlinux", 3)
+            if cur_astra >= astra_cap:
+                print(f"DENIED: archlinux astra cap reached ({cur_astra}/{astra_cap})", file=sys.stderr)
+                return 3
+
+        if is_luna:
+            if args.host == "mac_m4":
+                cur_luna_mac = sum(1 for w in workers.values() if w["host"] == "mac_m4" and (w.get("luna") or "gpt-6-luna" in w.get("model", "").lower()))
+                luna_mac_cap = gl.get("max_luna_mac_m4", 3)
+                if cur_luna_mac >= luna_mac_cap:
+                    print(f"DENIED: mac_m4 luna cap reached ({cur_luna_mac}/{luna_mac_cap})", file=sys.stderr)
+                    return 3
+            cur_luna_global = sum(1 for w in workers.values() if w.get("luna") or "gpt-6-luna" in w.get("model", "").lower())
+            luna_global_cap = gl.get("max_luna_global", 5)
+            if cur_luna_global >= luna_global_cap:
+                print(f"DENIED: global luna cap reached ({cur_luna_global}/{luna_global_cap})", file=sys.stderr)
                 return 3
 
         if len(workers) >= gl["max_depth2_total"]:
@@ -180,6 +195,7 @@ def cmd_acquire(args: argparse.Namespace) -> int:
             "heavy": bool(args.heavy),
             "helium_low": bool(args.helium_low),
             "luna": is_luna,
+            "astra": is_astra,
             "files": files,
             "acquired_utc": _utc_now(),
         }
@@ -318,7 +334,9 @@ def cmd_status(_args: argparse.Namespace) -> int:
         by_host = {h: 0 for h in locks["hosts"]}
         heavy_by_host = {h: 0 for h in locks["hosts"]}
         hl = 0
-        luna = 0
+        luna_mac = 0
+        luna_global = 0
+        astra = 0
         for w in workers.values():
             by_host[w["host"]] = by_host.get(w["host"], 0) + 1
             if w.get("heavy"):
@@ -326,13 +344,19 @@ def cmd_status(_args: argparse.Namespace) -> int:
             if w.get("helium_low"):
                 hl += 1
             if w.get("luna") or "gpt-6-luna" in w.get("model", "").lower():
-                luna += 1
+                luna_global += 1
+                if w["host"] == "mac_m4":
+                    luna_mac += 1
+            if w.get("astra") or "gpt-6.3-astra" in w.get("model", "").lower():
+                astra += 1
         summary = {
             "updated_utc": locks["updated_utc"],
             "total_active": len(workers),
             "total_cap": locks["global_limits"]["max_depth2_total"],
             "helium_low": f"{hl}/{locks['global_limits']['max_helium_low']}",
-            "luna_mac_m4": f"{luna}/{locks['global_limits'].get('max_luna_mac_m4', 3)}",
+            "luna_mac_m4": f"{luna_mac}/{locks['global_limits'].get('max_luna_mac_m4', 3)}",
+            "luna_global": f"{luna_global}/{locks['global_limits'].get('max_luna_global', 5)}",
+            "astra_archlinux": f"{astra}/{locks['global_limits'].get('max_astra_archlinux', 3)}",
             "draft_prs_reserved": f"{len(locks.get('budgets', {}).get('draft_prs_reserved', []))}/{locks['global_limits']['max_draft_prs']}",
             "issues_reserved": f"{len(locks.get('budgets', {}).get('issues_reserved', []))}/{locks['global_limits']['max_new_issues']}",
             "hosts": {
