@@ -109,21 +109,21 @@
     {
       "path": "docs/figures/fig1_bpb_curves.png",
       "dimensions_px": [
-        3598,
-        1934
+        3189,
+        2070
       ],
-      "size_bytes": 575471,
-      "sha256": "bd338797ee062e26e6af81152072815a08e79b7386bbbb5efa29d3aa0c93e3eb",
+      "size_bytes": 570473,
+      "sha256": "13bf01c6cd41eedc6a5d1620576573532c3aa3e19713d38a64b19f5772a79a41",
       "status": "VERIFIED_FULL"
     },
     {
       "path": "docs/figures/fig2_routing_accuracy.png",
       "dimensions_px": [
         3139,
-        1883
+        1820
       ],
-      "size_bytes": 264797,
-      "sha256": "0f438d172ce3d9d157dc1b60c902c4f6774620558c2dd941a5c8ed93b0924e40",
+      "size_bytes": 385110,
+      "sha256": "811392679c22a58f5a281b7812e54da9fa8ba34225d3a3110bf0228577baa129",
       "status": "VERIFIED_PARTIAL"
     },
     {

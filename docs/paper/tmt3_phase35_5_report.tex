@@ -41,18 +41,18 @@ Reserve & \vnum{CL_rsv_s0.json}{eval.after_T3.T1_eval.bpb}{1.2599} & \vnum{CL_rs
 Arm 4 & \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.T1_eval.bpb}{1.2151} & \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.T2_eval.bpb}{1.4306} & \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.T3_eval.bpb}{1.4837} & \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.fw_retain_eval.bpb}{1.3850} & \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.synth_fact_eval.bpb}{5.7696} \\\bottomrule
 \end{tabular}\end{table}
 
-\begin{figure}[t]\centering\includegraphics[width=.82\linewidth]{../figures/fig1_bpb_curves.png}\caption{Bits-per-byte curves. Figure source is verified for the available archived runs.}\end{figure}
-\begin{figure}[t]\centering\includegraphics[width=.76\linewidth]{../figures/fig2_routing_accuracy.png}\caption{Final unpinned routing counts. Per-prefix accuracy over prefix lengths 64--1024 was not archived.}\end{figure}
+\begin{figure}[htbp]\centering\includegraphics[width=.88\linewidth]{../figures/fig1_bpb_curves.png}\caption{Bits-per-byte curves (source: \texttt{fig1\_bpb\_curves.png}). Figure source is verified for the available archived runs.}\end{figure}
+\begin{figure}[htbp]\centering\includegraphics[width=.84\linewidth]{../figures/fig2_routing_accuracy.png}\caption{Final unpinned routing counts (source: \texttt{fig2\_routing\_accuracy.png}). Per-prefix accuracy over prefix lengths 64--1024 was not archived.}\end{figure}
 
 \subsection{Replay reservation and heterogeneous capacity}
 P5-O1's forward-order reserved arm (s0) took \vnum{CL_rsv_s0.json}{elapsed_seconds}{2913.6275} s; s2 took \vnum{CL_rsv_s2.json}{elapsed_seconds}{3021.7734} s. Both have BWT \vnum{CL_rsv_s0.json}{derived.BWT}{0.0000} and \vnum{CL_rsv_s2.json}{derived.BWT}{0.0000} under the majority policy and zero final synth/fw replay skips, with the replay slot remaining available. T1 after T3 is \vnum{CL_rsv_s0.json}{eval.after_T3.T1_eval.bpb}{1.2599} $\pm$ \vnum{CL_rsv_s0.json}{eval.after_T3.T1_eval.se_bpb}{0.0681} in s0 and \vnum{CL_rsv_s2.json}{eval.after_T3.T1_eval.bpb}{1.2534} $\pm$ \vnum{CL_rsv_s2.json}{eval.after_T3.T1_eval.se_bpb}{0.0660} in s2. P5-O1 s0's T2, T3, \texttt{FW\_RET}, \texttt{SYNTH} and probe bpb (with standard errors) are, respectively, \vnum{CL_rsv_s0.json}{eval.after_T3.T2_eval.bpb}{1.4306} $\pm$ \vnum{CL_rsv_s0.json}{eval.after_T3.T2_eval.se_bpb}{0.0481}, \vnum{CL_rsv_s0.json}{eval.after_T3.T3_eval.bpb}{1.4837} $\pm$ \vnum{CL_rsv_s0.json}{eval.after_T3.T3_eval.se_bpb}{0.0547}, \vnum{CL_rsv_s0.json}{eval.after_T3.fw_retain_eval.bpb}{1.3850} $\pm$ \vnum{CL_rsv_s0.json}{eval.after_T3.fw_retain_eval.se_bpb}{0.0238}, \vnum{CL_rsv_s0.json}{eval.after_T3.synth_fact_eval.bpb}{5.7695} $\pm$ \vnum{CL_rsv_s0.json}{eval.after_T3.synth_fact_eval.se_bpb}{0.0641}, and \vnum{CL_rsv_s0.json}{eval.after_T3.probes_eval.bpb}{1.3346} $\pm$ \vnum{CL_rsv_s0.json}{eval.after_T3.probes_eval.se_bpb}{0.0127}.
 
 Arm 4 took \vnum{CL_rsv_het_r32_s0.json}{elapsed_seconds}{2622.1220} s. Its T1 result is \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.T1_eval.bpb}{1.2151} $\pm$ \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.T1_eval.se_bpb}{0.0696}. The paired P5-O1 s0 baseline has the same routing and all other adapters at rank 16, but this arm has only one seed; no claim of statistically established improvement is made. Arm 4 uses a single rank-32 slot (T1) and rank-16 slots for the remaining three assignments, as declared in its run configuration.
 
-\begin{figure}[t]\centering\includegraphics[width=.68\linewidth]{../figures/fig4_lora_dw_cosine.png}\caption{Cosine similarity of corresponding LoRA $\Delta W$ matrices. Only matching arrays/shapes enter each comparison; values are descriptive.}\end{figure}
-\begin{figure}[t]\centering\includegraphics[width=.78\linewidth]{../figures/fig5_runtime_and_opt_speedup.png}\caption{Elapsed runtime and optimizer timing. Earlier run JSONs do not allocate all elapsed time to named phases.}\end{figure}
+\begin{figure}[htbp]\centering\includegraphics[width=.62\linewidth]{../figures/fig4_lora_dw_cosine.png}\caption{Cosine similarity of corresponding LoRA $\Delta W$ matrices (source: \texttt{fig4\_lora\_dw\_cosine.png}). Only matching arrays/shapes enter each comparison; values are descriptive.}\end{figure}
+\begin{figure}[htbp]\centering\includegraphics[width=.68\linewidth]{../figures/fig5_runtime_and_opt_speedup.png}\caption{Elapsed runtime and optimizer timing (source: \texttt{fig5\_runtime\_and\_opt\_speedup.png}). Earlier run JSONs do not allocate all elapsed time to named phases.}\end{figure}
 
-\paragraph{E49 evidence.} Figure 3 is explicitly unavailable: the inspected inventory contains no E49 byte-embedding tensor or matching JSON artifact. We therefore make no byte-clique result claim and do not include an E49 image as evidence.
+\paragraph{E49 evidence.} Figure 3 is explicitly unavailable (source inventory: \texttt{fig3\_e49\_byte\_clique.png}): the inspected inventory contains no E49 byte-embedding tensor or matching JSON artifact. We therefore make no byte-clique result claim and do not include an E49 image as evidence.
 
 \section{Mechanistic findings}
 \paragraph{Routing purity and prose-to-s3 effect.} In ADR-0006, causal-prefix routing purity was 100\% on the reported final task and probe sets. However, all 9/9 prose probe slices (six ordinary probes and three shifted probes) route to the T3 slot (slot 3), rather than the reserved forward-replay slot (slot 1). This routing assignment explains the observed probe gap: under the diagnostic that forces slot 1, frozen CL and joint-4x nearly coincide. It is a routing interpretation supported by archived counts, not evidence that the router understands prose semantics generally.
@@ -64,7 +64,14 @@ Arm 4 took \vnum{CL_rsv_het_r32_s0.json}{elapsed_seconds}{2622.1220} s. Its T1 r
 \section{Limitations and missing evidence}
 The evaluation is small: three fixed slices of 20,000 bytes per CE set, with shared slices across arms. The resulting standard errors and pooled comparisons are not a broad population estimate. There is no prefix-length sweep from 64 to 1024 in the archived data, so Figure 2 reports final unpinned counts only. The E49 byte-embedding artifact is missing, as described above. Older run JSONs do not allocate elapsed time into complete phase totals. CPU benchmark deltas \#44--\#47 are pending S1. Finally, Arm 4 has n=1, so its T1 difference is exploratory. No missing evidence is reconstructed.
 
+For reproducibility, the figure manifest records the source paths and SHA-256 digest for each JSON, adapter bundle, and rendered figure used here. The accompanying verifier checks the report's numeric macros and matching-slot LoRA cosine values against those archived inputs; it does not validate interpretations or replace the limits of the fixed evaluation slices.
+
 \section{Verified references}
-The scope is primarily an artifact audit and does not require external literature claims. No external paper is cited; accordingly, the count of verified external citations used is zero and there are no pending S4 citations.
+These verified papers provide context for the adapter, consolidation, and routing topics; they are not evidence for the measurements in this report.
+\begin{itemize}
+\item Shishir Muralidhara et al. (2025), ``CLoRA: Parameter-Efficient Continual Learning with Low-Rank Adaptation,'' arXiv:2507.19887.
+\item Geng Liu et al. (2025), ``Semi-parametric Memory Consolidation: Towards Brain-like Deep Continual Learning,'' arXiv:2504.14727.
+\item Junfeng Ran et al. (2025), ``Router Upcycling: Leveraging Mixture-of-Routers in Mixture-of-Experts Upcycling,'' arXiv:2509.00679.
+\end{itemize}
 
 \end{document}

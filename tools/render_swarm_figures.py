@@ -79,7 +79,7 @@ def save(fig, path):
 
 
 def make_fig1(records, out):
-    fig, axs = plt.subplots(2, 3, figsize=(13.2, 7.7), sharex=True)
+    fig, axs = plt.subplots(2, 3, figsize=(13.2, 8.2), sharex=True)
     for ax, (title, key) in zip(axs.flat, EVALS):
         for (name, d), color in zip(records.items(), COLORS):
             vals = [metric(d, s, key) for s in STAGES]
@@ -91,6 +91,12 @@ def make_fig1(records, out):
             es = [v[1] if v else np.nan for v in vals]
             if np.isfinite(ys).any():
                 ax.errorbar(xs, ys, yerr=es, marker="o", ms=3, lw=1.1, capsize=2, color=color, label=name)
+        bounds = [(v[0] - v[1], v[0] + v[1]) for d in records.values()
+                  for stage in STAGES if (v := metric(d, stage, key)) is not None]
+        if bounds:
+            low, high = min(x[0] for x in bounds), max(x[1] for x in bounds)
+            pad = max((high - low) * .08, .025)
+            ax.set_ylim(low - pad, high + pad)
         ax.set_title(title)
         ax.set_xticks(range(4), ["T0", "after T1", "after T2", "after T3"], rotation=20, ha="right")
         ax.grid(axis="y", alpha=.22)
@@ -98,13 +104,13 @@ def make_fig1(records, out):
     fig.suptitle("Per-stage byte-per-byte evaluation", y=1.02)
     fig.text(.5, .985, "Sources: verified HF run JSONs; absent measurements are left blank", ha="center", fontsize=9)
     handles, labels = axs.flat[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="center left", bbox_to_anchor=(1.005, .52), frameon=False)
-    fig.tight_layout(rect=[0, 0, .83, .96])
+    fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(.5, .005), ncol=3,
+               frameon=False, fontsize=8)
+    fig.tight_layout(rect=[0, .09, 1, .96])
     save(fig, out / "fig1_bpb_curves.png")
 
 
 def make_fig2(records, out):
-    eval_keys = [k for _, k in EVALS]
     fig, axs = plt.subplots(2, 3, figsize=(13, 7.5))
     arm_names = list(records)
     for ax, (title, key) in zip(axs.flat, EVALS):
@@ -112,29 +118,34 @@ def make_fig2(records, out):
         labels = np.full((len(arm_names), 4), "", dtype=object)
         for ri, name in enumerate(arm_names):
             e = records[name].get("eval", {}).get("after_T3", {}).get("unpinned_per_query", {}).get(key)
-            if isinstance(e, dict) and isinstance(e.get("counts"), list):
-                counts = np.asarray(e["counts"], dtype=float)
-                if counts.sum() > 0:
-                    mat[ri, :min(4, len(counts))] = counts[:4] / counts.sum()
-                    labels[ri, :min(4, len(counts))] = [str(int(x)) for x in counts[:4]]
-            elif isinstance(e, dict) and isinstance(e.get("slot_counts"), dict):
-                counts = np.asarray([e["slot_counts"].get(str(i), e["slot_counts"].get(i, 0)) for i in range(4)], dtype=float)
-                if counts.sum() > 0:
+            if isinstance(e, dict) and isinstance(e.get("slot_counts"), list):
+                counts = np.asarray(e["slot_counts"], dtype=float)
+                if counts.shape == (4,) and np.isfinite(counts).all() and counts.sum() > 0:
                     mat[ri] = counts / counts.sum()
                     labels[ri] = [str(int(x)) for x in counts]
+        plotted = int(np.isfinite(mat).sum())
+        available_arms = int(np.isfinite(mat).all(axis=1).sum())
+        if plotted == 0:
+            raise RuntimeError(f"fig2 {title}: no routing cells plotted from verified slot_counts")
+        print(f"fig2 {title}: {plotted} populated slot cells ({available_arms}/{len(arm_names)} arm rows)")
         ax.imshow(np.ma.masked_invalid(mat), vmin=0, vmax=1, cmap="Blues", aspect="auto")
         ax.set_title(title)
         ax.set_xticks(range(4), ["slot 0", "slot 1", "slot 2", "slot 3"])
         ax.set_yticks(range(len(arm_names)), arm_names, fontsize=7)
         for i in range(len(arm_names)):
+            if not np.isfinite(mat[i]).any():
+                from matplotlib.patches import Rectangle
+                ax.add_patch(Rectangle((-.5, i - .5), 4, 1, facecolor="#f4f4f4", edgecolor="#aaaaaa",
+                                       hatch="///", linewidth=.6, zorder=2))
+                ax.text(1.5, i, "n/a", ha="center", va="center", fontsize=8, color="#666666", zorder=3)
             for j in range(4):
                 if np.isfinite(mat[i, j]):
                     ax.text(j, i, labels[i, j], ha="center", va="center", fontsize=7,
                             color="white" if mat[i, j] > .55 else "#222222")
         ax.set_xlabel("Routing share (cell text = windows)")
-    fig.suptitle("Final-stage routing slot assignments", y=1.02)
-    fig.text(.5, .985, "prefix_len 64→1024 sweeps unavailable; verified unpinned_per_query slot counts shown (cell text = queries)", ha="center", fontsize=9)
-    fig.tight_layout(rect=[0, 0, 1, .96])
+    fig.suptitle("Final-stage routing slot assignments", y=.985)
+    fig.text(.5, .94, "prefix_len 64→1024 sweeps unavailable; verified unpinned_per_query slot counts shown (cell text = queries)", ha="center", fontsize=9)
+    fig.tight_layout(rect=[0, 0, 1, .91])
     save(fig, out / "fig2_routing_accuracy.png")
 
 
