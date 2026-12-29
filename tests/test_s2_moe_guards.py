@@ -151,10 +151,17 @@ def test_sanitize_slot_state_validates_dimensions_and_expert_bounds():
 
 
 @requires_torch
-def test_apply_adapter_package_does_not_mutate_host_on_invalid_slot_state():
+def test_apply_adapter_package_does_not_mutate_host_on_invalid_slot_state(tmp_path):
     model = pretrain.ArmModel(_tiny_cfg())
     stack = arms.build_arm_stack(model, "B2_PROTO", seed=0)
-    pkg = package.collect_adapter_package(stack)
+    pkg_path = tmp_path / "pkg.npz"
+    package.save_adapter_package(
+        pkg_path,
+        stack=stack,
+        base_checkpoint={},
+        lora_config={},
+    )
+    pkg = package.load_adapter_package(pkg_path)
     # Snapshot host state before applying malformed slot_state
     before_host = {
         k: {n: v.detach().clone() for n, v in st.items()}
