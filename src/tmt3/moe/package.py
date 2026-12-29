@@ -19,8 +19,15 @@ trusted by name.
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import operator
+import os
+import re
+import tempfile
 from dataclasses import dataclass, field
+from fractions import Fraction
+from numbers import Real
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -675,6 +682,7 @@ DEFAULT_D_MODEL = 640
 DEFAULT_D_FF = 1280
 _ADAMW_REQUIRED_FIELDS = ("exp_avg", "exp_avg_sq", "step")
 _ADAMW_ALLOWED_FIELDS = ("exp_avg", "exp_avg_sq", "step", "max_exp_avg_sq")
+_SLOT_KEY_RE = re.compile(r"0|[1-9][0-9]*")
 
 
 def _require_int(value: Any, name: str) -> int:
@@ -692,6 +700,71 @@ def _is_sha256_hex(value: Any) -> bool:
         and len(value) == 64
         and all(ch in "0123456789abcdefABCDEF" for ch in value)
     )
+
+
+def _validate_safe_relative_posix_path(key: Any, name: str) -> str:
+    if isinstance(key, bool) or not isinstance(key, str):
+        raise PackageError(f"{name} key must be a string, got {type(key).__name__}")
+    if not key:
+        raise PackageError(f"{name} key must be non-empty")
+    if "\x00" in key:
+        raise PackageError(f"{name} key must not contain NUL bytes")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in key):
+        raise PackageError(f"{name} key must not contain control characters")
+    if "\\" in key:
+        raise PackageError(f"{name} key must use POSIX separators, not backslashes")
+    if key.startswith("/"):
+        raise PackageError(f"{name} key must be relative, not absolute")
+    if key.endswith("/"):
+        raise PackageError(f"{name} key must not have a trailing slash")
+    parts = key.split("/")
+    if any(part == "" for part in parts):
+        raise PackageError(f"{name} key must not contain empty path segments")
+    if any(part in (".", "..") for part in parts):
+        raise PackageError(f"{name} key must not contain '.' or '..' segments")
+    return key
+
+
+def _normalize_slot_key(key: Any, name: str) -> int:
+    if isinstance(key, str):
+        if not _SLOT_KEY_RE.fullmatch(key):
+            raise PackageError(
+                f"{name} slot key must be a canonical non-negative integer, got {key!r}"
+            )
+        return int(key)
+    return _require_int(key, f"{name} slot key")
+
+
+def _validate_expert_uid(uid: Any, slot: int) -> str | int:
+    if isinstance(uid, (bool, np.bool_)) or not isinstance(uid, (str, int)):
+        raise PackageError(f"invalid expert UID {uid!r} for slot {slot}")
+    if isinstance(uid, int):
+        return uid
+    if not uid or not uid.strip():
+        raise PackageError(f"empty/whitespace expert UID for slot {slot}")
+    if uid != uid.strip():
+        raise PackageError(f"expert UID for slot {slot} must not have surrounding whitespace")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in uid):
+        raise PackageError(f"expert UID for slot {slot} must not contain control characters")
+    if "/" in uid or "\\" in uid or ".." in uid or uid == ".":
+        raise PackageError(f"expert UID for slot {slot} must not contain path traversal")
+    return uid
+
+
+def _normalize_weight_key(key: Any) -> str:
+    if isinstance(key, (bool, np.bool_)):
+        raise PackageError("weights_sha256 key must not be bool")
+    if isinstance(key, int):
+        if key < 0:
+            raise PackageError("weights_sha256 integer key must be non-negative")
+        normalized = str(key)
+    elif isinstance(key, str):
+        normalized = key
+    else:
+        raise PackageError(
+            f"weights_sha256 key must be a string, got {type(key).__name__}"
+        )
+    return _validate_safe_relative_posix_path(normalized, "weights_sha256")
 
 
 def build_resumable_manifest(
@@ -724,7 +797,7 @@ def build_resumable_manifest(
 
 
 def validate_resumable_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate an opt-in Phase 5 resumable manifest."""
+    """Validate an opt-in Phase 5 resumable manifest and return a canonical copy."""
     if not isinstance(manifest, Mapping):
         raise PackageError("resumable manifest must be a mapping")
     if manifest.get("schema") != RESUMABLE_MANIFEST_SCHEMA:
@@ -748,23 +821,22 @@ def validate_resumable_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         raise PackageError("stream_pos must be >= 0")
 
     expert_uids = manifest.get("expert_uids")
-    if not isinstance(expert_uids, Mapping):
-        raise PackageError("expert_uids must be a mapping")
+    if not isinstance(expert_uids, Mapping) or not expert_uids:
+        raise PackageError("expert_uids must be a non-empty mapping")
     seen_uids: set[str | int] = set()
-    normalized_slots: set[int] = set()
+    normalized_uids: dict[int, str | int] = {}
     for slot_key, uid in expert_uids.items():
-        slot = _require_int(slot_key, "expert_uids slot")
+        slot = _normalize_slot_key(slot_key, "expert_uids")
         if not 0 <= slot < n_experts:
             raise PackageError(f"expert_uids slot {slot} out of range")
-        if isinstance(uid, (bool, np.bool_)) or not isinstance(uid, (str, int)):
-            raise PackageError(f"invalid expert UID {uid!r} for slot {slot}")
-        if isinstance(uid, str) and not uid:
-            raise PackageError(f"empty expert UID for slot {slot}")
-        if uid in seen_uids:
+        if slot in normalized_uids:
+            raise PackageError(f"duplicate expert_uids slot {slot}")
+        safe_uid = _validate_expert_uid(uid, slot)
+        if safe_uid in seen_uids:
             raise PackageError(f"duplicate expert UID {uid!r}")
-        seen_uids.add(uid)
-        normalized_slots.add(slot)
-    missing_slots = set(range(n_experts)) - normalized_slots
+        seen_uids.add(safe_uid)
+        normalized_uids[slot] = safe_uid
+    missing_slots = set(range(n_experts)) - set(normalized_uids)
     if missing_slots:
         raise PackageError(f"expert_uids missing slots: {sorted(missing_slots)}")
 
@@ -774,11 +846,20 @@ def validate_resumable_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     weights_map = manifest.get("weights_sha256")
     if not isinstance(weights_map, Mapping) or not weights_map:
         raise PackageError("weights_sha256 must be a non-empty mapping")
+    if len(weights_map) < n_experts:
+        raise PackageError(
+            f"weights_sha256 must cover every expert ({len(weights_map)} < {n_experts})"
+        )
+    normalized_weights: dict[str, str] = {}
     for key, digest in weights_map.items():
+        normalized_key = _normalize_weight_key(key)
+        if normalized_key in normalized_weights:
+            raise PackageError(f"duplicate weights_sha256 key {normalized_key!r}")
         if not _is_sha256_hex(digest):
             raise PackageError(
                 f"weights_sha256[{key!r}] must be a valid 64-hex digest"
             )
+        normalized_weights[normalized_key] = digest
 
     core_hash = manifest.get("core_version_hash")
     if core_hash is not None and not _is_sha256_hex(core_hash):
@@ -792,35 +873,179 @@ def validate_resumable_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         raise PackageError("optimizer_state_sha256 must be a valid 64-hex digest")
     if resumable and opt_digest is None:
         raise PackageError("resumable=True requires optimizer_state_sha256")
-    return dict(manifest)
+    return {
+        "schema": RESUMABLE_MANIFEST_SCHEMA,
+        "n_experts": n_experts,
+        "reserved_replay_slot": replay_slot,
+        "expert_uids": {slot: normalized_uids[slot] for slot in sorted(normalized_uids)},
+        "weights_sha256": {
+            key: normalized_weights[key] for key in sorted(normalized_weights)
+        },
+        "router_sha256": manifest["router_sha256"],
+        "step": step,
+        "stream_pos": stream_pos,
+        "optimizer_state_sha256": opt_digest,
+        "core_version_hash": core_hash,
+        "resumable": resumable,
+    }
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise PackageError(f"invalid JSON constant {token!r} in resumable manifest")
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise PackageError(f"duplicate JSON key {key!r} in resumable manifest")
+        obj[key] = value
+    return obj
+
+
+def save_resumable_manifest(path: str | os.PathLike[str], manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and atomically write a canonical resumable manifest as JSON."""
+    validated = validate_resumable_manifest(manifest)
+    payload = json.dumps(
+        validated, sort_keys=True, allow_nan=False, ensure_ascii=False
+    ).encode("utf-8") + b"\n"
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target))
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=parent,
+            prefix=".resumable-manifest.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+        dir_fd = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+    return validated
+
+
+def load_resumable_manifest(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """Strictly load and validate a resumable manifest JSON file."""
+    try:
+        with open(os.fspath(path), "r", encoding="utf-8") as handle:
+            payload = json.load(
+                handle,
+                object_pairs_hook=_reject_duplicate_json_keys,
+                parse_constant=_reject_json_constant,
+            )
+    except PackageError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PackageError(f"failed to load resumable manifest {path!r}: {exc}") from exc
+    return validate_resumable_manifest(payload)
+
+
+def _validate_moment_key(key: Any) -> tuple[int | str, str]:
+    if not isinstance(key, tuple) or len(key) != 2:
+        raise PackageError(
+            f"moment key must be (expert_uid, param_name), got {key!r}"
+        )
+    uid, param_name = key
+    if isinstance(uid, (bool, np.bool_)):
+        raise PackageError(f"moment key expert UID must not be bool: {key!r}")
+    if isinstance(uid, (int, np.integer)):
+        normalized_uid: int | str = int(uid)
+    elif isinstance(uid, str):
+        if not uid or not uid.strip():
+            raise PackageError(f"moment key expert UID must be non-empty: {key!r}")
+        normalized_uid = uid
+    else:
+        raise PackageError(
+            f"moment key expert UID must be int or str, got {type(uid).__name__}"
+        )
+    if not isinstance(param_name, str) or not param_name or not param_name.strip():
+        raise PackageError(f"moment key param_name must be a non-empty str: {key!r}")
+    return normalized_uid, param_name
+
+
+def _validate_moment_entry(key: Any, entry: Any) -> None:
+    if not isinstance(entry, Mapping):
+        raise PackageError(f"moment entry for {key!r} must be a mapping")
+    for req in _ADAMW_REQUIRED_FIELDS:
+        if req not in entry:
+            raise PackageError(f"moment entry for {key!r} missing {req!r}")
+    extra = set(entry) - set(_ADAMW_ALLOWED_FIELDS)
+    if extra:
+        raise PackageError(
+            f"moment entry for {key!r} has unknown fields {sorted(extra, key=str)}"
+        )
+
+
+def _moment_sort_key(key: tuple[int | str, str]) -> tuple[str, str, str]:
+    uid, param_name = key
+    return (type(uid).__name__, str(uid), param_name)
+
+
+def _hash_len_prefixed(hasher: "hashlib._Hash", payload: bytes) -> None:
+    hasher.update(len(payload).to_bytes(8, "big"))
+    hasher.update(payload)
+
+
+def _update_moment_digest(
+    hasher: "hashlib._Hash",
+    key: tuple[int | str, str],
+    field_name: str,
+    arr: np.ndarray,
+) -> None:
+    uid, param_name = key
+    _hash_len_prefixed(hasher, type(uid).__name__.encode("ascii"))
+    _hash_len_prefixed(hasher, str(uid).encode("utf-8"))
+    _hash_len_prefixed(hasher, param_name.encode("utf-8"))
+    _hash_len_prefixed(hasher, field_name.encode("utf-8"))
+    little = arr.dtype.newbyteorder("<")
+    canonical = np.ascontiguousarray(arr.astype(little, copy=False))
+    _hash_len_prefixed(hasher, little.str.encode("ascii"))
+    _hash_len_prefixed(hasher, json.dumps(list(arr.shape)).encode("ascii"))
+    _hash_len_prefixed(hasher, canonical.tobytes(order="C"))
 
 
 def export_expert_adamw_moments(
     moments: Mapping[tuple[str | int, str], Mapping[str, Any]],
 ) -> tuple[dict[tuple[str | int, str], dict[str, np.ndarray]], str]:
     """Copy per-expert AdamW moments into pure NumPy arrays and digest them."""
+    if not isinstance(moments, Mapping):
+        raise PackageError("moment mapping must be a mapping")
+    if not moments:
+        raise PackageError("moment mapping must not be empty")
+    validated: list[tuple[tuple[int | str, str], Mapping[str, Any]]] = []
+    for key, entry in moments.items():
+        normalized_key = _validate_moment_key(key)
+        _validate_moment_entry(key, entry)
+        validated.append((normalized_key, entry))
+    validated.sort(key=lambda item: _moment_sort_key(item[0]))
     exported: dict[tuple[str | int, str], dict[str, np.ndarray]] = {}
-    digest_entries: dict[str, str] = {}
-    for key in sorted(moments, key=lambda k: (str(k[0]), str(k[1]))):
-        if not isinstance(key, tuple) or len(key) != 2:
-            raise PackageError(f"moment key must be (expert_uid, param_name), got {key!r}")
-        uid, param_name = key
-        entry = moments[key]
-        if not isinstance(entry, Mapping):
-            raise PackageError(f"moment entry for {key!r} must be a mapping")
-        for req in _ADAMW_REQUIRED_FIELDS:
-            if req not in entry:
-                raise PackageError(f"moment entry for {key!r} missing {req!r}")
-        extra = set(entry) - set(_ADAMW_ALLOWED_FIELDS)
-        if extra:
-            raise PackageError(f"moment entry for {key!r} has unknown fields {sorted(extra)}")
+    digest = hashlib.sha256()
+    digest.update(len(validated).to_bytes(8, "big"))
+    for key, entry in validated:
         copied: dict[str, np.ndarray] = {}
         for field_name in sorted(entry):
-            arr = np.ascontiguousarray(np.asarray(entry[field_name]).copy())
+            arr = np.array(entry[field_name], copy=True, order="C")
             copied[field_name] = arr
-            digest_entries[f"{uid}::{param_name}::{field_name}"] = tensor_sha256(arr)
+            _update_moment_digest(digest, key, field_name, arr)
         exported[key] = copied
-    return exported, hash_payload(digest_entries)
+    return exported, digest.hexdigest()
 
 
 def verify_adamw_moment_parity(
@@ -831,6 +1056,14 @@ def verify_adamw_moment_parity(
     rtol: float = 0.0,
 ) -> bool:
     """Verify exact key/UID, dtype, shape, and numeric parity of AdamW moments."""
+    if not isinstance(expected, Mapping) or not isinstance(actual, Mapping):
+        raise PackageError("AdamW moment mappings must be mappings")
+    if not expected or not actual:
+        raise PackageError("AdamW moment mappings must not be empty")
+    for label, mapping in (("expected", expected), ("actual", actual)):
+        for key, entry in mapping.items():
+            _validate_moment_key(key)
+            _validate_moment_entry(key, entry)
     expected_keys = set(expected)
     actual_keys = set(actual)
     if expected_keys != actual_keys:
@@ -838,13 +1071,13 @@ def verify_adamw_moment_parity(
             f"AdamW moment key mismatch: missing={sorted(expected_keys - actual_keys, key=str)}, "
             f"extra={sorted(actual_keys - expected_keys, key=str)}"
         )
-    for key in sorted(expected_keys, key=lambda k: (str(k[0]), str(k[1]))):
+    for key in sorted(expected_keys, key=_moment_sort_key):
         exp_entry = expected[key]
         act_entry = actual[key]
         if set(exp_entry) != set(act_entry):
             raise PackageError(
                 f"AdamW moment field mismatch for {key!r}: "
-                f"expected={sorted(exp_entry)}, actual={sorted(act_entry)}"
+                f"expected={sorted(exp_entry, key=str)}, actual={sorted(act_entry, key=str)}"
             )
         for field_name in sorted(exp_entry):
             exp_arr = np.asarray(exp_entry[field_name])
@@ -895,17 +1128,46 @@ def k8_pilot_dry_run_preflight(
     core_params: int = DEFAULT_CORE_PARAMS,
     budget_fraction: float = DEFAULT_BUDGET_FRACTION,
 ) -> dict[str, Any]:
-    """Compute exact K>4 upper-block LoRA parameter budget without torch."""
+    """Compute exact K>4 upper-block LoRA parameter budget without torch.
+
+    ``reserved_replay_slot`` defaults to ``7`` for backward compatibility with
+    the K=8 contract probe. B2_PROTO callers whose replay reservation is enabled
+    must pass ``reserved_replay_slot=1`` explicitly.
+    """
     n_exp = _require_int(n_experts, "n_experts")
+    if n_exp < 1:
+        raise PackageError("n_experts must be >= 1")
     replay_slot = _require_int(reserved_replay_slot, "reserved_replay_slot")
     layers = _require_int(n_layers, "n_layers")
+    if layers <= 0:
+        raise PackageError("n_layers must be positive")
     split = _require_int(split_layer, "split_layer")
+    if split < 0 or split >= layers:
+        raise PackageError("split_layer must satisfy 0 <= split_layer < n_layers")
     dm = _require_int(d_model, "d_model")
+    if dm <= 0:
+        raise PackageError("d_model must be positive")
     df = _require_int(d_ff, "d_ff")
+    if df <= 0:
+        raise PackageError("d_ff must be positive")
     core = _require_int(core_params, "core_params")
+    if core <= 0:
+        raise PackageError("core_params must be positive")
+    if isinstance(targets, (str, bytes)) or not isinstance(targets, Sequence) or not targets:
+        raise PackageError("targets must be a non-empty sequence of target names")
+    if isinstance(budget_fraction, (bool, np.bool_)) or not isinstance(
+        budget_fraction, Real
+    ):
+        raise PackageError("budget_fraction must be a finite real number, not bool")
+    try:
+        budget = Fraction(str(budget_fraction))
+    except (ValueError, ZeroDivisionError) as exc:
+        raise PackageError("budget_fraction must be a finite number") from exc
+    if not math.isfinite(float(budget_fraction)):
+        raise PackageError("budget_fraction must be finite (not NaN/Inf)")
+    if budget <= 0 or budget > 1:
+        raise PackageError("budget_fraction must satisfy 0 < budget_fraction <= 1")
     upper_layers = layers - split
-    if upper_layers <= 0 or dm <= 0 or df <= 0 or core <= 0:
-        raise PackageError("layer/model/core dimensions must be positive")
     if isinstance(ranks, Sequence) and not isinstance(ranks, (str, bytes)):
         rank_list = [_require_int(r, "rank") for r in ranks]
         if len(rank_list) != n_exp:
@@ -918,11 +1180,13 @@ def k8_pilot_dry_run_preflight(
 
     per_layer_factor = 0
     for target in targets:
-        for fan_in, fan_out in _target_fan_dims(str(target), dm, df):
+        if not isinstance(target, str):
+            raise PackageError(f"target name must be a string, got {target!r}")
+        for fan_in, fan_out in _target_fan_dims(target, dm, df):
             per_layer_factor += fan_in + fan_out
     per_expert_params = [r * per_layer_factor * upper_layers for r in rank_list]
     total_adapter_params = sum(per_expert_params)
-    max_allowed_params = int(core * float(budget_fraction))
+    max_allowed_params = (core * budget.numerator) // budget.denominator
     core_share = total_adapter_params / core
 
     k_range_ok = 5 <= n_exp <= 8
@@ -969,7 +1233,9 @@ __all__ = [
     "k8_package_contract",
     "k8_pilot_dry_run_preflight",
     "load_adapter_package",
+    "load_resumable_manifest",
     "save_adapter_package",
+    "save_resumable_manifest",
     "tensor_sha256",
     "validate_resumable_manifest",
     "verify_adamw_moment_parity",
