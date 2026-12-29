@@ -36,11 +36,13 @@ The frozen baseline's total elapsed times were \vnum{CL_frozen_s0.json}{elapsed_
 \begin{table}[t]\centering\small
 \caption{After-T3 bpb for the s0 comparison slice (lower is better). Standard errors are printed in the surrounding text where relevant.}
 \begin{tabular}{lrrrrr}\toprule
-Arm & T1 & T2 & T3 & FW-RET & SYNTH \\\midrule
+Arm & T1 & T2 & T3 & FW-RET & SYNTH \\
+\midrule
 Frozen & \vnum{CL_frozen_s0.json}{eval.after_T3.T1_eval.bpb}{1.3143} & \vnum{CL_frozen_s0.json}{eval.after_T3.T2_eval.bpb}{1.4240} & \vnum{CL_frozen_s0.json}{eval.after_T3.T3_eval.bpb}{1.4901} & \vnum{CL_frozen_s0.json}{eval.after_T3.fw_retain_eval.bpb}{1.3808} & \vnum{CL_frozen_s0.json}{eval.after_T3.synth_fact_eval.bpb}{5.8429} \\
 Joint-4x & \vnum{joint_4x_s0.json}{eval.after_T3.T1_eval.bpb}{1.2404} & \vnum{joint_4x_s0.json}{eval.after_T3.T2_eval.bpb}{1.4310} & \vnum{joint_4x_s0.json}{eval.after_T3.T3_eval.bpb}{1.4831} & \vnum{joint_4x_s0.json}{eval.after_T3.fw_retain_eval.bpb}{1.4015} & \vnum{joint_4x_s0.json}{eval.after_T3.synth_fact_eval.bpb}{5.8393} \\
 Reserve & \vnum{CL_rsv_s0.json}{eval.after_T3.T1_eval.bpb}{1.2599} & \vnum{CL_rsv_s0.json}{eval.after_T3.T2_eval.bpb}{1.4306} & \vnum{CL_rsv_s0.json}{eval.after_T3.T3_eval.bpb}{1.4837} & \vnum{CL_rsv_s0.json}{eval.after_T3.fw_retain_eval.bpb}{1.3850} & \vnum{CL_rsv_s0.json}{eval.after_T3.synth_fact_eval.bpb}{5.7695} \\
-Arm 4 & \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.T1_eval.bpb}{1.2151} & \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.T2_eval.bpb}{1.4306} & \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.T3_eval.bpb}{1.4837} & \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.fw_retain_eval.bpb}{1.3850} & \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.synth_fact_eval.bpb}{5.7696} \\bottomrule
+Arm 4 & \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.T1_eval.bpb}{1.2151} & \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.T2_eval.bpb}{1.4306} & \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.T3_eval.bpb}{1.4837} & \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.fw_retain_eval.bpb}{1.3850} & \vnum{CL_rsv_het_r32_s0.json}{eval.after_T3.synth_fact_eval.bpb}{5.7696} \\
+\bottomrule
 \end{tabular}\end{table}
 
 \begin{figure}[htbp]\centering\includegraphics[width=.88\linewidth]{../figures/fig1_bpb_curves.png}\caption{Bits-per-byte curves (source: \texttt{fig1\_bpb\_curves.png}). Figure source is verified for the available archived runs.}\end{figure}
