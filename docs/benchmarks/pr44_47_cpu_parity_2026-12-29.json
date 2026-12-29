@@ -3,8 +3,8 @@
     "date": "2026-12-29",
     "task": "S1-05a, S1-05b, S1-05c",
     "platform": "macOS on Apple M4",
-    "status": "partial: S1-05a CPU timing/parity and T0 cache timing were not measured in this run",
-    "caveat": "No A/B numbers are inferred. The supplied S1-01 micro-benchmark measurements are recorded as provided. Synthetic fixture results would not establish full-corpus T4 performance."
+    "status": "S1-05a measured; S1-05b and S1-05c recorded",
+    "caveat": "CPU numbers use the same tiny synthetic fixture on Apple M4 and do not establish full-corpus T4 performance."
   },
   "shas": {
     "base_7e2deb4": "7e2deb4245d105be65e73d1e2b018c53d2126f6a",
@@ -14,26 +14,171 @@
   "ab_eval": {
     "fixture_sets": ["T1_eval", "T2_eval", "T3_eval", "fw_retain_eval", "synth_fact_eval", "probes_eval", "probes_eval_shift"],
     "repeats": 3,
-    "cold": null,
-    "base": {"median_s": null, "min_s": null, "max_s": null},
-    "opt": {"median_s": null, "min_s": null, "max_s": null},
-    "speedup": null,
+    "cold": {"base_first_repeat_s":8.397780625004089,"opt_first_repeat_s":7.527601750000031},
+    "base": {"median_s": 8.180194417000166, "min_s": 8.081787292001536, "max_s": 8.397780625004089},
+    "opt": {"median_s": 5.9245019590016454, "min_s": 5.916918999995687, "max_s": 7.527601750000031},
+    "speedup": 1.380739591886072,
     "parity_deltas": {
-      "routing_exact": null,
-      "slot_counts_exact": null,
-      "per_set_loss_max_abs": null,
-      "per_set_bpb_max_abs": null,
-      "gradient_norm_max_abs": null,
-      "frozen_slot_max_abs_diff": null
+      "routing_exact": true,
+      "slot_counts_exact": true,
+      "per_set_loss_max_abs": 0.0,
+      "per_set_bpb_max_abs": 0.0,
+      "gradient_norm_max_abs": 0.0,
+      "frozen_slot_max_abs_diff": 0.0,
+      "routing_exact_match": true
     },
-    "status": "not measured"
+    "status": "measured",
+    "per_set": {
+  "T1_eval": {
+    "base_loss_nats_per_byte": 5.579133005579313,
+    "opt_loss_nats_per_byte": 5.579133005579313,
+    "base_bpb": 8.048987519609213,
+    "opt_bpb": 8.048987519609213,
+    "base_routed_expert": 0,
+    "opt_routed_expert": 0,
+    "base_slot_counts": [
+      16,
+      0,
+      0,
+      0
+    ],
+    "opt_slot_counts": [
+      16,
+      0,
+      0,
+      0
+    ]
+  },
+  "T2_eval": {
+    "base_loss_nats_per_byte": 5.5817662414073945,
+    "opt_loss_nats_per_byte": 5.5817662414073945,
+    "base_bpb": 8.052786475879877,
+    "opt_bpb": 8.052786475879877,
+    "base_routed_expert": 0,
+    "opt_routed_expert": 0,
+    "base_slot_counts": [
+      16,
+      0,
+      0,
+      0
+    ],
+    "opt_slot_counts": [
+      16,
+      0,
+      0,
+      0
+    ]
+  },
+  "T3_eval": {
+    "base_loss_nats_per_byte": 5.582610964679717,
+    "opt_loss_nats_per_byte": 5.582610964679717,
+    "base_bpb": 8.05400515395578,
+    "opt_bpb": 8.05400515395578,
+    "base_routed_expert": 0,
+    "opt_routed_expert": 0,
+    "base_slot_counts": [
+      16,
+      0,
+      0,
+      0
+    ],
+    "opt_slot_counts": [
+      16,
+      0,
+      0,
+      0
+    ]
+  },
+  "fw_retain_eval": {
+    "base_loss_nats_per_byte": 5.5851540860573445,
+    "opt_loss_nats_per_byte": 5.5851540860573445,
+    "base_bpb": 8.057674102555662,
+    "opt_bpb": 8.057674102555662,
+    "base_routed_expert": 0,
+    "opt_routed_expert": 0,
+    "base_slot_counts": [
+      16,
+      0,
+      0,
+      0
+    ],
+    "opt_slot_counts": [
+      16,
+      0,
+      0,
+      0
+    ]
+  },
+  "synth_fact_eval": {
+    "base_loss_nats_per_byte": 5.551330924034119,
+    "opt_loss_nats_per_byte": 5.551330924034119,
+    "base_bpb": 8.00887759443757,
+    "opt_bpb": 8.00887759443757,
+    "base_routed_expert": 0,
+    "opt_routed_expert": 0,
+    "base_slot_counts": [
+      4,
+      0,
+      0,
+      0
+    ],
+    "opt_slot_counts": [
+      4,
+      0,
+      0,
+      0
+    ]
+  },
+  "probes_eval": {
+    "base_loss_nats_per_byte": 5.5880191118081415,
+    "opt_loss_nats_per_byte": 5.5880191118081415,
+    "base_bpb": 8.061807460998356,
+    "opt_bpb": 8.061807460998356,
+    "base_routed_expert": 0,
+    "opt_routed_expert": 0,
+    "base_slot_counts": [
+      16,
+      0,
+      0,
+      0
+    ],
+    "opt_slot_counts": [
+      16,
+      0,
+      0,
+      0
+    ]
+  },
+  "probes_eval_shift": {
+    "base_loss_nats_per_byte": 5.591280157868067,
+    "opt_loss_nats_per_byte": 5.591280157868067,
+    "base_bpb": 8.066512155977122,
+    "opt_bpb": 8.066512155977122,
+    "base_routed_expert": 0,
+    "opt_routed_expert": 0,
+    "base_slot_counts": [
+      16,
+      0,
+      0,
+      0
+    ],
+    "opt_slot_counts": [
+      16,
+      0,
+      0,
+      0
+    ]
+  }
+}
   },
   "t0_cache": {
-    "cold_s": null,
-    "warm_s": null,
-    "speedup": null,
-    "cached_output_identical": null,
-    "status": "not measured"
+    "cold_s": 6.048625957992044,
+    "warm_s": 0.06926795800973196,
+    "speedup": 87.32213467505754,
+    "cached_output_identical": true,
+    "status": "measured; exact serialized output equality",
+    "warm_repeats_s": [0.07070937499520369,0.06884654199529905,0.06926795800973196],
+    "t0_max_abs_delta": 0.0
   },
   "micro_benchmarks": {
     "bench_ce_ngram_cache.py": {"base_s": 2.561775, "opt_s": 0.646581, "speedup": 3.9620, "source": "S1-01 supplied measurement"},
