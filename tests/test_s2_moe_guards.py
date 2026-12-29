@@ -158,7 +158,7 @@ def test_apply_adapter_package_does_not_mutate_host_on_invalid_slot_state(tmp_pa
     package.save_adapter_package(
         pkg_path,
         stack=stack,
-        base_checkpoint={},
+        base_checkpoint={"sha256": "0" * 64},
         lora_config={},
     )
     pkg = package.load_adapter_package(pkg_path)
