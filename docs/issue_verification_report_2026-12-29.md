@@ -130,3 +130,24 @@ Re-verified updated PR heads after `S2-10`:
 ### `V1-R3` Cleanup Verification
 - Both temporary Mac M4 worktrees (`/tmp/tmt3_swarm_wt/v1-r3-pr62`, `/tmp/tmt3_swarm_wt/v1-r3-pr66`) were removed cleanly.
 - All `V1-R3` hub locks (`v1-r3-astra`, `v1-r3-mac-luna`) were released cleanly.
+
+## Round-4 Test-Only Delta Certification (`V1-R4`)
+
+Certified test-only delta commits on top of `V1-R3` (`17/17 FIX_VERIFIED`) via `codex/gpt-6.3-astra` (low) on `archlinux` (`0.00 CU`, zero `Mac M4` slots, zero PR/issue mutations):
+- **PR `#62` (`wip/fix-37-38-39-40-moe-guards`):** `e803f4a2..d8b8e8b0`
+- **PR `#65` (`wip/fix-48-50-53-bench`):** `79f0015d..e69af8a1`
+- **PR `#66` (`wip/fix-59-54-55-slop`):** `d263f91d..0f55efc9`
+
+### `V1-R4` Certification Table — **`3/3 CERTIFIED`** (`17/17 FIX_VERIFIED` preserved)
+
+| PR | Range | `src/` & `tools/` Diff | Test Rigor Verdict | Verifier | Evidence |
+|---|---|---|---|---|---|
+| `#62` | `e803f4a2..d8b8e8b0` | `0 bytes` | **`CERTIFIED`** | `gpt-6.3-astra` (low) / `archlinux` | 1 test file (`tests/test_phase4b_moe.py:1418,1421`), `+2/-2`. Both lookups match production 3-tuple key at `experts.py:1299`; preserves `1e-6` parity threshold, output shape, and cache stats for `#37`. |
+| `#65` | `79f0015d..e69af8a1` | `0 bytes` | **`CERTIFIED`** | `gpt-6.3-astra` (low) / `archlinux` | 1 test file (`tests/test_t0_cache.py:27-30`), `+3/-2`. Disjoint deterministic head/tail synthetic docs preserve exact cold/warm equality, tensor comparisons, immutable cache publication, and fingerprint invalidation without weakening `#48`. |
+| `#66` | `d263f91d..0f55efc9` | `0 bytes` | **`CERTIFIED`** | `gpt-6.3-astra` (low) / `archlinux` | 1 test file (`tests/test_s2_05_phase4b_integrity.py`), `+91/-0`. Strengthens CLI propagation, malformed SHA rejection, mismatch handling, uppercase normalization, and anti-self-attestation for `#54`. Extracted integrity suite executed from isolated Git archive: **`22/22 passed` in `0.34s`**. |
+
+### Final Certified State (`V1-R4`)
+- **All 18 open issues:** `16 CONFIRMED_REAL`, `1 PARTIAL` (`#36`), `1 ALREADY_FIXED` (`#29`), `0 FALSE_POSITIVE`
+- **PR Fix Verdicts:** **`17/17 FIX_VERIFIED`** (incl. `#36` pending `RIMA-03` MX150 GPU smoke, `#48` within documented 128-byte threshold), **`0 FIX_INCOMPLETE`**, **`1 NO_PR`** (`#29`)
+- **Final Certified PR SHAs:** `#61` `6b88d192` | `#62` `d8b8e8b0` | `#64` `adc680c0` | `#65` `e69af8a1` | `#66` `0f55efc9`
+- **Cleanup:** Hub lock `v1-r4-astra` released cleanly; zero `V1` locks active.
