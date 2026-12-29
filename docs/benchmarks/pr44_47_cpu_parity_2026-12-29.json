@@ -1,0 +1,64 @@
+{
+  "metadata": {
+    "date": "2026-12-29",
+    "task": "S1-05a, S1-05b, S1-05c",
+    "platform": "macOS on Apple M4",
+    "status": "partial: S1-05a CPU timing/parity and T0 cache timing were not measured in this run",
+    "caveat": "No A/B numbers are inferred. The supplied S1-01 micro-benchmark measurements are recorded as provided. Synthetic fixture results would not establish full-corpus T4 performance."
+  },
+  "shas": {
+    "base_7e2deb4": "7e2deb4245d105be65e73d1e2b018c53d2126f6a",
+    "optimized_90d1e1b9": "90d1e1b94ebf6a07e5315f8ff8107ce0a02f00d2",
+    "backlog_commit_before_docs": "202b86fa8e573490d519da59373e348ede7fbfce"
+  },
+  "ab_eval": {
+    "fixture_sets": ["T1_eval", "T2_eval", "T3_eval", "fw_retain_eval", "synth_fact_eval", "probes_eval", "probes_eval_shift"],
+    "repeats": 3,
+    "cold": null,
+    "base": {"median_s": null, "min_s": null, "max_s": null},
+    "opt": {"median_s": null, "min_s": null, "max_s": null},
+    "speedup": null,
+    "parity_deltas": {
+      "routing_exact": null,
+      "slot_counts_exact": null,
+      "per_set_loss_max_abs": null,
+      "per_set_bpb_max_abs": null,
+      "gradient_norm_max_abs": null,
+      "frozen_slot_max_abs_diff": null
+    },
+    "status": "not measured"
+  },
+  "t0_cache": {
+    "cold_s": null,
+    "warm_s": null,
+    "speedup": null,
+    "cached_output_identical": null,
+    "status": "not measured"
+  },
+  "micro_benchmarks": {
+    "bench_ce_ngram_cache.py": {"base_s": 2.561775, "opt_s": 0.646581, "speedup": 3.9620, "source": "S1-01 supplied measurement"},
+    "bench_eval_token_reuse.py": {"base_s": 0.043290, "opt_s": 0.043624, "speedup": 0.9923, "source": "S1-01 supplied measurement"},
+    "bench_mixed_rank_dispatch.py": {"rank0_s_per_step": 0.0108886, "rank2_s_per_step": 0.0109043, "loss": 5.5580973625183105, "source": "S1-01 supplied measurement"}
+  },
+  "mac_m4_failures_classification": [
+    {"node_id": "tests/test_1a_harness.py::test_select_embedder_minilm_is_locked_or_a_clean_torch_error", "result": "failed", "classification": "missing_fixture", "reason": "No all-MiniLM-L6-v2 snapshot found; FileNotFoundError asks for TMT_MINILM_DIR."},
+    {"node_id": "tests/test_4m_life.py::test_headroom_trains_each_domain_explicitly_and_records_the_loss_curve", "result": "error", "classification": "missing_fixture", "reason": "wave2_sample has no source text under data/wave2_sample."},
+    {"node_id": "tests/test_4m_life.py::test_dry_run_metrics_are_present_and_complete", "result": "error", "classification": "missing_fixture", "reason": "wave2_sample has no source text under data/wave2_sample."},
+    {"node_id": "tests/test_4m_life.py::test_run_card_records_domains_headroom_and_param_match", "result": "error", "classification": "missing_fixture", "reason": "wave2_sample has no source text under data/wave2_sample."},
+    {"node_id": "tests/test_4m_life.py::test_dry_run_is_deterministic_and_never_loads_a_checkpoint", "result": "error", "classification": "missing_fixture", "reason": "wave2_sample has no source text under data/wave2_sample."},
+    {"node_id": "tests/test_4m_life.py::test_cli_dry_run_writes_the_artefact", "result": "failed", "classification": "missing_fixture", "reason": "wave2_sample has no source text under data/wave2_sample."},
+    {"node_id": "tests/test_4m_life.py::test_run_card_records_tokenizer_provenance", "result": "error", "classification": "missing_fixture", "reason": "wave2_sample has no source text under data/wave2_sample."},
+    {"node_id": "tests/test_contamination.py::test_performance_and_memory_gate", "result": "failed", "classification": "linux_assumption", "reason": "macOS getrusage ru_maxrss was treated as bytes; reported 860256 MB despite 1.74 s runtime."},
+    {"node_id": "tests/test_contamination.py::test_check_secrets_flags_planted_secret", "result": "failed", "classification": "linux_assumption", "reason": "Bash 3.2 rejects ${f,,} with bad substitution."},
+    {"node_id": "tests/test_contamination.py::test_check_secrets_passes_on_clean_repo", "result": "failed", "classification": "linux_assumption", "reason": "Bash 3.2 rejects ${f,,} with bad substitution."},
+    {"node_id": "tests/test_pretrain.py::test_grad_accum_one_is_identical_to_pre_change_and_default", "result": "failed", "classification": "true_portability_bug", "reason": "Exact loss-tail equality failed at index 2: 5.473511695861816 vs 5.473512172698975."}
+  ],
+  "pr57_vs_pr63": {
+    "merge_base": "90d1e1b94ebf6a07e5315f8ff8107ce0a02f00d2",
+    "pr57": {"head": "319dd0059010b0fe976544cd16fe7e02af81c9ac", "files": {"tools/run_phase35_upcycle.py": {"additions": 63, "deletions": 3}, "tests/test_p5_o1_reserve_het.py": {"additions": 244, "deletions": 0}}},
+    "pr63": {"head": "6cd2c8a20202d9bfa61dac12e10cd3367e1a2dfd", "files": {"src/tmt3/moe/package.py": {"additions": 297, "deletions": 1}, "tests/test_phase5_package_contract.py": {"additions": 176, "deletions": 1}}},
+    "file_overlap": [],
+    "verdict": "stack cleanly, zero conflicts",
+    "semantic_note": "PR #57 allows --n-experts >= 2; PR #63 k8_package_contract and k8_pilot_dry_run_preflight require 5 <= n_experts <= 8. Enforce matching bounds when integrating both."
+  }
+}
