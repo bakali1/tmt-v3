@@ -316,9 +316,15 @@ class _MixedRankBlockExperts(
     """Resident adapter tensors with a per-expert rank (mixed-rank arms).
 
     Experts are grouped by rank so each rank still gets contiguous tensors
-    shaped ``(group_size, ...)``; the gather is per group with a static mask.
-    Parameter accounting is exact: an r16 expert contributes r16 tensors and an
-    r64 expert contributes r64 tensors (no padding).
+    shaped ``(group_size, ...)``; parameter accounting is exact: an r16 expert
+    contributes r16 tensors and an r64 expert contributes r64 tensors (no
+    padding in the parameters).  For top-k=1 dispatch the rank groups are
+    zero-padded to ``max(ranks)`` on the fly into one static tensor per target
+    and gathered with a precomputed row lookup, so one gather + einsum pair
+    covers every expert (and unused rank groups still receive zero gradients
+    through the padding concatenation).  The original per-group masked loop
+    remains as :meth:`_delta_for_target_grouped` for top-k > 1 and for
+    sub-16 ranks, where changing the BLAS reduction width is not bit-exact.
     """
 
     def __init__(
@@ -393,6 +399,66 @@ class _MixedRankBlockExperts(
                     "scales_name": scales_name,
                 }
             )
+        # Static padded-dispatch metadata: per-target zero padding buffers and
+        # one unified expert -> concatenated-row lookup / scale table.  The
+        # padded path is enabled only when every rank is >= 16 (CPU BLAS
+        # reduction-width parity; small ranks keep the original grouped loop).
+        self._packed_dispatch = min(self.ranks) >= 16
+        self._packed: dict[str, dict[str, Any]] = {}
+        if self._packed_dispatch:
+            for target in self.targets:
+                a_entries: list[tuple[Any, str | None]] = []
+                b_entries: list[tuple[Any, str | None]] = []
+                for group in self._groups:
+                    rank = int(group["rank"])
+                    pad = self.rank - rank
+                    a = group["params"][f"{target}_A"]
+                    b = group["params"][f"{target}_B"]
+                    zero_a_name: str | None = None
+                    zero_b_name: str | None = None
+                    if pad > 0:
+                        zero_a_name = f"_zero_{target}_A_r{rank}"
+                        zero_b_name = f"_zero_{target}_B_r{rank}"
+                        self.register_buffer(
+                            zero_a_name,
+                            torch.zeros(
+                                (int(a.shape[0]), pad, int(a.shape[2])),
+                                dtype=a.dtype,
+                            ),
+                            persistent=False,
+                        )
+                        self.register_buffer(
+                            zero_b_name,
+                            torch.zeros(
+                                (int(b.shape[0]), int(b.shape[1]), pad),
+                                dtype=b.dtype,
+                            ),
+                            persistent=False,
+                        )
+                    a_entries.append((a, zero_a_name))
+                    b_entries.append((b, zero_b_name))
+                self._packed[target] = {
+                    "a": tuple(a_entries),
+                    "b": tuple(b_entries),
+                }
+            packed_lookup = torch.empty((self.n_experts,), dtype=torch.long)
+            packed_scales = torch.empty((self.n_experts,), dtype=torch.float32)
+            row = 0
+            for group in self._groups:
+                for expert in group["experts"]:
+                    packed_lookup[int(expert)] = row
+                    packed_scales[row] = float(self.scales[int(expert)])
+                    row += 1
+            if row != self.n_experts:  # pragma: no cover - invariant
+                raise RuntimeError(
+                    "mixed-rank expert groups do not cover K experts"
+                )
+            self.register_buffer(
+                "_packed_lookup", packed_lookup, persistent=False
+            )
+            self.register_buffer(
+                "_packed_scales", packed_scales, persistent=False
+            )
         self.reset_parameters(seed=seed)
 
     def reset_parameters(self, *, seed: int = 0) -> None:
@@ -458,12 +524,13 @@ class _MixedRankBlockExperts(
                 counts[int(expert)] = per_unit
         return counts
 
-    def delta_for_target(self, x, target: str, top_idx, top_weights):
+    def _delta_for_target_grouped(self, x, target: str, top_idx, top_weights):
+        """Per-group masked dispatch (top-k > 1 / small-rank exact path)."""
         torch = _torch()
+        if target not in self.targets:
+            raise ValueError(f"mixed-rank block has no target {target!r}")
         out = None
         for group in self._groups:
-            if target not in self.targets:
-                continue
             a = group["params"][f"{target}_A"]
             b = group["params"][f"{target}_B"]
             lookup = getattr(self, group["lookup_name"])
@@ -487,6 +554,42 @@ class _MixedRankBlockExperts(
         if out is None:
             raise ValueError(f"mixed-rank block has no target {target!r}")
         return out
+
+    def delta_for_target(self, x, target: str, top_idx, top_weights):
+        torch = _torch()
+        if not self._packed_dispatch:
+            return self._delta_for_target_grouped(
+                x, target, top_idx, top_weights
+            )
+        packed = self._packed.get(target)
+        if packed is None:
+            raise ValueError(f"mixed-rank block has no target {target!r}")
+        if int(top_idx.shape[-1]) != 1:
+            return self._delta_for_target_grouped(
+                x, target, top_idx, top_weights
+            )
+        a_parts = [
+            a if zero_name is None
+            else torch.cat((a, getattr(self, zero_name)), dim=1)
+            for a, zero_name in packed["a"]
+        ]
+        b_parts = [
+            b if zero_name is None
+            else torch.cat((b, getattr(self, zero_name)), dim=2)
+            for b, zero_name in packed["b"]
+        ]
+        a_all = a_parts[0] if len(a_parts) == 1 else torch.cat(a_parts, dim=0)
+        b_all = b_parts[0] if len(b_parts) == 1 else torch.cat(b_parts, dim=0)
+        mapped = self._packed_lookup[top_idx]
+        a_sel = a_all[mapped]
+        b_sel = b_all[mapped]
+        xa = torch.einsum("bti,bkri->bktr", x, a_sel)
+        y = torch.einsum("bktr,bkor->bkto", xa, b_sel)
+        scale_table = self._packed_scales.to(
+            dtype=top_weights.dtype, device=top_weights.device
+        )
+        weights = top_weights * scale_table[mapped]
+        return (y * weights[:, :, None, None]).sum(dim=1)
 
 
 class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else object):
