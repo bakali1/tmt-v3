@@ -155,7 +155,7 @@ def test_apply_adapter_package_does_not_mutate_host_on_invalid_slot_state(tmp_pa
     from dataclasses import replace
 
     model = pretrain.ArmModel(_tiny_cfg())
-    stack = arms.build_arm_stack(model, "B2_PROTO", seed=0)
+    stack = arms.build_arm_stack(model, "B2_PROTO", seed=0, slot_count=2)
     pkg_path = tmp_path / "pkg.npz"
     package.save_adapter_package(
         pkg_path,
