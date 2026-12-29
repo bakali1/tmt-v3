@@ -235,11 +235,11 @@
     {
       "path": "docs/figures/fig3_e49_byte_clique.png",
       "dimensions_px": [
-        3196,
+        3194,
         2287
       ],
-      "size_bytes": 542733,
-      "sha256": "fdc1f07c52bf498def1ef2808cc0c98c191f5c0ffb0844197b5828de7403fb60",
+      "size_bytes": 558587,
+      "sha256": "a3b493a8d19781c2e822d662dad18f77c43181cec20a12db49875340a53fe6a4",
       "status": "VERIFIED_FULL"
     },
     {

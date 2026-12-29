@@ -206,7 +206,7 @@ def make_fig3_e49(anchor_path, out):
     low = float(np.floor((np.min(mat) - .00002) * 10000) / 10000)
     labels = [byte_label(i) for i in selected]
     fig = plt.figure(figsize=(15.2, 9.4))
-    gs = fig.add_gridspec(1, 2, width_ratios=[1.35, 1], wspace=.38)
+    gs = fig.add_gridspec(1, 2, width_ratios=[1.35, 1], wspace=.62)
     ax = fig.add_subplot(gs[0, 0])
     im = ax.imshow(mat, vmin=low, vmax=1, cmap="viridis", aspect="equal")
     ax.set_xticks(range(len(selected)), labels, rotation=55, ha="right", fontsize=7)
@@ -231,9 +231,13 @@ def make_fig3_e49(anchor_path, out):
         for n in neighbors[b]: rows.append((b, n, cosine[b, n]))
     for yi, (b, n, value) in enumerate(rows):
         bx.barh(yi, value, color=bar_colors[(0x7b, 0x09, 0x0d).index(b)], height=.72)
-        bx.text(value + .000025, yi, f"{value:.6f}", va="center", fontsize=7)
+        bx.text(value - .000001, yi, f"{value:.6f}", va="center", ha="right",
+                fontsize=6.5, color="white", weight="bold")
     bx.set_yticks(range(len(rows)), [f"{byte_label(b)} → {byte_label(n)}" for b, n, _ in rows], fontsize=7)
-    bx.invert_yaxis(); bx.set_xlim(max(0, low - .0001), 1.00012)
+    bx.invert_yaxis(); bx.set_xlim(0.99993, 1.00000)
+    bx.set_xticks([0.99994, 0.99995, 0.99996, 0.99997, 0.99998, 0.99999, 1.00000])
+    bx.tick_params(axis="x", labelrotation=35)
+    for tick in bx.get_xticklabels(): tick.set_ha("right")
     bx.set_xlabel("Cosine similarity")
     bx.ticklabel_format(axis="x", style="plain", useOffset=False)
     bx.set_title("B  Top 8 neighbors for each anchor byte", loc="left", weight="bold", pad=12)
