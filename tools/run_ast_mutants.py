@@ -109,7 +109,11 @@ def _validate_workdir(workdir: Path, repo_root: Path) -> Path:
             f"(repo root: {repo_root})"
         )
     allowed_roots = [Path("/tmp").resolve(), Path(tempfile.gettempdir()).resolve()]
-    if not any(_is_subpath(resolved, root) or resolved == root for root in allowed_roots):
+    if any(resolved == root for root in allowed_roots):
+        raise ValueError(
+            f"Refusing to use temp root itself as --workdir (pass a subdirectory): {resolved}"
+        )
+    if not any(_is_subpath(resolved, root) for root in allowed_roots):
         raise ValueError(
             f"Refusing to use --workdir outside temp directories ({allowed_roots}): {resolved}"
         )
@@ -414,24 +418,24 @@ def _run_mutant(
     env["TMT3_MUTANT_ROOT"] = str(mutant_src_root)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
 
-    # Verify that even a legacy test-side sys.path.insert(0, repo/src) cannot
-    # redirect tmt3 imports away from the isolated mutant tree.
-    if (mutant_src_root / "tmt3").is_dir():
-        sanity = subprocess.run(
-            [python_exe, "-c", "import sys; sys.path.insert(0, %r); import tmt3.moe.router as m; print(m.__file__)" % str(_repo_root() / "src")],
-            cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, timeout=timeout_sec,
-        )
-        if sanity.returncode != 0 or not _is_subpath(Path(sanity.stdout.strip()), mutant_src_root):
-            return MutantResult(
-                id=site.id, module=site.module, lineno=site.lineno, col=site.col,
-                op=site.op, before=site.before, after=site.after, status="invalid",
-                returncode=sanity.returncode,
-                detail=f"mutant import shadowing sanity check failed: {sanity.stdout.strip()[:200]}",
-            )
-
     cmd = [python_exe, "-m", "pytest", "-q", "--no-header", "-x", *tests]
     try:
+        # Verify that even a legacy test-side sys.path.insert(0, repo/src) cannot
+        # redirect tmt3 imports away from the isolated mutant tree.
+        if (mutant_src_root / "tmt3").is_dir():
+            sanity = subprocess.run(
+                [python_exe, "-c", "import sys; sys.path.insert(0, %r); import tmt3.moe.router as m; print(m.__file__)" % str(_repo_root() / "src")],
+                cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=timeout_sec,
+            )
+            if sanity.returncode != 0 or not _is_subpath(Path(sanity.stdout.strip()), mutant_src_root):
+                return MutantResult(
+                    id=site.id, module=site.module, lineno=site.lineno, col=site.col,
+                    op=site.op, before=site.before, after=site.after, status="invalid",
+                    returncode=sanity.returncode,
+                    detail=f"mutant import shadowing sanity check failed: {sanity.stdout.strip()[:200]}",
+                )
+
         proc = subprocess.run(
             cmd,
             cwd=str(cwd),
@@ -667,12 +671,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
 
-    if args.self_test:
-        return _run_self_test(args.python, args.timeout)
-
-    if args.output and args.output.endswith(".jsonl"):
+    if args.output and args.output.lower().endswith(".jsonl"):
         print("ERROR: --output must be a .json file, never .jsonl", file=sys.stderr)
         return 2
+
+    if args.self_test:
+        return _run_self_test(args.python, args.timeout)
 
     repo_root = _repo_root()
     modules = [m.strip() for m in args.modules.split(",") if m.strip()]

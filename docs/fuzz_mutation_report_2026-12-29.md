@@ -17,7 +17,7 @@ The fuzz test fixes cover non-leaf gradient assertions, invalid LoRA target name
 
 ## AST mutation results
 
-Each module selected 15 deterministic mutants. Kill rates use killed / (killed + survived + timeout); syntax errors are reported separately. Delta is post-hardening minus baseline in percentage points.
+Each module selected 15 deterministic mutants. Kill rates use `killed / (killed + survived + timeout)`; `syntax_error` and `invalid` (sanity-check failure) statuses are excluded and reported separately (both were `0` in all runs). Delta is post-hardening minus baseline in percentage points.
 
 | Module | Total | Baseline killed / survived / timeout / syntax_error | Baseline rate | Post killed / survived / timeout / syntax_error | Post rate | Delta |
 |---|---:|---:|---:|---:|---:|---:|
