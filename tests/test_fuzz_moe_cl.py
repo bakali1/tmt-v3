@@ -155,8 +155,8 @@ def test_fuzz_gathered_delta_invariants(batch, seq_len, n_experts, rank, scale, 
     gen = torch.Generator().manual_seed(seed)
     k = 1 if n_experts == 1 else min(2, n_experts)
     x = torch.randn((batch, seq_len, d_in), generator=gen, requires_grad=True)
-    a = torch.randn((n_experts, rank, d_in), generator=gen, requires_grad=True) * 0.1
-    b = torch.randn((n_experts, d_out, rank), generator=gen, requires_grad=True) * 0.1
+    a = (torch.randn((n_experts, rank, d_in), generator=gen) * 0.1).requires_grad_()
+    b = (torch.randn((n_experts, d_out, rank), generator=gen) * 0.1).requires_grad_()
     top_idx = torch.randint(0, n_experts, (batch, k), generator=gen)
     raw_w = torch.rand((batch, k), generator=gen) + 1e-3
     top_weights = raw_w / raw_w.sum(dim=-1, keepdim=True)
@@ -200,7 +200,7 @@ def test_fuzz_mixed_rank_block_param_counts_and_zero_input(ranks, seed):
     top_idx = torch.tensor([[i] for i in range(n_experts)], dtype=torch.long)
     top_weights = torch.ones((n_experts, 1), dtype=torch.float32)
     x_zero = torch.zeros((n_experts, 3, d_model), dtype=torch.float32)
-    out = block.delta_for_target(x_zero, "q", top_idx, top_weights)
+    out = block.delta_for_target(x_zero, lora_mod.LORA_TARGETS[0], top_idx, top_weights)
     assert out.shape == (n_experts, 3, d_model)
     assert torch.isfinite(out).all()
     assert float(out.abs().max().item()) == 0.0

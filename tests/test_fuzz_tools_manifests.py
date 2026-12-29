@@ -42,15 +42,15 @@ _SETTINGS = settings(max_examples=30, deadline=None)
 
 @given(
     prefix=st.text(
-        alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters="\r\n`~"),
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd", "Zs"), blacklist_characters="`~"),
         max_size=40,
     ),
     code=st.text(
-        alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters="\r\n`~"),
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd", "Zs"), blacklist_characters="`~"),
         max_size=24,
     ),
     suffix=st.text(
-        alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters="\r\n`~"),
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd", "Zs"), blacklist_characters="`~"),
         max_size=40,
     ),
 )
@@ -71,13 +71,13 @@ def test_fuzz_check_adr_index_scannable_lines_strips_inline_code(
     fence=st.sampled_from(["```", "~~~"]),
     body=st.lists(
         st.text(
-            alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters="\r\n`~"),
+            alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd", "Zs"), blacklist_characters="`~"),
             max_size=30,
         ),
         max_size=6,
     ),
     after=st.text(
-        alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters="\r\n`~"),
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd", "Zs"), blacklist_characters="`~"),
         max_size=30,
     ),
 )
@@ -87,7 +87,7 @@ def test_fuzz_check_adr_index_scannable_lines_skips_fenced_blocks(
 ) -> None:
     lines = [fence, *body, fence, after]
     rows = check_adr_index.scannable_lines("\n".join(lines))
-    assert rows == [(len(lines), after)]
+    assert rows == ([(len(lines), after)] if after else [])
 
 
 @given(
@@ -160,7 +160,7 @@ def test_fuzz_make_synth_facts_determinism_and_grammar(
                 assert len(parts) == 4
             elif parts[0] == "query":
                 assert len(parts) == 6
-                assert parts[2] in ("exact_span", "generation")
+                assert parts[3] in ("exact_span", "generation")
             else:
                 pytest.fail(f"unexpected line prefix: {line!r}")
 

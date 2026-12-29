@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -338,6 +339,44 @@ def apply_mutant_source(source: str, mutant: MutantSite) -> str:
     return ast.unparse(tree) + "\n"
 
 
+def _install_import_hook(mutant_src_root: Path) -> Path:
+    hook_dir = mutant_src_root.parent / "_hook"
+    hook_dir.mkdir(parents=True, exist_ok=True)
+    (hook_dir / "sitecustomize.py").write_text(
+        textwrap.dedent(
+            """\
+            import importlib.abc
+            import importlib.util
+            import os
+            from pathlib import Path
+            import sys
+
+            _root = Path(os.environ["TMT3_MUTANT_ROOT"]) / "tmt3"
+
+            class _MutantFinder(importlib.abc.MetaPathFinder):
+                def find_spec(self, fullname, path=None, target=None):
+                    if fullname != "tmt3" and not fullname.startswith("tmt3."):
+                        return None
+                    rel = Path(*fullname.split(".")[1:])
+                    package = _root.joinpath(*rel.parts)
+                    init = package / "__init__.py"
+                    if init.is_file():
+                        return importlib.util.spec_from_file_location(
+                            fullname, init, submodule_search_locations=[str(package)]
+                        )
+                    module = _root.joinpath(*rel.parts).with_suffix(".py")
+                    if module.is_file():
+                        return importlib.util.spec_from_file_location(fullname, module)
+                    return None
+
+            sys.meta_path.insert(0, _MutantFinder())
+            """
+        ),
+        encoding="utf-8",
+    )
+    return hook_dir
+
+
 def _run_mutant(
     site: MutantSite,
     orig_source: str,
@@ -367,10 +406,29 @@ def _run_mutant(
 
     mutant_file.write_text(mutated_src, encoding="utf-8")
     env = os.environ.copy()
-    pp_parts = [str(mutant_src_root)] + [str(p) for p in extra_pythonpath]
+    hook_dir = _install_import_hook(mutant_src_root)
+    pp_parts = [str(hook_dir), str(mutant_src_root)] + [str(p) for p in extra_pythonpath]
     if env.get("PYTHONPATH"):
         pp_parts.append(env["PYTHONPATH"])
     env["PYTHONPATH"] = os.pathsep.join(pp_parts)
+    env["TMT3_MUTANT_ROOT"] = str(mutant_src_root)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    # Verify that even a legacy test-side sys.path.insert(0, repo/src) cannot
+    # redirect tmt3 imports away from the isolated mutant tree.
+    if (mutant_src_root / "tmt3").is_dir():
+        sanity = subprocess.run(
+            [python_exe, "-c", "import sys; sys.path.insert(0, %r); import tmt3.moe.router as m; print(m.__file__)" % str(_repo_root() / "src")],
+            cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=timeout_sec,
+        )
+        if sanity.returncode != 0 or not _is_subpath(Path(sanity.stdout.strip()), mutant_src_root):
+            return MutantResult(
+                id=site.id, module=site.module, lineno=site.lineno, col=site.col,
+                op=site.op, before=site.before, after=site.after, status="invalid",
+                returncode=sanity.returncode,
+                detail=f"mutant import shadowing sanity check failed: {sanity.stdout.strip()[:200]}",
+            )
 
     cmd = [python_exe, "-m", "pytest", "-q", "--no-header", "-x", *tests]
     try:
@@ -525,6 +583,28 @@ def _run_self_test(python_exe: str, timeout_sec: int) -> int:
         if statuses["killed"] < 1 or statuses["survived"] < 1:
             print("[self-test] FAIL: expected at least 1 killed and 1 survived mutant", file=sys.stderr)
             return 1
+        mutant_tree = tmpdir / "shadow-mutant"
+        repo_src = tmpdir / "repo-src"
+        for root, value in ((mutant_tree, "mutant"), (repo_src, "repo")):
+            module = root / "tmt3" / "moe"
+            module.mkdir(parents=True)
+            (root / "tmt3" / "__init__.py").write_text("", encoding="utf-8")
+            (module / "__init__.py").write_text("", encoding="utf-8")
+            (module / "router.py").write_text(f"VALUE = {value!r}\n", encoding="utf-8")
+        hook_dir = _install_import_hook(mutant_tree)
+        env = os.environ.copy()
+        env["TMT3_MUTANT_ROOT"] = str(mutant_tree)
+        env["PYTHONPATH"] = os.pathsep.join((str(hook_dir), str(mutant_tree)))
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        shadow_check = subprocess.run(
+            [python_exe, "-c", "import sys; sys.path.insert(0, %r); import tmt3.moe.router as m; print(m.VALUE, m.__file__)" % str(repo_src)],
+            env=env, cwd=str(tmpdir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=timeout_sec,
+        )
+        if shadow_check.returncode != 0 or not shadow_check.stdout.startswith("mutant "):
+            print(f"[self-test] FAIL: import shadowing check: {shadow_check.stdout.strip()}", file=sys.stderr)
+            return 1
+        print("[self-test] import shadowing check PASS")
         print("[self-test] PASS")
         return 0
     finally:

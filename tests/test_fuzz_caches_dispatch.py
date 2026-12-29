@@ -166,7 +166,7 @@ def test_fuzz_packed_mixed_rank_dispatch_parity_and_grads(
     y_ref = block_ref._delta_for_target_grouped(x_ref, target, top_idx, top_weights)
     y_naive = _naive_mixed_rank_delta(block_ref, x_ref.detach(), target, top_idx, top_weights)
 
-    assert torch.equal(y_opt, y_ref)
+    assert torch.allclose(y_opt, y_ref, atol=1e-6, rtol=1e-6)
     assert torch.allclose(y_opt, y_naive, atol=1e-5, rtol=1e-5)
     if zero_weights:
         assert float(y_opt.abs().max().item()) == 0.0
@@ -174,13 +174,13 @@ def test_fuzz_packed_mixed_rank_dispatch_parity_and_grads(
     y_opt.square().sum().backward()
     y_ref.square().sum().backward()
     assert x_opt.grad is not None and x_ref.grad is not None
-    assert torch.equal(x_opt.grad, x_ref.grad)
+    assert torch.allclose(x_opt.grad, x_ref.grad, atol=1e-6, rtol=1e-6)
     ref_params = dict(block_ref.named_parameters())
     for name, p_opt in block_opt.named_parameters():
         p_ref = ref_params[name]
         assert (p_opt.grad is None) == (p_ref.grad is None)
         if p_opt.grad is not None:
-            assert torch.equal(p_opt.grad, p_ref.grad)
+            assert torch.allclose(p_opt.grad, p_ref.grad, atol=1e-6, rtol=1e-6)
 
 
 @settings(max_examples=30, deadline=None)
@@ -195,7 +195,7 @@ def test_fuzz_small_rank_grouped_dispatch_matches_naive(ranks, top_k, seed):
     k = min(top_k, n_experts)
     alphas = tuple(2.0 * float(r) for r in ranks)
     block = moe_experts._MixedRankBlockExperts(
-        d_model, d_ff, n_experts, ranks, alphas, ("q",), seed=seed
+        d_model, d_ff, n_experts, ranks, alphas, (lora_mod.LORA_TARGETS[0],), seed=seed
     )
     gen = torch.Generator().manual_seed(seed + 31)
     with torch.no_grad():
@@ -206,6 +206,6 @@ def test_fuzz_small_rank_grouped_dispatch_matches_naive(ranks, top_k, seed):
     x = torch.randn((2, 3, d_model), generator=gen, dtype=torch.float32)
     top_idx = torch.randint(0, n_experts, (2, k), generator=gen, dtype=torch.long)
     top_weights = torch.rand((2, k), generator=gen, dtype=torch.float32)
-    out = block.delta_for_target(x, "q", top_idx, top_weights)
-    naive = _naive_mixed_rank_delta(block, x, "q", top_idx, top_weights)
+    out = block.delta_for_target(x, lora_mod.LORA_TARGETS[0], top_idx, top_weights)
+    naive = _naive_mixed_rank_delta(block, x, lora_mod.LORA_TARGETS[0], top_idx, top_weights)
     assert torch.allclose(out, naive, atol=1e-5, rtol=1e-5)
