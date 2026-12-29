@@ -500,12 +500,10 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                     else:
                         alt = task_mask.nonzero()
                         if int(alt.numel()) == 0:
-                            if rslot is not None and update:
-                                raise ValueError(
-                                    f"no active non-reserved slot available "
-                                    f"(reserve_replay_slot={rslot})"
-                                )
-                            slot = 0
+                            raise ValueError(
+                                "no active task slot available "
+                                f"(reserve_replay_slot={rslot}, update={update})"
+                            )
                         else:
                             slot = int(alt[0].item())
                     out.append(slot)
@@ -779,7 +777,10 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
         if labels is not None:
             labels = labels.to(device=probs.device, dtype=torch.long)
             if int(labels.numel()) != int(probs.shape[0]):
-                labels = None
+                raise ValueError(
+                    f"labels.numel()={int(labels.numel())} does not match "
+                    f"probs.shape[0]={int(probs.shape[0])}"
+                )
 
         if self.config.aux_loss_free_balance and labels is None:
             sel_logits = (logits + self.cosine_bias).masked_fill(~mask, neg_inf)
@@ -861,7 +862,10 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
         if labels is not None:
             labels = labels.to(device=probs.device, dtype=torch.long)
             if int(labels.numel()) != int(probs.shape[0]):
-                labels = None
+                raise ValueError(
+                    f"labels.numel()={int(labels.numel())} does not match "
+                    f"probs.shape[0]={int(probs.shape[0])}"
+                )
         if labels is not None:
             valid = labels >= 0
             onehot = torch.nn.functional.one_hot(
