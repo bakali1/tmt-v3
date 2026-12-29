@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Render verified S5 paper figures from read-only HF run artifacts.
+
+Downloaded inputs stay outside git in --data-dir. Missing measurements are
+shown as missing; this script never synthesizes values for absent artifacts.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+HF = "bakali1/p4b-verify-scratch"
+RUNS = {
+    "CL_frozen_s0": ("adr0006_gap_to_joint/runs/CL_frozen_s0.json", "adr0006_gap_to_joint/runs/CL_frozen_s0.json"),
+    "CL_frozen_s1": ("adr0006_gap_to_joint/runs/CL_frozen_s1.json", "adr0006_gap_to_joint/runs/CL_frozen_s1.json"),
+    "joint_4x_s0": ("adr0006_gap_to_joint/runs/joint_4x_s0.json", "adr0006_gap_to_joint/runs/joint_4x_s0.json"),
+    "joint_4x_s1": ("adr0006_gap_to_joint/runs/joint_4x_s1.json", "adr0006_gap_to_joint/runs/joint_4x_s1.json"),
+    "joint_1x_s0": ("adr0006_gap_to_joint/runs/joint_1x_s0.json", "adr0006_gap_to_joint/runs/joint_1x_s0.json"),
+    "CL_rsv_s0": ("phase5_o1_reserve_het/CL_rsv_s0/CL_rsv_s0.json", "phase5_o1_reserve_het/CL_rsv_s0/CL_rsv_s0.json"),
+    "CL_rsv_s2": ("phase5_o1_reserve_het/CL_rsv_s2/CL_rsv_s2.json", "phase5_o1_reserve_het/CL_rsv_s2/CL_rsv_s2.json"),
+    "CL_rsv_rev_s0": ("phase5_o1_reserve_het/CL_rsv_rev_s0/CL_rsv_rev_s0.json", "phase5_o1_reserve_het/CL_rsv_rev_s0/CL_rsv_rev_s0.json"),
+    "CL_rsv_het_r32_s0": ("phase5_o1_reserve_het/arm4_het_r32_s0/CL_rsv_het_r32_s0.json", "phase5_o1_reserve_het/arm4_het_r32_s0/CL_rsv_het_r32_s0.json"),
+}
+ADAPTERS = {
+    "Frozen s0": ("adr0006_gap_to_joint/adapters/CL_frozen_s0/adapter.npz", "adr0006_gap_to_joint/runs/CL_frozen_s0.json"),
+    "Reserve s0": ("phase5_o1_reserve_het/CL_rsv_s0/adapter.npz", "phase5_o1_reserve_het/CL_rsv_s0/CL_rsv_s0.json"),
+    "Arm 4 r32 s0": ("phase5_o1_reserve_het/arm4_het_r32_s0/adapter.npz", "phase5_o1_reserve_het/arm4_het_r32_s0/CL_rsv_het_r32_s0.json"),
+}
+STAGES = ["T0", "after_T1", "after_T2", "after_T3"]
+EVALS = [("T1", "T1_eval"), ("T2", "T2_eval"), ("T3", "T3_eval"), ("FW_RET", "fw_retain_eval"), ("SYNTH", "synth_fact_eval"), ("probes_eval", "probes_eval")]
+COLORS = ["#0072B2", "#E69F00", "#009E73", "#D55E00", "#CC79A7", "#56B4E9", "#F0E442", "#000000", "#999999"]
+
+
+def sha(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_runs(data_dir: Path):
+    records, sources = {}, []
+    for name, (rel, hf_path) in RUNS.items():
+        p = data_dir / rel
+        if not p.is_file():
+            continue
+        d = json.loads(p.read_text())
+        records[name] = d
+        sources.append({"path": str(p), "hf_repo": HF, "hf_path": hf_path, "sha256": sha(p)})
+    return records, sources
+
+
+def metric(d, stage, key):
+    e = d.get("eval", {}).get(stage, {}).get(key)
+    if not isinstance(e, dict) or e.get("status") not in (None, "MEASURED"):
+        return None
+    v, se = e.get("bpb"), e.get("se_bpb", e.get("se"))
+    return (float(v), float(se or 0.0)) if isinstance(v, (int, float)) else None
+
+
+def style():
+    plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 9, "axes.titlesize": 11,
+                         "axes.labelsize": 9, "figure.titlesize": 15, "legend.fontsize": 8,
+                         "axes.spines.top": False, "axes.spines.right": False,
+                         "savefig.dpi": 240})
+
+
+def save(fig, path):
+    fig.savefig(path, dpi=240, bbox_inches="tight", pad_inches=0.18, facecolor="white")
+    plt.close(fig)
+
+
+def make_fig1(records, out):
+    fig, axs = plt.subplots(2, 3, figsize=(13.2, 7.7), sharex=True)
+    for ax, (title, key) in zip(axs.flat, EVALS):
+        for (name, d), color in zip(records.items(), COLORS):
+            vals = [metric(d, s, key) for s in STAGES]
+            xs = np.arange(4)
+            for i, v in enumerate(vals):
+                if v is None:
+                    ax.scatter(i, ax.get_ylim()[0] if ax.has_data() else 0, marker="x", color=color, s=20, zorder=4)
+            ys = [v[0] if v else np.nan for v in vals]
+            es = [v[1] if v else np.nan for v in vals]
+            if np.isfinite(ys).any():
+                ax.errorbar(xs, ys, yerr=es, marker="o", ms=3, lw=1.1, capsize=2, color=color, label=name)
+        ax.set_title(title)
+        ax.set_xticks(range(4), ["T0", "after T1", "after T2", "after T3"], rotation=20, ha="right")
+        ax.grid(axis="y", alpha=.22)
+        ax.set_ylabel("BPB ± SE")
+    fig.suptitle("Per-stage byte-per-byte evaluation", y=1.02)
+    fig.text(.5, .985, "Sources: verified HF run JSONs; absent measurements are left blank", ha="center", fontsize=9)
+    handles, labels = axs.flat[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="center left", bbox_to_anchor=(1.005, .52), frameon=False)
+    fig.tight_layout(rect=[0, 0, .83, .96])
+    save(fig, out / "fig1_bpb_curves.png")
+
+
+def make_fig2(records, out):
+    eval_keys = [k for _, k in EVALS]
+    fig, axs = plt.subplots(2, 3, figsize=(13, 7.5))
+    arm_names = list(records)
+    for ax, (title, key) in zip(axs.flat, EVALS):
+        mat = np.full((len(arm_names), 4), np.nan)
+        labels = np.full((len(arm_names), 4), "", dtype=object)
+        for ri, name in enumerate(arm_names):
+            e = records[name].get("eval", {}).get("after_T3", {}).get("unpinned_per_query", {}).get(key)
+            if isinstance(e, dict) and isinstance(e.get("counts"), list):
+                counts = np.asarray(e["counts"], dtype=float)
+                if counts.sum() > 0:
+                    mat[ri, :min(4, len(counts))] = counts[:4] / counts.sum()
+                    labels[ri, :min(4, len(counts))] = [str(int(x)) for x in counts[:4]]
+            elif isinstance(e, dict) and isinstance(e.get("slot_counts"), dict):
+                counts = np.asarray([e["slot_counts"].get(str(i), e["slot_counts"].get(i, 0)) for i in range(4)], dtype=float)
+                if counts.sum() > 0:
+                    mat[ri] = counts / counts.sum()
+                    labels[ri] = [str(int(x)) for x in counts]
+        ax.imshow(np.ma.masked_invalid(mat), vmin=0, vmax=1, cmap="Blues", aspect="auto")
+        ax.set_title(title)
+        ax.set_xticks(range(4), ["slot 0", "slot 1", "slot 2", "slot 3"])
+        ax.set_yticks(range(len(arm_names)), arm_names, fontsize=7)
+        for i in range(len(arm_names)):
+            for j in range(4):
+                if np.isfinite(mat[i, j]):
+                    ax.text(j, i, labels[i, j], ha="center", va="center", fontsize=7,
+                            color="white" if mat[i, j] > .55 else "#222222")
+        ax.set_xlabel("Routing share (cell text = windows)")
+    fig.suptitle("Final-stage routing slot assignments", y=1.02)
+    fig.text(.5, .985, "prefix_len 64→1024 sweeps unavailable; verified unpinned_per_query slot counts shown (cell text = queries)", ha="center", fontsize=9)
+    fig.tight_layout(rect=[0, 0, 1, .96])
+    save(fig, out / "fig2_routing_accuracy.png")
+
+
+def availability_card(ax, title, searched, detail):
+    ax.axis("off")
+    ax.text(.5, .88, title, ha="center", va="center", fontsize=17, weight="bold")
+    ax.text(.5, .69, "UNAVAILABLE_EXPLICIT", ha="center", color="#D55E00", fontsize=12, weight="bold")
+    ax.text(.5, .51, detail, ha="center", va="center", fontsize=11, wrap=True)
+    ax.text(.06, .26, "Verified inventory searched", fontsize=10, weight="bold")
+    ax.text(.06, .21, searched, fontsize=8, va="top", wrap=True, family="monospace")
+    ax.text(.06, .04, "No numerical values rendered because no matching tensor or measurement was found.", fontsize=9)
+
+
+def dw_slot_vectors(data_dir):
+    vectors, sources = {}, []
+    for label, (rel, json_rel) in ADAPTERS.items():
+        ap, jp = data_dir / rel, data_dir / json_rel
+        if not (ap.is_file() and jp.is_file()):
+            continue
+        cfg = json.loads(jp.read_text())["adapter_bundle"]["config"]
+        alpha = float(cfg.get("alpha", 1.0))
+        ranks = cfg.get("expert_ranks", cfg.get("ranks"))
+        z = np.load(ap)
+        # Factor pairs are named *_A and *_B; materialize actual low-rank ΔW
+        # per expert, with the conventional alpha/r scale used by these bundles.
+        accum = {}
+        for akey in z.files:
+            if "_A" not in akey or not (akey.endswith("_A") or akey.endswith("_A_r16") or akey.endswith("_A_r32")):
+                continue
+            if akey.endswith("_A_r16") or akey.endswith("_A_r32"):
+                suffix = akey[-3:]
+                bkey = akey[:-len("_A_" + suffix)] + "_B_" + suffix
+                slot_offset = 1 if suffix == "r16" and ranks and len(ranks) == 4 and int(ranks[0]) == 32 else 0
+            else:
+                bkey = akey[:-2] + "_B"
+                slot_offset = 0
+            if bkey not in z.files:
+                continue
+            A, B = z[akey], z[bkey]
+            if A.ndim == 2: A, B = A[None, ...], B[None, ...]
+            for slot in range(min(A.shape[0], B.shape[0])):
+                rank = A.shape[1]
+                actual_slot = slot + slot_offset
+                rscale = (float(ranks[actual_slot]) if ranks and actual_slot < len(ranks) else float(rank))
+                dw = (B[slot] @ A[slot]) * (alpha / rscale)
+                accum.setdefault(actual_slot, []).append(dw.astype(np.float32).ravel())
+        for slot, pieces in accum.items():
+            vectors[(label, slot)] = np.concatenate(pieces)
+        sources += [{"path": str(ap), "hf_repo": HF, "hf_path": rel, "sha256": sha(ap)},
+                    {"path": str(jp), "hf_repo": HF, "hf_path": json_rel, "sha256": sha(jp)}]
+    return vectors, sources
+
+
+def make_figures(records, data_dir, out):
+    make_fig1(records, out)
+    make_fig2(records, out)
+    fig, ax = plt.subplots(figsize=(11.6, 6.7))
+    availability_card(ax, "E49 byte-embedding clique", "HF path search: names containing e49, embed, byte_clique;\nrepo bakali1/p4b-verify-scratch; run JSON inventories and repository docs", "No E49 embedding tensor or byte-embedding JSON was present in the inspected inventory.")
+    save(fig, out / "fig3_e49_byte_clique.png")
+
+    vectors, ad_sources = dw_slot_vectors(data_dir)
+    fig, ax = plt.subplots(figsize=(10.8, 8.5))
+    if len(vectors) >= 2:
+        keys = list(vectors)
+        sim = np.full((len(keys), len(keys)), np.nan)
+        for i, ki in enumerate(keys):
+            for j, kj in enumerate(keys):
+                if ki[1] != kj[1] or vectors[ki].shape != vectors[kj].shape:
+                    continue
+                a, b = vectors[ki], vectors[kj]
+                den = np.linalg.norm(a) * np.linalg.norm(b)
+                if den:
+                    sim[i, j] = np.dot(a, b) / den
+        im = ax.imshow(np.ma.masked_invalid(sim), vmin=-1, vmax=1, cmap="coolwarm")
+        labs = [f"{name}\nslot {slot}" for name, slot in keys]
+        ax.set_xticks(range(len(keys)), labs, rotation=60, ha="right", fontsize=7)
+        ax.set_yticks(range(len(keys)), labs, fontsize=7)
+        ax.set_title("LoRA ΔW cosine by matching slot\ncomputed from verified adapter.npz factor pairs")
+        fig.colorbar(im, ax=ax, label="cosine similarity", shrink=.75)
+        for i in range(len(keys)):
+            for j in range(len(keys)):
+                if np.isfinite(sim[i, j]): ax.text(j, i, f"{sim[i,j]:.2f}", ha="center", va="center", fontsize=6)
+    else:
+        availability_card(ax, "LoRA ΔW cosine", "adapter.npz bundles listed in figure manifest", "No compatible verified ΔW arrays were available.")
+    save(fig, out / "fig4_lora_dw_cosine.png")
+
+    wanted = [("CL_frozen_s0", "CL frozen s0"), ("CL_rsv_s0", "P5-O1 reserve s0"), ("CL_rsv_het_r32_s0", "Arm 4 r32 s0")]
+    names, train, eval_s, residual, totals = [], [], [], [], []
+    for key, label in wanted:
+        d = records.get(key)
+        if not d: continue
+        total = float(d.get("elapsed_seconds", 0))
+        tr = float(d.get("training", {}).get("elapsed_s", 0))
+        ev = sum(float(s.get("eval_elapsed_s", 0)) for s in d.get("training", {}).get("stages", {}).values())
+        ev_present = any("eval_elapsed_s" in s for s in d.get("training", {}).get("stages", {}).values())
+        names.append(label); train.append(tr); eval_s.append(ev if ev_present else 0); residual.append(max(0, total-tr-(ev if ev_present else 0))); totals.append(total)
+    fig, ax = plt.subplots(figsize=(10.8, 5.8))
+    y = np.arange(len(names)); ax.barh(y, train, color="#0072B2", label="training")
+    left = np.array(train); ax.barh(y, eval_s, left=left, color="#E69F00", label="evaluation (recorded)")
+    left += np.array(eval_s); ax.barh(y, residual, left=left, color="#999999", label="unallocated elapsed / overhead")
+    for i, t in enumerate(totals): ax.text(t + 22, i, f"{t:.0f} s total", va="center", fontsize=9)
+    ax.set_yticks(y, names); ax.set_xlabel("Elapsed seconds"); ax.set_title("Measured runtime breakdown\nCL frozen/Reserve older schema lacks eval_elapsed_s; residual is unallocated")
+    ax.grid(axis="x", alpha=.2); ax.legend(frameon=False, loc="lower right")
+    ax.invert_yaxis(); fig.tight_layout()
+    save(fig, out / "fig5_runtime_and_opt_speedup.png")
+
+    return ad_sources
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data-dir", type=Path, default=Path("/tmp/tmt3_swarm_wt/s5-data"))
+    parser.add_argument("--output-dir", type=Path, default=Path("docs/figures"))
+    args = parser.parse_args()
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    style()
+    records, sources = load_runs(args.data_dir)
+    ad_sources = make_figures(records, args.data_dir, args.output_dir)
+    sources.extend(ad_sources)
+    docs = [Path("docs/adr0006-gap-to-joint_results.md"), Path("docs/p5-o1-reserve-het_results.md")]
+    for p in docs:
+        if p.is_file(): sources.append({"path": str(p.resolve()), "hf_repo": None, "hf_path": None, "sha256": sha(p)})
+    statuses = {"fig1_bpb_curves.png": "VERIFIED_FULL" if len(records) == len(RUNS) else "VERIFIED_PARTIAL",
+                "fig2_routing_accuracy.png": "VERIFIED_PARTIAL",
+                "fig3_e49_byte_clique.png": "UNAVAILABLE_EXPLICIT",
+                "fig4_lora_dw_cosine.png": "VERIFIED_PARTIAL" if ad_sources else "UNAVAILABLE_EXPLICIT",
+                "fig5_runtime_and_opt_speedup.png": "VERIFIED_PARTIAL"}
+    pngs = []
+    for name, status in statuses.items():
+        p = args.output_dir / name
+        from PIL import Image
+        with Image.open(p) as im: dims = list(im.size)
+        pngs.append({"path": str(p), "dimensions_px": dims, "size_bytes": p.stat().st_size, "sha256": sha(p), "status": status})
+    manifest = {"data_dir": str(args.data_dir), "hf_repo": HF, "sources": sources, "figures": pngs,
+                "availability_notes": {"fig2_routing_accuracy.png": "HF files expose final unpinned_per_query slot counts; prefix_len 64→1024 per-prefix matrices were absent.",
+                                       "fig3_e49_byte_clique.png": "No matching E49 or byte embedding tensor/JSON path found in inspected repo file inventory.",
+                                       "fig4_lora_dw_cosine.png": "Cosines are materialized from adapter LoRA factors; only matching slots/shapes are compared.",
+                                       "fig5_runtime_and_opt_speedup.png": "CPU #44–#47 benchmark JSONs were absent on inspected S1 branch; no unverified deltas plotted. Legacy ADR/P5 runs omit eval_elapsed_s, shown as unallocated residual."},
+                "hf_inventory_search": {"repo": HF, "query_terms": ["e49", "embed", "byte_clique"], "matching_paths": [], "meaning": "Full HF repo file inventory was searched case-insensitively; no E49/embedding candidate paths matched these terms."}}
+    (args.output_dir / "figure_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+if __name__ == "__main__": main()

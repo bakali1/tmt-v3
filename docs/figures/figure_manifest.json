@@ -1,0 +1,176 @@
+{
+  "data_dir": "/tmp/tmt3_swarm_wt/s5-data",
+  "hf_repo": "bakali1/p4b-verify-scratch",
+  "sources": [
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/adr0006_gap_to_joint/runs/CL_frozen_s0.json",
+      "hf_repo": "bakali1/p4b-verify-scratch",
+      "hf_path": "adr0006_gap_to_joint/runs/CL_frozen_s0.json",
+      "sha256": "481f7257a8e82d4513a27c1b386247297c383e8bd516b310d583ba1b768ba54c"
+    },
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/adr0006_gap_to_joint/runs/CL_frozen_s1.json",
+      "hf_repo": "bakali1/p4b-verify-scratch",
+      "hf_path": "adr0006_gap_to_joint/runs/CL_frozen_s1.json",
+      "sha256": "2f03bffff2e175c3a2e5fe6cea9222b64fcd411566c12474b7f22ab9f4d8e057"
+    },
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/adr0006_gap_to_joint/runs/joint_4x_s0.json",
+      "hf_repo": "bakali1/p4b-verify-scratch",
+      "hf_path": "adr0006_gap_to_joint/runs/joint_4x_s0.json",
+      "sha256": "660d185db51b5a2a2a4033e007420d27063ec6ae93305bc3f952cd069140a930"
+    },
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/adr0006_gap_to_joint/runs/joint_4x_s1.json",
+      "hf_repo": "bakali1/p4b-verify-scratch",
+      "hf_path": "adr0006_gap_to_joint/runs/joint_4x_s1.json",
+      "sha256": "99e3bb864132469c6973623adadcb047b39964c3f89870ef0c7239d4158b993c"
+    },
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/adr0006_gap_to_joint/runs/joint_1x_s0.json",
+      "hf_repo": "bakali1/p4b-verify-scratch",
+      "hf_path": "adr0006_gap_to_joint/runs/joint_1x_s0.json",
+      "sha256": "0c7f314d57b3dc2442836d71227682b77994142d38b189b6f690788e71233b6d"
+    },
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/phase5_o1_reserve_het/CL_rsv_s0/CL_rsv_s0.json",
+      "hf_repo": "bakali1/p4b-verify-scratch",
+      "hf_path": "phase5_o1_reserve_het/CL_rsv_s0/CL_rsv_s0.json",
+      "sha256": "c84c8a99fcd9f45dd16e89b1c5970181fe4f39b72dee0018ee008827ef2a4d07"
+    },
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/phase5_o1_reserve_het/CL_rsv_s2/CL_rsv_s2.json",
+      "hf_repo": "bakali1/p4b-verify-scratch",
+      "hf_path": "phase5_o1_reserve_het/CL_rsv_s2/CL_rsv_s2.json",
+      "sha256": "3c83c3fe614a9446b693c90c9da282e6ac01cac14dbdcd48376056423d61fcf4"
+    },
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/phase5_o1_reserve_het/CL_rsv_rev_s0/CL_rsv_rev_s0.json",
+      "hf_repo": "bakali1/p4b-verify-scratch",
+      "hf_path": "phase5_o1_reserve_het/CL_rsv_rev_s0/CL_rsv_rev_s0.json",
+      "sha256": "4cb38491b0c68e4334560aa779f892f158a2789a9089efdf95f98f002e8afc2e"
+    },
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/phase5_o1_reserve_het/arm4_het_r32_s0/CL_rsv_het_r32_s0.json",
+      "hf_repo": "bakali1/p4b-verify-scratch",
+      "hf_path": "phase5_o1_reserve_het/arm4_het_r32_s0/CL_rsv_het_r32_s0.json",
+      "sha256": "cb7c2d0445ebcbc3ac21f883301a55a13ea2026e7042d991e39213ba151d9c62"
+    },
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/adr0006_gap_to_joint/adapters/CL_frozen_s0/adapter.npz",
+      "hf_repo": "bakali1/p4b-verify-scratch",
+      "hf_path": "adr0006_gap_to_joint/adapters/CL_frozen_s0/adapter.npz",
+      "sha256": "93ac7c5b9b53d1296ee951cc00bf6bf6535970eaa70a2e5e68df3ab8e9b4a7e2"
+    },
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/adr0006_gap_to_joint/runs/CL_frozen_s0.json",
+      "hf_repo": "bakali1/p4b-verify-scratch",
+      "hf_path": "adr0006_gap_to_joint/runs/CL_frozen_s0.json",
+      "sha256": "481f7257a8e82d4513a27c1b386247297c383e8bd516b310d583ba1b768ba54c"
+    },
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/phase5_o1_reserve_het/CL_rsv_s0/adapter.npz",
+      "hf_repo": "bakali1/p4b-verify-scratch",
+      "hf_path": "phase5_o1_reserve_het/CL_rsv_s0/adapter.npz",
+      "sha256": "ace3a5d4b0f9351009bc34ec1b2c65cb9aac63872d64f78c72274cf4d6a0f656"
+    },
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/phase5_o1_reserve_het/CL_rsv_s0/CL_rsv_s0.json",
+      "hf_repo": "bakali1/p4b-verify-scratch",
+      "hf_path": "phase5_o1_reserve_het/CL_rsv_s0/CL_rsv_s0.json",
+      "sha256": "c84c8a99fcd9f45dd16e89b1c5970181fe4f39b72dee0018ee008827ef2a4d07"
+    },
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/phase5_o1_reserve_het/arm4_het_r32_s0/adapter.npz",
+      "hf_repo": "bakali1/p4b-verify-scratch",
+      "hf_path": "phase5_o1_reserve_het/arm4_het_r32_s0/adapter.npz",
+      "sha256": "82ce57b7090e45641943cf12f407aa5bb0ffb0f2d89613a1b3f97f87a9ec5d9f"
+    },
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/phase5_o1_reserve_het/arm4_het_r32_s0/CL_rsv_het_r32_s0.json",
+      "hf_repo": "bakali1/p4b-verify-scratch",
+      "hf_path": "phase5_o1_reserve_het/arm4_het_r32_s0/CL_rsv_het_r32_s0.json",
+      "sha256": "cb7c2d0445ebcbc3ac21f883301a55a13ea2026e7042d991e39213ba151d9c62"
+    },
+    {
+      "path": "/private/tmp/tmt3_swarm_wt/s5-visuals-paper/docs/adr0006-gap-to-joint_results.md",
+      "hf_repo": null,
+      "hf_path": null,
+      "sha256": "cdcae5e1ad044efa3de4f83168da6b940a39b91a64a99deef283f5d3d9fcfb6b"
+    },
+    {
+      "path": "/private/tmp/tmt3_swarm_wt/s5-visuals-paper/docs/p5-o1-reserve-het_results.md",
+      "hf_repo": null,
+      "hf_path": null,
+      "sha256": "0cc0ad77f9637aeceb11955dff04c023d526e9e6fa6d4fc7fd21edd51584d523"
+    }
+  ],
+  "figures": [
+    {
+      "path": "docs/figures/fig1_bpb_curves.png",
+      "dimensions_px": [
+        3598,
+        1934
+      ],
+      "size_bytes": 575471,
+      "sha256": "bd338797ee062e26e6af81152072815a08e79b7386bbbb5efa29d3aa0c93e3eb",
+      "status": "VERIFIED_FULL"
+    },
+    {
+      "path": "docs/figures/fig2_routing_accuracy.png",
+      "dimensions_px": [
+        3139,
+        1883
+      ],
+      "size_bytes": 264797,
+      "sha256": "0f438d172ce3d9d157dc1b60c902c4f6774620558c2dd941a5c8ed93b0924e40",
+      "status": "VERIFIED_PARTIAL"
+    },
+    {
+      "path": "docs/figures/fig3_e49_byte_clique.png",
+      "dimensions_px": [
+        2244,
+        1324
+      ],
+      "size_bytes": 84751,
+      "sha256": "e263691c36cb79d5b7101a97738e3e5b6962a3d24d83d9bd64dcca269447b744",
+      "status": "UNAVAILABLE_EXPLICIT"
+    },
+    {
+      "path": "docs/figures/fig4_lora_dw_cosine.png",
+      "dimensions_px": [
+        2147,
+        1933
+      ],
+      "size_bytes": 197194,
+      "sha256": "ecf369620021853c0d3f0c4ce4b52e692da99738017569400e90458064c4b144",
+      "status": "VERIFIED_PARTIAL"
+    },
+    {
+      "path": "docs/figures/fig5_runtime_and_opt_speedup.png",
+      "dimensions_px": [
+        2595,
+        1410
+      ],
+      "size_bytes": 88044,
+      "sha256": "cb966ca882feba07bbf7cd0d42c820c043e791cd49cc2461abbaab3e75d0763d",
+      "status": "VERIFIED_PARTIAL"
+    }
+  ],
+  "availability_notes": {
+    "fig2_routing_accuracy.png": "HF files expose final unpinned_per_query slot counts; prefix_len 64\u21921024 per-prefix matrices were absent.",
+    "fig3_e49_byte_clique.png": "No matching E49 or byte embedding tensor/JSON path found in inspected repo file inventory.",
+    "fig4_lora_dw_cosine.png": "Cosines are materialized from adapter LoRA factors; only matching slots/shapes are compared.",
+    "fig5_runtime_and_opt_speedup.png": "CPU #44\u2013#47 benchmark JSONs were absent on inspected S1 branch; no unverified deltas plotted. Legacy ADR/P5 runs omit eval_elapsed_s, shown as unallocated residual."
+  },
+  "hf_inventory_search": {
+    "repo": "bakali1/p4b-verify-scratch",
+    "query_terms": [
+      "e49",
+      "embed",
+      "byte_clique"
+    ],
+    "matching_paths": [],
+    "meaning": "Full HF repo file inventory was searched case-insensitively; no E49/embedding candidate paths matched these terms."
+  }
+}
