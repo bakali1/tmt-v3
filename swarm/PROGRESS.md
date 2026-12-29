@@ -28,3 +28,4 @@
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | `16:28Z` (T0+3m) | `3m` | 0 | 1(boot) / 0 / 0 (D1: S1,S2,S4,S6) | 0/6 | 0 / 0 | 0 | `~10.1Gi` avail / `364G` | `7.0Gi` / `37G` | `1.6Gi` / `0.12` / `7.0G` | offline | Hub pushed `ed1664a`; Wave 1 D1 launched; `Mac M4` bootstrapping `/tmp/tmt3_swarm_wt/.venv` via `gpt-6-luna`. |
 | `16:32Z` (T0+7m) | `7m` | 0 | 0 / 0 / 0 (D1: S1–S6) | 0/6 | 0 / 0 | 0 | `24GB` (`362Gi` free) | `7.0Gi` / `37G` | `1.6Gi` / `0.12` / `7.0G` | offline | `Mac M4` `BOOTSTRAP_OK` (`Py 3.12.16`, `torch`+MPS, `mlx 0.33.0`, `tectonic 0.17.0`, HF RO `154` files); Wave 2 (`S3, S5`) launched. |
+| `16:54Z` (T0+29m) | `29m` | 2 (`S6-01`, `S6-02`) | active (`S1–S5`) | see locks | 0 / 0 | 0 | `24GB` (`362Gi` free) | `7.0Gi` / `37G` | `1.6Gi` / `0.12` / `7.0G` | offline | **`D1-S6` DONE** (`origin/wip/swarm-s6-hygiene` `8a4f74ac`, 0 deletions, `check_secrets: OK`, locks released). |
