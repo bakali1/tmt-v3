@@ -1,0 +1,100 @@
+# Adversarial Audit: Draft PR `#63` (`6cd2c8a2`) & Draft PR `#67` (`2ca9838f`)
+
+**Domain:** `D1-V1` (`issue-verifier`, task `V1-PR63-67`)  
+**Verifier:** `codex/gpt-6.3-astra` (medium, `archlinux` ONLY; zero `Mac M4` / `rima` / `flint` / `unorouter/*` / `Helium low`)  
+**Base:** `origin/main` = `3ff68a86` (merged PR `#57`), merge-base = `90d1e1b9`  
+**Mode:** Strictly read-only (`0.00 CU`, `0` PR/issue mutations, `0` edits to `main` or `src/`).
+
+## Verdict Summary
+
+| PR | Branch @ Head SHA | Verdict | Blocking Defects | Non-Blocking Findings | Merge vs `3ff68a86` | `src/` Diff vs `90d1e1b9` |
+|---|---|---|---|---|---|---|
+| `#63` | `wip/phase5-package-prep` @ `6cd2c8a2` | **`NEEDS_FIX`** | **3** | **3** | `CLEAN` | `+471/-2` (2 files) |
+| `#67` | `wip/swarm-s3-fuzz-evals` @ `2ca9838f` | **`NEEDS_FIX`** | **4** | **3** | `CLEAN` (`7/7` pairwise) | **`0` bytes** |
+
+---
+
+## Target 1 — Draft PR `#63` (`origin/wip/phase5-package-prep` @ `6cd2c8a2`) — **`NEEDS_FIX`**
+
+### Checks Table
+
+| Check | File:Line (`6cd2c8a2`) | Verdict | Evidence (repro → output) |
+|---|---|---|---|
+| Full diff & merge | `src/tmt3/moe/package.py:668-980` | PASS | `git diff 90d1e1b9..6cd2c8a2` -> 2 files, `+471/-2`; `git merge --no-commit --no-ff 6cd2c8a2` -> clean; `git diff --cached --check` clean. |
+| PR `#57` overlap | `tools/run_phase35_upcycle.py:3033-3044,3161-3178` | PASS | Changed file sets disjoint; explicit `--replay-slot 1` and `7` produced preregistration values `1` and `7`. |
+| Replay defaults | `src/tmt3/moe/package.py:889` | WARN | Preflight defaults to `7`; B2_PROTO with reservation enabled defaults to `1`; explicit `reserved_replay_slot=1` passes. |
+| Default behavior | `src/tmt3/moe/package.py:53-91` | PASS | Mock-corpus `run_cl_eval --dry-run` with omitted K vs explicit `--n-experts 4` -> identical hash prefix `70213575d0`; weights-only contract unchanged. |
+| Budget formula | `src/tmt3/moe/package.py:919-930` | PASS | `8 x 12 x 6 x (4x1280 + 3x1920) = 6,266,880` -> `12.69561384% <= 15%` (`7,404,384` cap). |
+| 15% boundary | `src/tmt3/moe/package.py:925-930` | PASS | `core_params=41779200` -> `True` (cap `6266880`); `41779199` -> `False` (cap `6266879`). |
+| Other budget boundaries | `src/tmt3/moe/package.py:925` | FAIL | `core_params=1600, budget_fraction=0.29, targets=['o'], d_model=1, n_layers=1, split_layer=0, ranks=29` -> `464` params, cap `463`, `ok=False` despite exact 29%. |
+| Invalid inputs | `src/tmt3/moe/package.py:906-925` | FAIL | `targets=[]` -> `ok=True`; `n_layers=0, split_layer=-1` -> `True`; `NaN` -> `ValueError`, `+/-Inf` -> `OverflowError`; `bool` budget accepted. |
+| Manifest persistence | `src/tmt3/moe/package.py:697-795` | **FAIL** | No manifest reader/writer, temp file, `fsync`, or `os.replace`. `validate_resumable_manifest(json.loads(json.dumps(m)))` -> `PackageError: expert_uids slot must be an integer`. |
+| Manifest integrity | `src/tmt3/moe/package.py:750-795` | **FAIL** | Duplicate UIDs rejected, **but** 8 experts with `weights_sha256={'../x':'a'*64}` accepted as resumable (missing weight coverage & arbitrary keys accepted). |
+| AdamW numeric parity | `src/tmt3/moe/package.py:826-870` | PASS | Matching NaN/Inf accepted; moved NaN, opposite Inf, finite substitution, dtype & shape mismatches rejected. |
+| AdamW keys | `src/tmt3/moe/package.py:804-816,834-848` | PARTIAL | Asymmetric missing/extra keys rejected; `verify_adamw_moment_parity({(1,'p'):{}},{(1,'p'):{}})` -> `True`; malformed `(1,)` export key -> `IndexError`. |
+| AdamW scalar export | `src/tmt3/moe/package.py:819` | **FAIL** | `step=np.array(1)` exports shape `(1,)` instead of `()`; original vs exported -> `AdamW shape mismatch`. |
+| AdamW digest | `src/tmt3/moe/package.py:821-823` | **FAIL** | `(1,'p')` and `('1','p')` collide; changing first step `1 -> 42` leaves digest unchanged; reshaping/reinterpreting identical bytes preserves digest. |
+
+### Blocking Defects (PR `#63`)
+1. **Manifest persistence & JSON round-trip (`src/tmt3/moe/package.py:697-795`):** Implement canonical slot serialization, strict JSON loading with duplicate-key detection, complete UID/weight coverage, safe identifiers, and a same-directory temp writer (`flush` + file `fsync` + `os.replace` + dir `fsync`). Add interrupted-write and corrupt-JSON tests.
+2. **Scalar AdamW corruption (`src/tmt3/moe/package.py:819`):** Preserve 0-D arrays with `np.array(value, copy=True, order="C")` and test original-vs-exported parity.
+3. **Optimizer digest collisions (`src/tmt3/moe/package.py:821`):** Hash canonical structured records containing typed UID, param name, field, dtype, shape, and tensor digest (no delimiter-based key concatenation).
+
+### Non-Blocking Findings (PR `#63`)
+- `package.py:906-925`: Validate positive `n_layers`, nonnegative `split_layer`, nonempty `targets`, and finite non-boolean `budget_fraction`; use Decimal/Fraction for exact boundaries.
+- `package.py:804,834-848`: Validate keys before sorting and share required/allowed-field validation between export and parity.
+- `package.py:889`: Document replay-slot default difference (`7` vs B2_PROTO `1`) or require callers to pass it explicitly.
+
+### Execution Coverage (PR `#63`)
+- Focused tests: `pytest -o addopts= -q tests/test_phase5_package_contract.py tests/test_p5_o1_reserve_het.py` -> **`38 passed, 2 skipped`**.
+- Full merged suite (`archlinux` `.venv`, no `torch`): **`628 passed, 344 skipped, 6 failed`** (same 6 Torch-dependent bakeoff failures reproduced on baseline archive `609 passed, 346 skipped, 7 failed`; extra baseline failure needed Git provenance unavailable in archive).
+- Torch-only paths audited statically: `tools/run_phase35_upcycle.py:3161-3193` and `tests/test_p5_o1_reserve_het.py:164-249,369-524`.
+
+---
+
+## Target 2 — Draft PR `#67` (`origin/wip/swarm-s3-fuzz-evals` @ `2ca9838f`) — **`NEEDS_FIX`**
+
+### Checks Table
+
+| Check | File:Line (`2ca9838f`) | Verdict | Evidence (repro → output) |
+|---|---|---|---|
+| Source preservation | PR diff vs `90d1e1b9` | PASS | `git diff 90d1e1b9..2ca9838f -- src/ \| wc -c` -> **`0`**. |
+| Added JSONL files | PR diff vs `90d1e1b9` | PASS | `git diff --diff-filter=A --name-only 90d1e1b9..2ca9838f -- '*.jsonl' \| wc -l` -> **`0`**. |
+| Main merge | `3ff68a86` | PASS | `git merge --no-commit --no-ff 3ff68a86` -> clean. |
+| Pairwise merges | `#61–#66, #74` | PASS | **`7/7` clean** (`6b88d192`, `d8b8e8b0`, `6cd2c8a2`, `adc680c0`, `e69af8a1`, `0f55efc9`, `77105d66`). |
+| Import shadowing | `tools/run_ast_mutants.py:346-381` | PASS | `python tools/run_ast_mutants.py --self-test` -> `2 killed, 1 survived`, shadowing PASS. |
+| Mutation discovery | `tools/run_ast_mutants.py:697-708` | PASS | `python tools/run_ast_mutants.py --dry-run` -> `60 mutants across 4 module(s)`. |
+| Source isolation | `tools/run_ast_mutants.py:411-422,723-728` | **FAIL** | Synthetic repo + absolute module path + injected `KeyboardInterrupt` during hook install -> original `return x > 0` remained mutated as `return x >= 0`. |
+| Workdir safety | `tools/run_ast_mutants.py:104-120,710-715` | **FAIL** | `_validate_workdir(root, root/'nested')` accepted the repo's ancestor, which is subsequently deleted recursively. |
+| Output safety | `tools/run_ast_mutants.py:674-676,764-767` | **FAIL** | Synthetic `--output <fake-repo>/src/x.py` overwrote Python source with JSON. |
+| Kill classification | `tools/run_ast_mutants.py:448-451` | **FAIL** | `--extra-tests missing.py` -> pytest exit `4` (`no tests ran`) reported **`killed`**, rate `1.0`. |
+| Five test suites | All added tests | PASS (with caveats) | `pytest -o addopts= -p no:cacheprovider -q -rs tests/test_{eval_v2plus,fuzz_*,mutation_hardening}.py` -> **`45 passed in 13.57s`**. |
+| Report arithmetic | `docs/fuzz_mutation_report_2026-12-29.md:20-28` | PASS | Every percentage and delta independently recomputed cleanly (`45/60 = 75%` -> `59/60 = 98.33%`, `+23.33 pp`). |
+| Survivor equivalence | `docs/fuzz_mutation_report_2026-12-29.md:30` | **FAIL** | Selected `n == 0 -> n == 1` mutant: `TableByteModel.logprobs(b'a')` -> original `(1, 256)`, mutant `(0, 256)` (**NOT equivalent**). |
+
+### Blocking Defects (PR `#67`)
+1. **Mutation path escape & interrupted restoration (`tools/run_ast_mutants.py:411-422,689,723-728`):** Reject absolute/traversal paths, enforce containment under both source roots, and wrap the entire mutation lifecycle in `try/finally`.
+2. **Destructive workdir & unrestricted output (`tools/run_ast_mutants.py:104-120,710-715,764-767`):** Create a unique owned temporary directory instead of recursively deleting a caller-selected path; reject `--output` resolving inside repo `src/` and enforce `.json`.
+3. **False mutation kills (`tools/run_ast_mutants.py:448-451`):** Classify pytest exit `0` = survived, `1` = killed, all other exits = invalid; require a passing unmutated baseline.
+4. **Incorrect equivalent-mutant claim (`docs/fuzz_mutation_report_2026-12-29.md:30`):** `n == 0 -> n == 1` breaks 1-byte input. Add a 1-byte regression assertion in `tests/test_mutation_hardening.py:82-90`, rerun mutation analysis, and update the report.
+
+### Non-Blocking Findings (PR `#67`)
+- `tests/test_eval_v2plus.py:302-306`: Compares two builds with the **same seed** while claiming seed-independent offsets; compare across different seeds.
+- `tools/build_eval_v2plus.py:465-484`: Accepts empty training blobs (`zero_overlap=True`) and has a redundant type check after `bytes` conversion.
+- `tests/test_mutation_hardening.py:161-186`: Tests excluded MoE buffers without a positive control for included buffers.
+
+### Report Arithmetic Reconciliation (`docs/fuzz_mutation_report_2026-12-29.md:20-28`)
+
+| Module | Baseline | Post-hardening | Delta |
+|---|---:|---:|---:|
+| Router | `13/15 = 86.67%` | `15/15 = 100%` | `+13.33 pp` |
+| Package | `10/15 = 66.67%` | `15/15 = 100%` | `+33.33 pp` |
+| CE ruler | `10/15 = 66.67%` | `14/15 = 93.33%` | `+26.67 pp` |
+| T0 cache | `12/15 = 80%` | `15/15 = 100%` | `+20.00 pp` |
+| **Total** | **`45/60 = 75%`** | **`59/60 = 98.33%`** | **`+23.33 pp`** |
+
+*(Historical kill counts could not be independently re-authenticated because original mutation JSON artifacts were unavailable.)*
+
+## Cleanup Verification
+- All temporary worktrees and `/tmp/v1_pr63_*` / `/tmp/v1_pr67_*` scratch dirs removed cleanly.
+- All `V1` hub locks (`v1-pr63-astra`, `v1-pr67-astra`) released cleanly.
