@@ -62,3 +62,35 @@
 - GPU VRAM returned to **`4027 MiB / 4096 MiB` free**, zero stray GPU processes.
 - Root checkout `/home/baku/Projects/new-llm/tmt-v3` remains clean on `wip/phase4b-v2...origin/wip/phase4b-v2`.
 - **No code bugs discovered.**
+
+---
+
+## Batch 2 Final Verification (2026-12-29 — Queue `9/9 DONE`)
+
+### Verified Git Refs
+
+| Ref | SHA |
+|---|---|
+| `origin/wip/fix-37-38-39-40-moe-guards` (PR `#62`) | `d8b8e8b04524f01459cd68cbd899856096398fe2` |
+| `origin/wip/fix-48-50-53-bench` (PR `#65`) | `e69af8a1648dc2c7ed53445f9737dbbf207d5d92` |
+| `origin/wip/fix-59-54-55-slop` (PR `#66` final) | `0f55efc9370a556ffe006f3e5c05f34e560d07e8` |
+
+### Batch 2 Results Summary
+
+| ID | Branch / SHA | Result | Key Metrics | Wall Time | Sampled Peak VRAM |
+|---|---|---|---|---:|---:|
+| **RIMA-07** | PR `#62` `d8b8e8b0` | **PASS** | **`86 passed in 412.81s (0:06:52)`**; CUDA router fwd/bwd loss `0.088837`, grad norm `0.067803` (`16.3 MiB` PyTorch peak allocated) | `418.765 s` | `46 MiB` |
+| **RIMA-08** | PR `#65` `e69af8a1` | **PASS** | **`26 passed in 431.29s (0:07:11)`**; frozen-slot smoke `frozen_all_bit_equal: true`, `frozen_max_abs_diff: 0.0`, `data_ptr_unchanged: true`, `unlocked_changed: true` (42 zeroed grad rows) | `434.135 s` | `10 MiB` |
+| **RIMA-09 (delta)** | PR `#66` `0f55efc9` | **PASS** | **`22 passed in 5.91s`** (`tests/test_s2_05_phase4b_integrity.py`) | `7.957 s` | `10 MiB` |
+| **RIMA-05** | `rima` local repo | **PASS** | Read-only inventory clean (`0` deletions); root on `wip/phase4b-v2` @ `6bad51f` | — | — |
+
+### Detailed Notes
+- **RIMA-07 (`d8b8e8b0`):** `pytest --tb=short tests/test_s2_moe_guards.py tests/test_phase4b_moe.py tests/test_phase5_package_contract.py` → **`86 passed in 412.81s (0:06:52)`**, zero CUDA tracebacks. First router sanity snippet used unsupported kwarg `aux_loss_alpha`; corrected to `aux_alpha` and passed on `cuda:0`.
+- **RIMA-08 (`e69af8a1`):** `pytest --tb=short tests/test_s2_04_eval_bench.py tests/test_mixed_rank_dispatch.py tests/test_t0_cache.py` → **`26 passed in 431.29s (0:07:11)`**, zero CUDA tracebacks. Frozen-slot smoke passed with exit `0`.
+- **RIMA-09 delta (`0f55efc9`):** `pytest --tb=short tests/test_s2_05_phase4b_integrity.py` → **`22 passed in 5.91s`**, zero CUDA tracebacks.
+- **RIMA-05 (read-only hygiene snapshot, `0` deletions):**
+  - Root status: `## wip/phase4b-v2...origin/wip/phase4b-v2` (`6bad51f`), clean and unchanged.
+  - Worktrees: root + pre-existing `/home/baku/.t3/worktrees/tmt-v3/...` worktrees; none of the temporary RIMA worktrees remain; `/tmp/tmt3_swarm_wt` absent.
+  - Disk: `/` `457G` total / `261G` used / **`173G` avail (`61%`)**; `/tmp` `5.8G` total / `1.5G` used / **`4.4G` avail (`25%`)**.
+  - Final GPU: `NVIDIA GeForce MX150, 4027 MiB, 4096 MiB, 29°C`.
+- **No CUDA bugs discovered across all `9/9` `PENDING_RIMA.md` entries.**
