@@ -947,7 +947,9 @@ def run_trace(
         return context
 
     end_to_end = end_to_end_recall(core, eval_queries, context_for)
-    no_store = end_to_end_recall(core, eval_queries, lambda q: _query_prompt(q.fact_id))
+    no_store = end_to_end_recall(
+        core, eval_queries, lambda q: f"{q.fact_id}{_query_prompt(q.fact_id)}"
+    )
     lexical = raw_lexical_recall(wake.written, eval_queries, fact_slots=wake.fact_slots, k=k)
 
     return TraceResult(

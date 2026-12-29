@@ -635,11 +635,17 @@ def _overlap_guard(
                 f"{s.domain!r}: overlapping slices make the SE dishonest")
         seen[data] = s.domain
         train = _effective_train(s, train_data)
-        if train is not None and data in train:
-            raise OverlapError(
-                f"slice {s.domain!r} is reachable from the training bytes: "
-                "reserving bytes you also train on measures memorization, "
-                "not generalization")
+        if train is not None:
+            if data in train:
+                raise OverlapError(
+                    f"slice {s.domain!r} is reachable from the training bytes: "
+                    "reserving bytes you also train on measures memorization, "
+                    "not generalization")
+            if _has_partial_byte_overlap(data, train):
+                raise OverlapError(
+                    f"slice {s.domain!r} has partial byte overlap with the "
+                    "training bytes: reserving bytes that overlap training "
+                    "data measures memorization, not generalization")
         if mode == SLICE_MODE_DISJOINT:
             has_span = s.start is not None and s.end is not None
             if has_span:
