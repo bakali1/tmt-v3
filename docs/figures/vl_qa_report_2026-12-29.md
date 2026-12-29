@@ -60,3 +60,14 @@
 - **Verified citations (15 HTTP-200 records from `origin/wip/swarm-s4-research:docs/research/verified_papers.json` @ `6d0b061c`):** `arXiv: 4`, `ACL Anthology: 4`, `OpenAlex: 3`, `Semantic Scholar: 4`.
 - **Native secret scan (`archlinux`):** `bash tools/check_secrets.sh` exit 0.
 - **Note on OpenCode VL:** Earlier runs confirmed `opencode/nemotron-3.5-super-vl-free` lacked image input on `archlinux` and hit free-tier limits on `mac_m4`; all final pixel inspections were performed via native multimodal `read_file`.
+
+## S5-04c Round-3 Final Closeout — `fig6` & 10-Page Preprint PDF QA (`f53d473`)
+
+- **Commit inspected:** `f53d47348833113c8378acb8d68367bb777e631a` (pushed on `origin/wip/swarm-s5-visuals-paper`).
+- **`fig6_swarm_verification_and_falsification.png` (`3555 × 2369 px`, `276,238 bytes`, `VERIFIED_FULL`):** **`PASS`** — Panel A cleanly displays baseline vs post-hardening AST mutation kill rates across all 12 modules (`117/180 = 65.00% → 173/180 = 96.11%`, `+31.11 pp`); Panel B cleanly summarizes `0.00 CU` neural falsification and Wave-1 CU pruning (`34.00 → 18.00 CU`, `I-07 −4 CU`, `I-08 −12 CU`, `187.61 CU headroom / 205.61 CU available`). Zero overlap or clipping.
+- **Preprint PDF (`tmt3_phase35_5_report.pdf`, 10 pages, `2,244,104 bytes`):** **`PASS` across all 10 pages** via direct multimodal `read_file` (`tectonic 0.17.0` exit 0, 0 warnings/errors, raw LaTeX token assertion PASS).
+  - Embedded figures: `fig1` (`VERIFIED_FULL`), `fig2` (`VERIFIED_PARTIAL`), `fig3` (`VERIFIED_FULL`), `fig4` (`VERIFIED_PARTIAL`), `fig5_pr44_47_runtime` (`VERIFIED_FULL`), `fig6` (`VERIFIED_FULL`).
+  - Integrated milestones (Table 3): `V1-R4`, `S2-12`, `S1-RIMA`, `S3-01..06`, `S4-04..08`, `S6-03` — preserving source-file nuances (S2's 4 environment-baseline failures + 5 setup errors with 0 regressions; S6's 4 proposed candidate `RESULTS.md` rows).
+  - Grounding verifier (`tools/verify_report_numbers.py`): **`175/175 PASS`** (`docs/paper/verification_output.txt`).
+  - Verified citations: **15 HTTP-200 records** (`arXiv: 4`, `ACL Anthology: 4`, `OpenAlex: 3`, `Semantic Scholar: 4`).
+- **Native secret scan (`archlinux`):** `bash tools/check_secrets.sh` exit 0 (`OK`). All PNGs/PDF `< 5 MB`, zero `*.jsonl` tracked.
