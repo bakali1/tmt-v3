@@ -26,7 +26,7 @@ def benchmark(root, *, centered=True):
     cl, ev, shift = _make_fake_cl_dirs(root)
     for i, path in enumerate([cl / f"t{k}.txt" for k in (1, 2, 3)] +
                              [cl / "fw_retain_eval.txt", ev / "probe_a.txt", shift / "probe_s.txt"]):
-        blob = (f"held out domain {i}. " * 8000).encode()[:128000]
+        blob = "".join(f"d{i}r{j:05d}x " for j in range(13000)).encode()[:128000]
         path.write_bytes((path.read_bytes() + b"\n\n" if i < 3 else b"") + blob)
     args = p35.build_parser().parse_args([
         "--mode", "cl_eval", "--cl-arm", "B2_PROTO",
