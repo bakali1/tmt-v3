@@ -1,0 +1,64 @@
+# `rima` MX150 (`sm_61`) CUDA Verification — Batch 1 (2026-12-29)
+
+- **Host:** `rima` (`b4d8eed4-9b42-497f-94d5-d5512eb65650`)
+- **GPU:** `NVIDIA GeForce MX150`, compute capability **`6.1`**, `4027 MiB / 4096 MiB` free before and after, `29°C`
+- **Runtime:** Python `3.12.16`, PyTorch `2.7.1+cu126`, CUDA `12.6`, Triton `3.3.1` (`/home/baku/Projects/new-llm/tmt3/.venv-gpu-torch/bin/python`)
+- **Serialization:** strictly 1 CUDA worker at a time via `hub_lock.py` (`--host rima --heavy`) + `flock /tmp/rima_mx150.lock`
+- **Compute Budget:** **`0.00 CU`** (zero Colab launches, zero PRs/Issues opened, root checkout `wip/phase4b-v2` untouched)
+- **Held entries (deferred):** `RIMA-05` (S6 local branch inventory), `RIMA-07` (PR `#62`), `RIMA-08` (PR `#65`)
+
+## Verified Git Refs
+
+| Ref | SHA |
+|---|---|
+| `origin/main` | `3ff68a86ffc682acd41fef19f2c1dc71016c7e23` |
+| `origin/wip/fix-36-triton-hook-guards` (PR `#64`) | `adc680c096bb679aa6727effcd42f426b40b6bcd` |
+| `origin/wip/fix-p0-p1-p2-guards` (PR `#61`) | `6b88d192639c91fff7a609938ae5bf368ac4193d` |
+| `origin/wip/fix-59-54-55-slop` (PR `#66`) | `d263f91dc9de2e5a6a2d6d879b3d4f0c87ca5162` |
+
+## Batch 1 Results Summary
+
+| ID | Branch / SHA | Result | Key Metrics | Wall Time | Peak VRAM |
+|---|---|---|---|---:|---:|
+| **RIMA-01** | `origin/main` `3ff68a86` | **PASS** | 130 collected, 100% no failures; CUDA optimizer smoke loss `0.8149505257606506`, grad norm `0.8824366927146912` | `389.240 s` | `16.27 MiB` (smoke) |
+| **RIMA-02** | `origin/main` `3ff68a86` | **PASS** | `ce_ngram_cache` CPU **`4.1027×`**, `eval_token_reuse --device cuda` **`1.0590×`**, `mixed_rank_dispatch` CPU loss `5.55809736` | `45.215 s` total | not instrumented |
+| **RIMA-03** | PR `#64` `adc680c0` | **PASS** | **`18 passed, 0 failed, 0 skipped`** on real MX150 `sm_61` + Triton `3.3.1` | `20.465 s` (`17.45 s` pytest) | not instrumented |
+| **RIMA-04** | `origin/main` `3ff68a86` | **PASS (eager `fp16-amp`)** | `verify_t4.py --cpu-smoke` `ok: true`; CUDA `fp16-amp` packed-vs-grouped diff **`0.0`** (fwd & grad, all 7 targets). `torch.compile` N/A on `sm_61` (`GPUTooOldForTriton`). | `7.466 s` (parity) | `17.08 MiB` |
+| **RIMA-06** | PR `#61` `6b88d192` | **PASS** | 21 collected, 100% no failures; CUDA AdamW exception-restore **`0.0`** max diff (`fused=False` and `fused=True`) | `20.133 s` | `0.352 / 0.396 MiB` |
+| **RIMA-09** | PR `#66` `d263f91d` | **PASS** | 82 collected, 100% no failures | `718.528 s` | not instrumented |
+
+## Detailed Findings & Commands
+
+### RIMA-01 — Combined `#44–#47` Main Pytest + CUDA Smoke (`3ff68a86`)
+- Command: `flock /tmp/rima_mx150.lock env PYTHONPATH=src:tools:tests /home/baku/Projects/new-llm/tmt3/.venv-gpu-torch/bin/python -m pytest -q tests/test_mixed_rank_dispatch.py tests/test_t0_cache.py tests/test_ce_ruler.py tests/test_phase35_upcycle.py tests/test_run_phase3.py`
+- Result: 130 collected (via separate `--collect-only`), progress reached 100% with zero failure output in `389.240 s`. *(Note: quiet pytest omitted its numeric summary line.)*
+- CUDA optimizer smoke (`cuda:0`, forward + backward + optimizer step + synchronize): loss `0.8149505257606506`, grad norm `0.8824366927146912`, peak allocated VRAM **`16.27 MiB`**.
+
+### RIMA-02 — Micro-Benchmarks (`3ff68a86`)
+- `tools/bench_ce_ngram_cache.py` (CPU): `18.980646 s → 4.626343 s` (**`4.1027×`**), max delta `0`, underlying calls `12 → 3` (`24.144 s` wall).
+- `tools/bench_eval_token_reuse.py --device cuda`: `0.241353 s → 0.227914 s` (**`1.0590×`**), max delta `0` (`9.064 s` wall).
+- `tools/bench_mixed_rank_dispatch.py` (CPU single-thread FP32 fixture): ranks `[32,16,16,16]`, route `0` mean `0.1635624 s`, route `2` mean `0.1579723 s`, both last losses `5.55809736` (`12.007 s` wall).
+
+### RIMA-03 — Issue `#36` Triton FP32 `_forward_hooks` Guards (PR `#64`, `adc680c0`)
+- Command: `flock /tmp/rima_mx150.lock env PYTHONPATH=src:tools:tests /home/baku/Projects/new-llm/tmt3/.venv-gpu-torch/bin/python -m pytest -v tests/test_fix_36_triton_hook_guards.py tests/test_fix_34_swiglu_hook_guard.py`
+- Result: **`18 passed, 0 failed, 0 skipped`** in `17.45 s` (`20.465 s` wall). All CUDA/Triton tests executed directly on MX150 `sm_61` + Triton `3.3.1` with zero skips.
+
+### RIMA-04 — Mixed-Rank Packed-vs-Grouped Parity & `verify_t4.py` (`3ff68a86`)
+- `tools/verify_t4.py --cpu-smoke`: **`PASS`** (`cpu_smoke_r16` and `cpu_smoke_mixed` both `ok: true`).
+- CUDA `fp16-amp` packed-vs-grouped parity (`_MixedRankBlockExperts`, mixed ranks `[32,16,16,16]`): all 7 targets had forward max abs diff **`0.0`** and gradient max abs diff **`0.0`**, peak allocated VRAM **`17.08 MiB`**, elapsed `7.466 s`.
+- **`torch.compile` limitation (hardware, not a bug):** Inductor raised `torch._inductor.exc.GPUTooOldForTriton: Found NVIDIA GeForce MX150 ... CUDA Capability 6.1`; Triton GPU compilation via Inductor requires compute capability `>= 7.0` (warning: `"Not enough SMs to use max_autotune_gemm mode."`). `torch.compile` parity remains a T4/Colab (`sm_75`) verification item.
+
+### RIMA-06 — P0/P1/P2 Guards & CUDA AdamW Exception-Restore (PR `#61`, `6b88d192`)
+- Command: `flock /tmp/rima_mx150.lock env PYTHONPATH=src:tools:tests /home/baku/Projects/new-llm/tmt3/.venv-gpu-torch/bin/python -m pytest -q tests/test_s2_p0_p1_p2_guards.py`
+- Result: 21 collected, progress reached 100% with zero failure output in `20.133 s`.
+- CUDA AdamW exception-restore smoke (`#58`/`#60`): **PASS** for both `fused=False` (`0.352 MiB` peak VRAM) and `fused=True` (`0.396 MiB` peak VRAM); unselected parameter and moment max diff after restoration **`0.0`** for both.
+
+### RIMA-09 — Phase 4b Integrity & MoE (PR `#66`, `d263f91d`)
+- Command: `flock /tmp/rima_mx150.lock env PYTHONPATH=src:tools:tests /home/baku/Projects/new-llm/tmt3/.venv-gpu-torch/bin/python -m pytest -q tests/test_s2_05_phase4b_integrity.py tests/test_phase4b_moe.py`
+- Result: 82 collected, progress reached 100% with zero failure output in `718.528 s`.
+
+## Cleanup & Hygiene
+- Removed all 4 temporary worktrees (`rima-main`, `rima-pr64`, `rima-pr61`, `rima-pr66`) and `/tmp/tmt3_swarm_wt/rima_04_parity.py`, and pruned worktree metadata.
+- GPU VRAM returned to **`4027 MiB / 4096 MiB` free**, zero stray GPU processes.
+- Root checkout `/home/baku/Projects/new-llm/tmt-v3` remains clean on `wip/phase4b-v2...origin/wip/phase4b-v2`.
+- **No code bugs discovered.**
