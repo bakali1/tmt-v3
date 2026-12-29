@@ -307,6 +307,44 @@ Executed on **`rima`** (`NVIDIA GeForce MX150`, `cuda:0`, `PyTorch 2.7.1+cu126`,
 
 **Cross-Model Audit (`s4-10-audit-deepseek`, `opencode/deepseek-v4.1-flash-free`, `WARN`):** Verified `schema`/integrity, exact 6-decimal raw↔summary match, zero NaN/Inf, `peak_vram_mib = 206.53 < 512`, `init_cos_min = 0.999948`, exact latency speedups (`L=64: 55.942×`), zero leakage, and `check_secrets: OK` (exit `0`, zero blobs). Flagged the two real nuances recorded above: missing `proto_assign()` in Probe A (`router.py:828` ignores `labels`) and approximate (not exact) `fp16-amp` vs `fp32` parity at `10%` spike.
 
+---
+
+## 15. `S4-11` Real `MoERouter.proto_assign()` MX150 Probe (`I-18`) & Original `I-07` Reconciliation
+
+Executed on **`rima`** (`NVIDIA GeForce MX150`, `cuda:0`, `PyTorch 2.7.1+cu126`, peak VRAM **`206.56 MiB < 512 MiB`**, `4027 MiB` free afterward, `7.986 s`, commits `0b8d041` + `93950b0`; zero edits to `src/`).
+
+### 15.1 Part A — `I-18` with Real Host-Side `proto_assign()` (all `4/4` slots filled)
+
+| `L` | `filled` | `OOD acc` | `collision` | `load_ratio` | `dead_frac` | `ms/query` | Speedup vs `L=1024` |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| `16` | `4.0` | `0.240` | `0.760` | `3.958` | `0.667` | `0.9052` | `5.025×` |
+| `32` | `4.0` | `0.243` | `0.757` | `3.736` | `0.667` | `0.8932` | `5.092×` |
+| `64` | `4.0` | `0.274` | `0.726` | `3.833` | `0.667` | `0.9627` | `4.724×` |
+| `128` | `4.0` | `0.267` | `0.733` | `3.903` | `0.500` | `1.0011` | `4.543×` |
+| `256` | `4.0` | `0.490` | `0.510` | `2.847` | `0.333` | `1.2129` | `3.750×` |
+| **`512`** | `4.0` | **`0.628`** | **`0.372`** | `1.833` | `0.167` | `1.9733` | **`2.305×`** |
+| `1024` | `4.0` | `0.562` | `0.438` | `1.583` | `0.000` | `4.5483` | `1.000×` |
+
+**Finding:** With real `proto_assign()` filling all `4/4` slots, short prefixes **`L=16..128` collapsed** under RST/code-like OOD confounds (`0.240–0.274`, `load_ratio 3.74–3.96`). Accuracy peaked at **`L=512` (`0.628`, `2.305×` speedup)** on a random-init frozen backbone — still below the `0.70` gate. **`I-18` stays `TIGHTENED / GATED` (do not spend `8.00 CU` on `L=64` until re-tested on a *trained* Phase 3.5 checkpoint at `L=256/512`).**
+
+### 15.2 Part B — Reconciliation of `I-07` vs `I-07-locked`
+
+To prevent conflating two distinct schedules:
+1. **Original `I-07` (`ideas_draft_nemotron.md:87–93`):** *upward `sim_threshold` annealing* (`0.75 → 0.8125 → 0.88`) across stages in `router.py` with `reserve_replay_slot=1`.
+2. **`I-07-locked` (`S4-06` / `S4-07`, `KILLED`):** downward cosine annealing + locked-slot non-oracle similarity routing (`-0.0941` acc even under frozen encoder).
+
+| Schedule (`reserve_replay_slot=1`) | `filled_slots` | `non_replay_collisions` | `replay_recall` | `routing_purity` | `load_ratio` |
+|---|---:|---:|---:|---:|---:|
+| `fixed_08125` | `8.0` | **`0.000`** | **`1.000`** | `0.095` | `1.422` |
+| `upward_075_08125_088` | `8.0` | **`0.000`** | **`1.000`** | `0.095` | `1.422` |
+
+**Verdict:** Both **Original `I-07`** (identical to `fixed_08125`; `reserve_replay_slot=1` already gives `0.000` non-replay collisions and `1.000` replay recall) and **`I-07-locked`** (`KILLED`) stay **excluded from paid Wave 1**.
+
+**Cross-Model Audit (`s4-11-audit-deepseek`, `opencode/deepseek-v4.1-flash-free`, `WARN`):**
+- **Part A (`I-18`): `PASS`** — all 21 runs filled `4/4` slots via real `proto_assign()`, exact raw↔summary match, zero NaN/Inf, `peak_vram_mib = 206.56 < 512`, zero eval leakage, `L=16..128` collapsed (`0.240–0.274`), `L=512` peaked (`0.628`, `2.305×` speedup; high seed variance noted: `std 0.267/0.276` at `L=512/1024`).
+- **Part B (Original `I-07`): `WARN` (reproducibility fix applied)** — confirmed `reserve_replay_slot=1` genuinely protects slot 1 (`replay_recall=1.0`, `non_replay_collisions=0.0`, `task_mask[rslot]=False`), and caught that committed line 246 mutated frozen `RouterConfig` (`FrozenInstanceError`); patched to `dataclasses.replace(router.config, sim_threshold=float(thr))` without altering `src/`. (Re-run confirmation optional before any future revisit of upward annealing.)
+
+
 
 
 

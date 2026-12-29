@@ -243,7 +243,8 @@ def run_part_b_original_i07(device: torch.device) -> dict:
 
             # 3-stage drift trace: clean -> moderate drift + fw_replay -> heavy OOD drift + synth.
             for stage_idx, thr in enumerate(thrs):
-                router.config.sim_threshold = float(thr)
+                from dataclasses import replace as _dc_replace
+                router.config = _dc_replace(router.config, sim_threshold=float(thr))
                 noise_scale = (0.18, 0.34, 0.52)[stage_idx]
                 active_domains = (3, 5, 6)[stage_idx]
                 replay_src = ("none", "fw_replay", "synth")[stage_idx]
