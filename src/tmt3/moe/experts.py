@@ -1282,7 +1282,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         return captured["hidden"].mean(dim=1).detach()
 
     def _check_early_exit_parity(self, model, ids, layer: int) -> float:
-        """Check parity once per ``(model_instance, layer)`` identity pair."""
+        """Check parity once per ``(model_instance, layer, shape)`` key."""
         current = (
             self._early_exit_parity_model_ref()
             if self._early_exit_parity_model_ref is not None
@@ -1296,7 +1296,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             except TypeError:
                 self._early_exit_parity_model_ref = None
                 self._early_exit_parity_model_fallback = model
-        key = (id(model), int(layer))
+        key = (id(model), int(layer), tuple(int(d) for d in ids.shape))
         if key in self._early_exit_parity:
             return self._early_exit_parity[key]
         early = self._early_exit_keys(model, ids, layer)

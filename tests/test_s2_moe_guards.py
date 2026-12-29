@@ -95,7 +95,27 @@ def test_early_exit_parity_checks_multiple_rows(monkeypatch):
 
 
 @requires_torch
-@pytest.mark.parametrize("rslot", [None, 0])
+def test_early_exit_parity_reruns_when_seq_len_changes(monkeypatch):
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = arms.build_arm_stack(model, "B2_PROTO", seed=0)
+    parity_calls = []
+    original_check = stack._check_early_exit_parity
+
+    def check(m, ids, layer):
+        parity_calls.append(tuple(int(d) for d in ids.shape))
+        return original_check(m, ids, layer)
+
+    monkeypatch.setattr(stack, "_check_early_exit_parity", check)
+    ids_16 = torch.full((1, 16), 7, dtype=torch.long)
+    ids_32 = torch.full((1, 32), 7, dtype=torch.long)
+    stack.extract_keys(model, ids_16, layer=1)
+    stack.extract_keys(model, ids_32, layer=1)
+    assert len(stack._early_exit_parity) == 2
+    assert parity_calls == [(1, 16), (1, 32)]
+
+
+@requires_torch
+@pytest.mark.parametrize("rslot", [None, 0, 1])
 @pytest.mark.parametrize("update", [False, True])
 def test_proto_router_rejects_empty_task_mask(rslot, update):
     valid_router = router.MoERouter(
