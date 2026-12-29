@@ -185,7 +185,7 @@ def test_delta_block_linear_triton_fast_path_eligible_without_hooks(monkeypatch,
     eager_out = block._linear(x, lin)
     eager_out.pow(2).mean().backward()
     eager_grad = lin.weight.grad.detach().clone()
-    block.zero_grad(set_to_none=True)
+    lin.zero_grad(set_to_none=True)
     x.grad = None
 
     calls: list[str] = []
