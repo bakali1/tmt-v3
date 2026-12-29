@@ -111,3 +111,52 @@ Full null controls, module touchpoints, and kill switches are detailed in [`docs
 3. Complete contract design for `K=8 → K=16+` in `src/tmt3/moe/package.py` before running any `K>8` GPU experiment.
 4. Keep `I-31` scoped to **MLX / GPU backends only** — do not chase grouped LoRA dispatch speedups on Torch CPU.
 
+---
+
+## 8. `S4-04` Real PyTorch Neural Simulation Results & Independent Audit
+
+Both remaining closed-form scripts from `S4-03b` were replaced with **real PyTorch `nn.Module` + `AdamW` simulations** executed on **Mac M4** (`Python 3.12.16`, `PyTorch 2.16.0`, CPU, `0.00 CU`, commits `59b7fbd` + `ec869ed`), then **independently audited** by `opencode/nemotron-3.5-super-vl-free` on `archlinux` (**`PASS` with disclosed methodology warnings**; `0` non-finite values, `0` summary↔raw mismatch, `0` leakage, `check_secrets: OK`).
+
+### 8.1 `I-21 × I-16`: Weight-Tied `[256, 64]` Byte LM from Collapsed `E49` Cone (`9.206 s`, seeds `0, 1, 2`)
+
+Initial `E49` trio (`0x7b` `'{'`, `0x09` `'\t'`, `0x0d` `'\r'`) pairwise cosine: **`0.999977 ± 0.000001`** (raw min `0.99997592 >= 0.99995`, matching `S5-04a` anchor `0.999951–0.999961`; norm `4.08` vs `1.65`). `80` AdamW steps, `lr=3e-3`, `ANCHOR_LAMBDA=2.0`, `I16_MAX_WEIGHT=4.0`.
+
+| Spike | Arm | Rare ΔCE (mean ± std) | Common ΔCE (mean ± std) | Worst E49 ΔCE | Final Cone `cos_min` | Cone Norm Drift |
+|---:|---|---:|---:|---:|---:|---:|
+| `0.26%` | `unconstrained` | `+0.638 ± 0.888` | `-4.012 ± 0.112` | `+0.862` | `0.999631` | `-0.193` |
+| `0.26%` | `i21_anchor` | `+1.248 ± 0.354` | `-4.013 ± 0.112` | `+1.438` | **`0.999947`** | **`-0.026`** |
+| `0.26%` | `i16_calib` | **`-0.604 ± 0.516`** | `-4.006 ± 0.112` | **`-0.391`** | `0.999260` | `-0.136` |
+| `0.26%` | `i21_plus_i16` | `-0.581 ± 0.505` | `-4.006 ± 0.112` | `-0.387` | **`0.999848`** | **`-0.045`** |
+| `10.0%` | `unconstrained` | `-3.416 ± 0.359` | `-4.339 ± 0.062` | `-3.251` | `0.999848` | `-0.237` |
+| `10.0%` | `i21_anchor` | `-3.409 ± 0.346` | **`-4.340 ± 0.060`** | `-3.246` | **`0.999938`** | **`-0.158`** |
+| `10.0%` | `i16_calib` | `-4.394 ± 0.417` | `-4.131 ± 0.108` | `-4.256` | `0.999618` | `-0.248` |
+| `10.0%` | `i21_plus_i16` | **`-4.405 ± 0.408`** | `-4.127 ± 0.106` | **`-4.267`** | `0.999794` | `-0.184` |
+
+### 8.2 `I-18`: 2-Layer Byte-Sequence Transformer + Centered L6 Prototype Router (`10.559 s`, seeds `0, 1, 2`)
+
+Trained `45` AdamW steps (`lr=5e-3`) on clean `L=128` sequences across 4 domains (`prose`, `code`, `rst_docs`, `structured_json`); evaluated on held-out sequences with adversarial RST/code-like OOD prefix confounds (`CONFOUND_PREFIX`, `collision_rate == 1 - ood_accuracy` exact across all 28 rows).
+
+| `L` | Best Rule | `ood_accuracy` (mean ± std) | `collision_rate` | `load_ratio` | `dead_frac` | `norm_entropy` |
+|---:|---|---:|---:|---:|---:|---:|
+| `16` | `margin_gated` | `0.557 ± 0.179` | `0.443` | `2.208` | `0.083` | `0.697` |
+| `32` | `margin_gated` | `0.706 ± 0.269` | `0.294` | `2.000` | `0.000` | `0.747` |
+| `64` | `margin_gated` | **`0.943 ± 0.031`** | **`0.057`** | **`1.219`** | **`0.000`** | **`0.989`** |
+| `128` | `single_window_mean` / `multi_anchor` | `0.792 ± 0.241` | `0.208` | `1.833` | `0.083` | `0.792` |
+| `256` | `margin_gated` | `0.615 ± 0.180` | `0.385` | `2.469` | `0.250` | `0.595` |
+| `512` | `trimmed_mean` | `0.914 ± 0.122` | `0.086` | `1.344` | `0.083` | `0.915` |
+| `1024` | `trimmed_mean` | **`0.961 ± 0.032`** | **`0.039`** | **`1.156`** | **`0.000`** | **`0.993`** |
+
+### 8.3 Updated Verdicts Relative to `S4-03b` Closed-Form Toys
+
+- **`I-21` (E49 frozen-base anchor): `TIGHTENED`** — Preserves cone geometry (`0.999947` vs `0.999631` at `0.26%`, norm drift `-0.026` vs `-0.193`), **but** hurts rare CE when used alone at `0.26%` (`+1.248` vs `+0.638`). Pair with `I-16`.
+- **`I-16` (inverse-freq rare-byte calibration): `TIGHTENED` *(flipped back from `KILLED`!)*** — Cuts rare CE sharply at both `0.26%` (`-0.604` vs `+0.638`) and `10%` (`-4.394` vs `-3.416`), **but** carries a `+0.209` common-byte penalty vs unconstrained at `10%` spike. Combining **`I-21 + I-16`** dominates at `0.26%` (`-0.581` rare ΔCE, cone `0.999848`, norm drift `-0.045`).
+- **`I-18` (short-prefix routing): `TIGHTENED`** — Fails at `L=16` (`0.557 < 0.70`) and exhibits positional-extrapolation fragility at `L=256` (`0.615`); strongest at **`L=64` (`margin_gated`, `0.943`)** and **`L=1024` (`trimmed_mean`, `0.961`)**. Updated pre-reg gate: require `L >= 64` (or `trimmed_mean` for long prefixes) and test OOD lengths outside training `L`.
+
+### 8.4 Independent Cross-Model Audit Caveats (`s4-04-audit-nemo`, `PASS`)
+
+1. `neural_i21_i16_e49.py`: `eval_batches` floors rare rate at `max(spike, 0.05)` so baseline `0.26%` train is evaluated on `5%` rare mix (deltas remain internally consistent).
+2. `neural_i21_i16_e49.py`: `I-16` weight is capped at `I16_MAX_WEIGHT = 4.0` (binds at `0.26%`, where uncapped `sqrt` would be `~19.6`).
+3. `neural_i18_prefix_ood.py`: encoder trains only on `L=128`; `L=256..1024` are out-of-distribution sinusoidal length extrapolations.
+4. `neural_i18_prefix_ood.py`: seed `2` exhibits higher collapse at `L=128/256` (`dead_expert_fraction` up to `0.5`, `load_ratio` up to `3.78`).
+
+
