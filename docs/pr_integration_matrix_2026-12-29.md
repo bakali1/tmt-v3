@@ -8,7 +8,7 @@
 
 | PR | Branch | Verified Head SHA | Files | Notes |
 |---:|---|---|---:|---|
-| #64 | `wip/fix-36-triton-hook-guards` | `adc680c0` | 3 | S1 (`#36`, `[NEEDS rima MX150 SMOKE]`) |
+| #64 | `wip/fix-36-triton-hook-guards` | `adc680c0` | 3 | S1 (`#36`, `[NEEDS rima MX150 SMOKE]`; pushed `origin/` PR head — local unpushed `archlinux` ref `3964e089` diverges by 1 test line) |
 | #62 | `wip/fix-37-38-39-40-moe-guards` | `e803f4a26171f8aeb0de3f3cb05d68a6aaa98e4d` | 4 | S2 (`#37–#40`, `V1-R3` verified) |
 | #63 | `wip/phase5-package-prep` | `6cd2c8a2` | 2 | S1 (Phase 5 `package.py` prep) |
 | #61 | `wip/fix-p0-p1-p2-guards` | `6b88d192` | 7 | S2 (`#58, #60, #49, #51, #52, #56`, Bash 3.2 `check_secrets.sh`) |
