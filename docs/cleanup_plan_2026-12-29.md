@@ -1,12 +1,13 @@
 # Cleanup Plan — Read-Only Multi-Host Repository, Worktree & HF Inventory (`2026-12-29`)
 
-- **Base commit:** `90d1e1b94ebf6a07e5315f8ff8107ce0a02f00d2` (`origin/main`, post-PRs `#41–#47`)
+- **Base commit:** `90d1e1b94ebf6a07e5315f8ff8107ce0a02f00d2` (`origin/main`, post-PRs `#41–#47`; inventory snapshot base. Current `origin/main` is now `3ff68a86` after PR `#57` merged — see PRs snapshot below.)
 - **Prior inventory:** `origin/wip/swarm-s6-cleanup-plan:docs/cleanup_plan_2026-12-28.md` (base `f205eab3`)
 - **Deliverable branch:** `wip/swarm-s6-hygiene` (S6-02)
 - **Mode:** **STRICTLY READ-ONLY — 0 deletions, 0 prunes, 0 branch/worktree/HF mutations.**
 - **Snapshot note:** Live worktree/branch counts fluctuate while the `2026-12-29` swarm runs (`archlinux` snapshot below: 64 worktrees / 88 local / 41 remote; post-audit check: 75 worktrees / 104 local / 51 remote excl. `origin/HEAD`).
-- **Hosts covered:** `archlinux` (live), `Mac M4` (`iMac-de-ADMIN.local`, live), `agroaudit` (live), `rima` (**OFFLINE** — deferred pointer `RIMA-05` in `swarm/PENDING_RIMA.md`).
-- **Open GitHub issues at snapshot:** `#29`, `#36`, `#37`, `#38`, `#39`, `#40` (6 open; `#27` closed; PRs `#41–#47` merged).
+- **Hosts covered:** `archlinux` (live), `Mac M4` (`iMac-de-ADMIN.local`, live), `agroaudit` (live), `rima` (**ONLINE** — live `RIMA-05` snapshot).
+- **GitHub PRs snapshot (live read-only `gh pr list`, 2026-12-29):** PR `#57` is **MERGED** at `3ff68a86` (merge commit `3ff68a86ffc682acd41fef19f2c1dc71016c7e23`, merged `2026-12-29T17:19:32Z`); open Draft PRs `#61–#67` at their final `V1-R4`-certified SHAs: `#61` `6b88d192`, `#62` `d8b8e8b0`, `#63` `6cd2c8a2`, `#64` `adc680c0`, `#65` `e69af8a1`, `#66` `0f55efc9`, `#67` `2ca9838f`. (`origin/wip/swarm-s1-backlog` is at `2cf9278300629e51fffb45572d111cc1e348dbc3`; pre-existing non-draft PR `#17` is also open per `gh pr list`.)
+- **Open GitHub issues at snapshot:** `#29`, `#36`, `#37`, `#38`, `#39`, `#40` (6 open; `#27` closed; PRs `#41–#47` and `#57` merged; Draft PRs `#61–#67` open).
 
 > [!CAUTION]
 > **Zero-deletion policy:** Every `ARCHIVE_TAG_THEN_PRUNE_AFTER_HUMAN_OK` entry is a **candidate only** for a future human-approved pass after pushing archive tags for any unmerged commits and confirming no active thread references the worktree/branch. Never run `git reset --hard`, `git clean`, or delete HF files/prefixes autonomously.
@@ -18,7 +19,7 @@
 | `archlinux` | Live | **64** (21 KEEP / 40 candidate / 3 DNT) | **88** (55 / 33) | **41** (19 / 22) | Up from 50 wt / 67 local / 27 remote on `2026-12-28`. Untracked `results/` in root repo (`DO_NOT_TOUCH`). |
 | `Mac M4` | Live | **3** (1 KEEP / 2 candidate / 0 DNT) | **3** (3 / 0) | *(same origin)* | `main` is clean at `f205eab3` (27 commits behind `origin/main`). `results/` empty. |
 | `agroaudit` | Live | **16** (5 KEEP / 6 candidate / 5 DNT) | **24** (17 / 7) | *(same origin)* | Disk `/dev/sda1` 81% used (29G/38G, 7G free). No `results/` dir. 4 dirty + 1 detached `DO_NOT_TOUCH`. |
-| `rima` | **OFFLINE** | TBD (`RIMA-05`) | TBD (`RIMA-05`) | *(same origin)* | Deferred in `swarm/PENDING_RIMA.md` (`git branch -vv && git worktree list && git status -sb`). |
+| `rima` | **Live (ONLINE)** | Not separately counted in `RIMA-05` (root + pre-existing `.t3` worktrees; temporary RIMA worktrees cleaned/pruned) | Not counted (`RIMA-05` summarized) | *(same origin)* | Root `/home/baku/Projects/new-llm/tmt-v3` on `wip/phase4b-v2` @ `6bad51f` clean; pre-existing `/home/baku/.t3/worktrees/tmt-v3/...` worktrees present; temporary RIMA worktrees cleaned/pruned; `/tmp/tmt3_swarm_wt` absent. Disk: `/` `457G` total / `261G` used / `173G` avail (`61%`); `/tmp` `5.8G` total / `1.5G` used / `4.4G` avail (`25%`). |
 
 ## 2. `archlinux` — Full Worktree Inventory (64 entries)
 
@@ -295,11 +296,52 @@ Repo root: `/home/baku/project/new-llm/tmt-v3` | `main` HEAD: `90d1e1b` (clean, 
 | `wip/swarm-s2-audit-tools` | `35c15ba` | `+1` | S2-03 audit doc |
 | `wip/swarm-s4-papers` | `359088e` | `+1` | S4-01 paper scout & 42 verified papers |
 
-## 8. `rima` — Deferred Pointer (`RIMA-05`)
+## 8. `rima` — Live `RIMA-05` Read-Only Inventory
 
-`rima` (`b4d8eed4-9b42-497f-94d5-d5512eb65650`) is **OFFLINE** as of `2026-12-29T16:21Z`.
-- Queued in `swarm/PENDING_RIMA.md` as **`RIMA-05`**:
-  `git branch -vv && git worktree list && git status -sb` (read-only) to backfill the `rima` section once it reconnects.
+Source: `origin/wip/swarm-s1-backlog:docs/rima_mx150_verification_2026-12-29.md` (`2cf9278300629e51fffb45572d111cc1e348dbc3`). `RIMA-05` (local branch/worktree hygiene inventory) was completed in Batch 2 with **`0` deletions**; status per report: **PASS — read-only inventory clean**.
+
+### 8.1 Host / GPU / Runtime / Disk / Status (Verbatim)
+
+- **Host:** `rima` (`b4d8eed4-9b42-497f-94d5-d5512eb65650`)
+- **GPU:** `NVIDIA GeForce MX150`, compute capability **`6.1`**, `4027 MiB / 4096 MiB` free before and after, `29°C`
+- **Runtime:** Python `3.12.16`, PyTorch `2.7.1+cu126`, CUDA `12.6`, Triton `3.3.1` (`/home/baku/Projects/new-llm/tmt3/.venv-gpu-torch/bin/python`)
+- **Serialization:** strictly 1 CUDA worker at a time via `hub_lock.py` (`--host rima --heavy`) + `flock /tmp/rima_mx150.lock`
+- **Compute Budget:** **`0.00 CU`** (zero Colab launches, zero PRs/Issues opened, root checkout `wip/phase4b-v2` untouched)
+- **Root status (`RIMA-05`):** `## wip/phase4b-v2...origin/wip/phase4b-v2` (`6bad51f`), clean and unchanged.
+- **Worktrees (`RIMA-05`):** root + pre-existing `/home/baku/.t3/worktrees/tmt-v3/...` worktrees; none of the temporary RIMA worktrees remain; `/tmp/tmt3_swarm_wt` absent.
+- **Disk (`RIMA-05`):** `/` `457G` total / `261G` used / **`173G` avail (`61%`)**; `/tmp` `5.8G` total / `1.5G` used / **`4.4G` avail (`25%`)**.
+- **Final GPU (`RIMA-05`):** `NVIDIA GeForce MX150, 4027 MiB, 4096 MiB, 29°C`.
+- **Cleanup performed in `RIMA-05`:** Removed all 4 temporary worktrees (`rima-main`, `rima-pr64`, `rima-pr61`, `rima-pr66`) and `/tmp/tmt3_swarm_wt/rima_04_parity.py`, and pruned worktree metadata. GPU VRAM returned to **`4027 MiB / 4096 MiB`** free, zero stray GPU processes.
+
+> [!NOTE]
+> **Enumeration caveat:** `docs/rima_mx150_verification_2026-12-29.md` summarized the `RIMA-05` output (`git branch -vv` / worktrees) rather than enumerating exact branch counts or the full list of pre-existing `/home/baku/.t3/worktrees/tmt-v3/...` entries. **No rows are invented here**; run `git branch -vv && git worktree list && git status -sb` on `rima` before any per-entry cleanup decision.
+
+### 8.2 `RIMA-01`..`RIMA-09` Verification Status (Final Queue `9/9 DONE`)
+
+| ID | Branch / SHA | Result | Key Metrics | Wall Time | Peak VRAM |
+|---|---|---|---|---:|---:|
+| **RIMA-01** | `origin/main` `3ff68a86` | **PASS** | 130 collected, 100% no failures; CUDA optimizer smoke loss `0.8149505257606506`, grad norm `0.8824366927146912` | `389.240 s` | `16.27 MiB` (smoke) |
+| **RIMA-02** | `origin/main` `3ff68a86` | **PASS** | `ce_ngram_cache` CPU **`4.1027×`**, `eval_token_reuse --device cuda` **`1.0590×`**, `mixed_rank_dispatch` CPU loss `5.55809736` | `45.215 s` total | not instrumented |
+| **RIMA-03** | PR `#64` `adc680c0` | **PASS** | **`18 passed, 0 failed, 0 skipped`** on real MX150 `sm_61` + Triton `3.3.1` | `20.465 s` (`17.45 s` pytest) | not instrumented |
+| **RIMA-04** | `origin/main` `3ff68a86` | **PASS (eager `fp16-amp`)** | `verify_t4.py --cpu-smoke` `ok: true`; CUDA `fp16-amp` packed-vs-grouped diff **`0.0`** (fwd & grad, all 7 targets). `torch.compile` N/A on `sm_61` (`GPUTooOldForTriton`). | `7.466 s` (parity) | `17.08 MiB` |
+| **RIMA-05** | `rima` local repo | **PASS** | Read-only inventory clean (`0` deletions); root on `wip/phase4b-v2` @ `6bad51f` | — | — |
+| **RIMA-06** | PR `#61` `6b88d192` | **PASS** | 21 collected, 100% no failures; CUDA AdamW exception-restore **`0.0`** max diff (`fused=False` and `fused=True`) | `20.133 s` | `0.352 / 0.396 MiB` |
+| **RIMA-07** | PR `#62` `d8b8e8b0` | **PASS** | **`86 passed in 412.81s (0:06:52)`**; CUDA router fwd/bwd loss `0.088837`, grad norm `0.067803` (`16.3 MiB` PyTorch peak allocated) | `418.765 s` | `46 MiB` sampled |
+| **RIMA-08** | PR `#65` `e69af8a1` | **PASS** | **`26 passed in 431.29s (0:07:11)`**; frozen-slot smoke `frozen_all_bit_equal: true`, `frozen_max_abs_diff: 0.0`, `data_ptr_unchanged: true`, `unlocked_changed: true` (42 zeroed grad rows) | `434.135 s` | `10 MiB` sampled |
+| **RIMA-09** | PR `#66` `d263f91d` / delta `0f55efc9` | **PASS** | Batch 1: 82 collected, 100% no failures (`718.528 s`); delta: **`22 passed in 5.91s`** (`7.957 s` wall, `10 MiB` sampled) | `718.528 s` + `7.957 s` | not instrumented |
+
+- **All `9/9` `PENDING_RIMA.md` entries PASS; zero CUDA bugs discovered.**
+- `RIMA-04` hardware limitation (not a bug): Inductor raised `torch._inductor.exc.GPUTooOldForTriton: Found NVIDIA GeForce MX150 ... CUDA Capability 6.1`; `torch.compile` parity remains a T4/Colab (`sm_75`) verification item.
+
+### 8.3 Safe Post-Swarm Cleanup Recommendation — `rima`
+
+| Path / Item | State per `RIMA-05` | Recommendation | Notes |
+|---|---|---|---|
+| `/home/baku/Projects/new-llm/tmt-v3` | `wip/phase4b-v2` @ `6bad51f`, clean, unchanged | **KEEP / DO_NOT_TOUCH** | Root checkout; unchanged during `0.00 CU` verification. |
+| Pre-existing `/home/baku/.t3/worktrees/tmt-v3/...` entries | Present; exact entries not enumerated in `docs/rima_mx150_verification_2026-12-29.md` | **HOLD — re-inventory before any action** | Summarized only; no per-worktree rows invented. Re-run `git worktree list` / `git branch -vv` on `rima`. |
+| Temporary `RIMA` worktrees (`rima-main`, `rima-pr64`, `rima-pr61`, `rima-pr66`) | Already removed and pruned in `RIMA` run | **NONE REMAIN (no action)** | Cleaned up by `RIMA-05`/verification run. |
+| `/tmp/tmt3_swarm_wt` on `rima` | Absent | **NONE (no action)** | Confirmed absent by `RIMA-05`. |
+| `/tmp/tmt3_swarm_wt/rima_04_parity.py` | Already removed | **NONE (no action)** | Scratch script removed after `RIMA-04`. |
 
 ## 9. Hugging Face Repos & Top-Level Prefixes (Read-Only, `bakali1`)
 
@@ -318,7 +360,7 @@ Listed read-only from `archlinux` (`huggingface_hub.HfApi`) and storage sizes fr
 ## 10. Suggested Human-Approved Cleanup Sequence (Not Executed)
 
 1. **Pull `Mac M4` `main` forward** (`f205eab3` → `90d1e1b9`) when no active job uses that checkout.
-2. **Wait for `rima` (`RIMA-05`)** to complete its read-only inventory before touching any shared remote branch.
+2. **`rima` (`RIMA-05`) is complete** — read-only inventory finished cleanly (`0` deletions; all `9/9` `RIMA` entries PASS, zero CUDA bugs). Root `/home/baku/Projects/new-llm/tmt-v3` on `wip/phase4b-v2` @ `6bad51f` stays **KEEP / DO_NOT_TOUCH**; temporary RIMA worktrees are already cleaned/pruned and `/tmp/tmt3_swarm_wt` is absent on `rima`. Before any per-entry cleanup of pre-existing `/home/baku/.t3/worktrees/tmt-v3/...`, re-run `git branch -vv && git worktree list && git status -sb` on `rima` (exact list was summarized, not enumerated). Do not touch shared remote branches until archive tags are pushed and a human approves.
 3. **Create archive tags** (`archive/2026-12-29/<branch>`) for any unmerged branch tip worth preserving, and push tags to `origin` before deleting any ref.
 4. **Prune merged-only worktrees first** (clean, `ARCHIVE_TAG_THEN_PRUNE_AFTER_HUMAN_OK`), starting with `Mac M4` (2), `agroaudit` (6), then `archlinux` (never touch `DO_NOT_TOUCH` entries).
 5. **Reconcile dirty `agroaudit` worktrees** (especially the 3 paper-scout worktrees and `wip/swarm-hub-dec28`) before any cleanup.
