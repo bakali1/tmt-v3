@@ -160,6 +160,26 @@ def test_build_model_custom_file_requires_sha_or_opt_in(tmp_path: Path, monkeypa
             p4b.build_model(cfg, device="cpu", base_path=str(ckpt))
 
 
+def test_local_file_named_like_alias_requires_sha_in_tiny_mode(tmp_path: Path, monkeypatch):
+    alias_name = "phase3-window-final-step061035"
+    monkeypatch.chdir(tmp_path)
+    ckpt = tmp_path / alias_name
+    ckpt.write_bytes(b"tampered-local-alias")
+    monkeypatch.setattr(p4b.pretrain, "torch", SimpleNamespace())
+    monkeypatch.setattr(p4b.cl_train, "build_model", lambda *a, **kw: SimpleNamespace())
+    cfg = p4b.Phase4bConfig(
+        arm="B0",
+        seed=13,
+        base_checkpoint=alias_name,
+        tiny_model=True,
+        run_dir=str(tmp_path),
+    )
+    with pytest.raises(p4b.Phase4bError, match="requires --base-checkpoint-sha256"):
+        p4b._resolve_base_path(cfg)
+    with pytest.raises(p4b.Phase4bError, match="requires --base-checkpoint-sha256"):
+        p4b.build_model(cfg, device="cpu", base_path=str(ckpt))
+
+
 def test_build_model_custom_file_accepts_explicit_sha_and_opt_in(tmp_path: Path, monkeypatch):
     ckpt = tmp_path / "custom_base.safetensors"
     ckpt.write_bytes(b"fake-checkpoint-bytes")

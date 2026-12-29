@@ -858,10 +858,9 @@ def _resolve_base_path(cfg: Phase4bConfig) -> str | None:
     else:
         base_ref = cfg.base_checkpoint
     if isinstance(base_ref, str) and Path(base_ref).is_file():
-        if base_ref not in cl_upload.BASE_ALIASES:
-            # A custom local file must be self-attested via the caller
-            # supplied expected sha256 or the explicit opt-in.
-            _require_base_checkpoint_sha(cfg)
+        # Any local file on disk (even if named like a built-in alias) must
+        # carry an explicit expected sha256 or explicit opt-in.
+        _require_base_checkpoint_sha(cfg)
         return str(Path(base_ref))
     pinned_ref = (base_ref is None) or (str(base_ref) in cl_upload.BASE_ALIASES)
     if not pinned_ref and not cfg.is_tiny:
@@ -896,7 +895,10 @@ def build_model(cfg: Phase4bConfig, device, *, base_path: str | None):
     base_info: dict[str, Any]
     if base_path is not None:
         base_ref = cfg.base_checkpoint
-        is_pinned_base = base_ref is None or str(base_ref) in cl_upload.BASE_ALIASES
+        is_local_file = base_ref is not None and Path(base_ref).is_file()
+        is_pinned_base = (not is_local_file) and (
+            base_ref is None or str(base_ref) in cl_upload.BASE_ALIASES
+        )
         if is_pinned_base:
             if cfg.base_checkpoint_sha256 is not None:
                 expected_sha = _normalize_base_checkpoint_sha256(
