@@ -1,0 +1,351 @@
+{
+  "schema_version": 1,
+  "simulation": "neural_i07_proto_lock",
+  "method": "Real PyTorch MLP encoder + per-slot Linear expert bank trained online with AdamW across 10x-skewed multi-task streams (T1 warmup + continual phase).",
+  "env": {
+    "python": "3.12.16",
+    "torch": "2.16.0",
+    "device": "cpu",
+    "platform": "macOS-27.0.1-arm64-arm-64bit",
+    "wall_time_s": 1.48
+  },
+  "hyperparams": {
+    "k_slots": 8,
+    "n_tasks": 7,
+    "x_dim": 24,
+    "h_dim": 32,
+    "z_dim": 16,
+    "stream_steps": 420,
+    "t1_warmup_steps": 60,
+    "batch_size": 32,
+    "eval_per_task": 128,
+    "lr": 0.01,
+    "t_start": 0.78,
+    "t_end": 0.42,
+    "t_fixed": 0.55,
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "skew_weights": [
+      3.0,
+      10.0,
+      10.0,
+      3.0,
+      1.0,
+      1.0,
+      1.0
+    ]
+  },
+  "summary": [
+    {
+      "arm": "fixed",
+      "n_seeds": 3,
+      "load_ratio": {
+        "mean": 2.69883,
+        "std": 0.070936
+      },
+      "dead_expert_fraction": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "replay_slot_collisions": {
+        "mean": 0.001587,
+        "std": 0.002245
+      },
+      "t1_initial_acc": {
+        "mean": 0.664062,
+        "std": 0.24382
+      },
+      "t1_final_acc": {
+        "mean": 0.489583,
+        "std": 0.084945
+      },
+      "t1_bwt": {
+        "mean": -0.174479,
+        "std": 0.162171
+      },
+      "mean_final_acc": {
+        "mean": 0.581473,
+        "std": 0.01379
+      },
+      "rare_tasks_final_acc": {
+        "mean": 0.436632,
+        "std": 0.012091
+      }
+    },
+    {
+      "arm": "cosine_unlocked",
+      "n_seeds": 3,
+      "load_ratio": {
+        "mean": 3.685866,
+        "std": 1.032979
+      },
+      "dead_expert_fraction": {
+        "mean": 0.047619,
+        "std": 0.067343
+      },
+      "replay_slot_collisions": {
+        "mean": 0.030952,
+        "std": 0.03709
+      },
+      "t1_initial_acc": {
+        "mean": 0.559896,
+        "std": 0.239895
+      },
+      "t1_final_acc": {
+        "mean": 0.606771,
+        "std": 0.032734
+      },
+      "t1_bwt": {
+        "mean": 0.046875,
+        "std": 0.260599
+      },
+      "mean_final_acc": {
+        "mean": 0.594494,
+        "std": 0.014186
+      },
+      "rare_tasks_final_acc": {
+        "mean": 0.474826,
+        "std": 0.03391
+      }
+    },
+    {
+      "arm": "cosine_locked",
+      "n_seeds": 3,
+      "load_ratio": {
+        "mean": 2.177778,
+        "std": 0.069832
+      },
+      "dead_expert_fraction": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "replay_slot_collisions": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "t1_initial_acc": {
+        "mean": 0.835937,
+        "std": 0.050631
+      },
+      "t1_final_acc": {
+        "mean": 0.760417,
+        "std": 0.064528
+      },
+      "t1_bwt": {
+        "mean": -0.075521,
+        "std": 0.016053
+      },
+      "mean_final_acc": {
+        "mean": 0.655878,
+        "std": 0.017154
+      },
+      "rare_tasks_final_acc": {
+        "mean": 0.496528,
+        "std": 0.024918
+      }
+    }
+  ],
+  "runs": [
+    {
+      "seed": 0,
+      "arm": "fixed",
+      "load_ratio": 2.763158,
+      "dead_expert_fraction": 0.0,
+      "replay_slot_collisions": 0.004762,
+      "t1_initial_acc": 0.8125,
+      "t1_final_acc": 0.515625,
+      "t1_bwt": -0.296875,
+      "mean_final_acc": 0.594866,
+      "rare_tasks_final_acc": 0.453125,
+      "slot_counts": [
+        2,
+        17,
+        165,
+        54,
+        21,
+        43,
+        7,
+        111
+      ]
+    },
+    {
+      "seed": 1,
+      "arm": "fixed",
+      "load_ratio": 2.6,
+      "dead_expert_fraction": 0.0,
+      "replay_slot_collisions": 0.0,
+      "t1_initial_acc": 0.859375,
+      "t1_final_acc": 0.578125,
+      "t1_bwt": -0.28125,
+      "mean_final_acc": 0.587054,
+      "rare_tasks_final_acc": 0.432292,
+      "slot_counts": [
+        0,
+        6,
+        101,
+        5,
+        156,
+        10,
+        131,
+        11
+      ]
+    },
+    {
+      "seed": 2,
+      "arm": "fixed",
+      "load_ratio": 2.733333,
+      "dead_expert_fraction": 0.0,
+      "replay_slot_collisions": 0.0,
+      "t1_initial_acc": 0.320312,
+      "t1_final_acc": 0.375,
+      "t1_bwt": 0.054688,
+      "mean_final_acc": 0.5625,
+      "rare_tasks_final_acc": 0.424479,
+      "slot_counts": [
+        0,
+        58,
+        6,
+        164,
+        52,
+        25,
+        50,
+        65
+      ]
+    },
+    {
+      "seed": 0,
+      "arm": "cosine_unlocked",
+      "load_ratio": 2.363636,
+      "dead_expert_fraction": 0.0,
+      "replay_slot_collisions": 0.083333,
+      "t1_initial_acc": 0.671875,
+      "t1_final_acc": 0.5625,
+      "t1_bwt": -0.109375,
+      "mean_final_acc": 0.578125,
+      "rare_tasks_final_acc": 0.440104,
+      "slot_counts": [
+        35,
+        13,
+        60,
+        47,
+        78,
+        7,
+        130,
+        50
+      ]
+    },
+    {
+      "seed": 1,
+      "arm": "cosine_unlocked",
+      "load_ratio": 4.884892,
+      "dead_expert_fraction": 0.0,
+      "replay_slot_collisions": 0.007143,
+      "t1_initial_acc": 0.226562,
+      "t1_final_acc": 0.640625,
+      "t1_bwt": 0.414062,
+      "mean_final_acc": 0.592634,
+      "rare_tasks_final_acc": 0.463542,
+      "slot_counts": [
+        3,
+        3,
+        29,
+        5,
+        22,
+        41,
+        26,
+        291
+      ]
+    },
+    {
+      "seed": 2,
+      "arm": "cosine_unlocked",
+      "load_ratio": 3.809069,
+      "dead_expert_fraction": 0.142857,
+      "replay_slot_collisions": 0.002381,
+      "t1_initial_acc": 0.78125,
+      "t1_final_acc": 0.617188,
+      "t1_bwt": -0.164062,
+      "mean_final_acc": 0.612723,
+      "rare_tasks_final_acc": 0.520833,
+      "slot_counts": [
+        1,
+        2,
+        90,
+        4,
+        4,
+        228,
+        73,
+        18
+      ]
+    },
+    {
+      "seed": 0,
+      "arm": "cosine_locked",
+      "load_ratio": 2.25,
+      "dead_expert_fraction": 0.0,
+      "replay_slot_collisions": 0.0,
+      "t1_initial_acc": 0.90625,
+      "t1_final_acc": 0.851562,
+      "t1_bwt": -0.054688,
+      "mean_final_acc": 0.669643,
+      "rare_tasks_final_acc": 0.473958,
+      "slot_counts": [
+        0,
+        111,
+        108,
+        35,
+        135,
+        12,
+        10,
+        9
+      ]
+    },
+    {
+      "seed": 1,
+      "arm": "cosine_locked",
+      "load_ratio": 2.083333,
+      "dead_expert_fraction": 0.0,
+      "replay_slot_collisions": 0.0,
+      "t1_initial_acc": 0.8125,
+      "t1_final_acc": 0.71875,
+      "t1_bwt": -0.09375,
+      "mean_final_acc": 0.666295,
+      "rare_tasks_final_acc": 0.53125,
+      "slot_counts": [
+        0,
+        103,
+        125,
+        51,
+        112,
+        8,
+        11,
+        10
+      ]
+    },
+    {
+      "seed": 2,
+      "arm": "cosine_locked",
+      "load_ratio": 2.2,
+      "dead_expert_fraction": 0.0,
+      "replay_slot_collisions": 0.0,
+      "t1_initial_acc": 0.789062,
+      "t1_final_acc": 0.710938,
+      "t1_bwt": -0.078125,
+      "mean_final_acc": 0.631696,
+      "rare_tasks_final_acc": 0.484375,
+      "slot_counts": [
+        0,
+        90,
+        132,
+        119,
+        39,
+        16,
+        12,
+        12
+      ]
+    }
+  ]
+}

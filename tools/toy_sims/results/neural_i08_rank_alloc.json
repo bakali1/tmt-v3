@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "simulation": "neural_i08_rank_alloc",
+  "method": "Real PyTorch frozen 3-layer backbone + K=8 bimodal-complexity LoRA adapters trained with AdamW under exact ADR-0027 budget parity (<=15%).",
+  "env": {
+    "python": "3.12.16",
+    "torch": "2.16.0",
+    "device": "cpu",
+    "platform": "macOS-27.0.1-arm64-arm-64bit",
+    "wall_time_s": 1.572
+  },
+  "hyperparams": {
+    "d_model": 128,
+    "k_tasks": 8,
+    "total_rank_budget": 24,
+    "uniform_rank": 3,
+    "r_min": 1,
+    "r_max": 6,
+    "probe_rank": 16,
+    "probe_steps": 10,
+    "train_steps": 140,
+    "n_train": 256,
+    "n_eval": 256,
+    "batch_size": 64,
+    "lr": 0.008,
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "adr0027_cap_pct": 15.0
+  },
+  "summary": {
+    "n_seeds": 3,
+    "base_params": 49152,
+    "uniform_lora_params": 6144,
+    "energy_lora_params": 6144,
+    "exact_parity_all_seeds": true,
+    "active_param_pct": {
+      "mean": 12.5,
+      "std": 0.0
+    },
+    "uniform_mean_mse": {
+      "mean": 0.021795,
+      "std": 0.000803
+    },
+    "energy_mean_mse": {
+      "mean": 0.021618,
+      "std": 0.000836
+    },
+    "mean_mse_delta": {
+      "mean": -0.000177,
+      "std": 8.3e-05
+    },
+    "uniform_worst_mse": {
+      "mean": 0.02467,
+      "std": 0.000152
+    },
+    "energy_worst_mse": {
+      "mean": 0.024498,
+      "std": 0.000292
+    },
+    "worst_mse_delta": {
+      "mean": -0.000172,
+      "std": 0.00014
+    }
+  },
+  "runs": [
+    {
+      "seed": 0,
+      "base_params": 49152,
+      "uniform_lora_params": 6144,
+      "energy_lora_params": 6144,
+      "exact_parity": true,
+      "active_param_pct": 12.5,
+      "true_ranks": [
+        24,
+        24,
+        24,
+        24,
+        2,
+        2,
+        2,
+        2
+      ],
+      "uniform_ranks": [
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "energy_ranks": [
+        4,
+        4,
+        4,
+        4,
+        2,
+        2,
+        2,
+        2
+      ],
+      "uniform_mean_mse": 0.022906,
+      "energy_mean_mse": 0.022793,
+      "mean_mse_delta": -0.000113,
+      "uniform_worst_mse": 0.024688,
+      "energy_worst_mse": 0.024515,
+      "worst_mse_delta": -0.000173,
+      "uniform_per_task_mse": [
+        0.024553,
+        0.024526,
+        0.024688,
+        0.024319,
+        0.019307,
+        0.022983,
+        0.021019,
+        0.021857
+      ],
+      "energy_per_task_mse": [
+        0.023993,
+        0.024025,
+        0.024515,
+        0.02437,
+        0.01958,
+        0.023016,
+        0.021832,
+        0.021015
+      ]
+    },
+    {
+      "seed": 1,
+      "base_params": 49152,
+      "uniform_lora_params": 6144,
+      "energy_lora_params": 6144,
+      "exact_parity": true,
+      "active_param_pct": 12.5,
+      "true_ranks": [
+        24,
+        24,
+        24,
+        24,
+        2,
+        2,
+        2,
+        2
+      ],
+      "uniform_ranks": [
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "energy_ranks": [
+        4,
+        4,
+        5,
+        3,
+        2,
+        2,
+        2,
+        2
+      ],
+      "uniform_mean_mse": 0.021033,
+      "energy_mean_mse": 0.02091,
+      "mean_mse_delta": -0.000123,
+      "uniform_worst_mse": 0.024475,
+      "energy_worst_mse": 0.024132,
+      "worst_mse_delta": -0.000343,
+      "uniform_per_task_mse": [
+        0.024467,
+        0.023524,
+        0.024475,
+        0.02408,
+        0.020047,
+        0.018437,
+        0.015748,
+        0.017486
+      ],
+      "energy_per_task_mse": [
+        0.024132,
+        0.023304,
+        0.023833,
+        0.02408,
+        0.020454,
+        0.017462,
+        0.015975,
+        0.01804
+      ]
+    },
+    {
+      "seed": 2,
+      "base_params": 49152,
+      "uniform_lora_params": 6144,
+      "energy_lora_params": 6144,
+      "exact_parity": true,
+      "active_param_pct": 12.5,
+      "true_ranks": [
+        24,
+        24,
+        24,
+        24,
+        2,
+        2,
+        2,
+        2
+      ],
+      "uniform_ranks": [
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "energy_ranks": [
+        4,
+        5,
+        4,
+        3,
+        2,
+        2,
+        2,
+        2
+      ],
+      "uniform_mean_mse": 0.021446,
+      "energy_mean_mse": 0.021152,
+      "mean_mse_delta": -0.000294,
+      "uniform_worst_mse": 0.024846,
+      "energy_worst_mse": 0.024846,
+      "worst_mse_delta": 0.0,
+      "uniform_per_task_mse": [
+        0.024379,
+        0.023491,
+        0.023247,
+        0.024846,
+        0.017617,
+        0.017375,
+        0.018945,
+        0.021669
+      ],
+      "energy_per_task_mse": [
+        0.023753,
+        0.022465,
+        0.023113,
+        0.024846,
+        0.017404,
+        0.017598,
+        0.019111,
+        0.020926
+      ]
+    }
+  ]
+}
