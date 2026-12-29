@@ -35,3 +35,17 @@
 3. **High matching-slot LoRA `ΔW` similarity (`fig4`):** Frozen-s0 vs Reserve-s0 matching-slot cosines are `0.99`, `0.86`, `0.87`, `0.97` (slots `0–3`); Frozen-s0 vs Arm 4 `r32` are `0.80`, `0.86`, `0.87`, `0.97`; Reserve-s0 vs Arm 4 are `0.81`, `1.00`, `1.00`, `1.00`.
 4. **Runtime schema gap & Arm 4 speed (`fig5`):** Arm 4 (`2622.1 s`) is ~10–13% faster than P5-O1 reserve runs (`2913.6–3021.8 s`) and is the only archived run JSON that records `eval_elapsed_s` separately (`training` + `evaluation (recorded)` + `unallocated elapsed / overhead`).
 5. **Explicitly missing evidence:** `prefix_len 64→1024` sweep matrices, E49 byte-embedding artifact (`fig3`), and `#44–#47` CPU benchmark deltas (pending S1) remain honestly unplotted and documented.
+
+## S5-04a Refill — `fig3_e49_byte_clique.png` Upgraded to `VERIFIED_FULL` (`6f354db`)
+
+- **Anchor verified read-only:** `bakali1/tmt3-check-points` · `blobs/3003b015c73cc62e341d6933c1570c504f31b6ffa05cf34b19a9f2675e09dd7f` · `param/frontend.embedding.weight` · shape `(256, 640)`.
+- **Round 1 (`c66a917`) defect caught by multimodal `read_file`:** Panel A's vertical colorbar label `"Cosine similarity"` overlapped Panel B's y-tick labels, and Panel B's x-axis ticked past `1.00000` (`1.00005`, `1.00010`).
+- **Round 2 (`6f354db`) verdict:** **`PASS`** (`3194 × 2287 px`, `558,587 bytes`). Clean separation between Panel A colorbar and Panel B labels, rotated Panel B ticks ending at `1.00000`, legible in-bar values, exact anchor/source subtitle and global off-diagonal stats footer.
+- **Verified E49 findings:**
+  - Pairwise cosines: `0x7b–0x09 = 0.999951`, `0x7b–0x0d = 0.999961`, `0x09–0x0d = 0.999957`.
+  - Global 256-byte off-diagonal cosine: `mean = 0.292214`, `p50 = 0.283714`, `p95 = 0.897756`, `max = 0.999966`.
+  - Top-5 neighbors per anchor byte:
+    - `0x7b` (`{`): `0x0d` (`0.999961`), `0x06` (`0.999961`), `0x1c` (`0.999960`), `0x1f` (`0.999959`), `0x01` (`0.999958`).
+    - `0x09` (`\t`): `0x17` (`0.999963`), `0xf2` (`0.999962`), `0xc0` (`0.999961`), `0x1e` (`0.999961`), `0xc1` (`0.999960`).
+    - `0x0d` (`\r`): `0x1d` (`0.999964`), `0x17` (`0.999963`), `0x1f` (`0.999962`), `0x7b` (`0.999961`), `0x14` (`0.999960`).
+  - Note: PDF recompile (`S5-04b`) intentionally held until S1 (`pr44_47_cpu_parity_2026-12-29.json`), S3, and S4 (`verified_papers.json`) push.
