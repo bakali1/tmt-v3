@@ -1365,6 +1365,9 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
         payload["order_free_joint"] = True
         payload["order_free_joint_perm_seed"] = int(args.seed) + 100003
     if str(mode).startswith("cl_eval"):
+        n_experts_arg = getattr(args, "n_experts", None)
+        if n_experts_arg is not None and int(n_experts_arg) != 4:
+            payload["n_experts"] = int(n_experts_arg)
         if int(getattr(args, "ce_ruler_version", 2)) != 2 or int(
             getattr(args, "ce_slices", cl_eval.DEFAULT_N_SLICES)
         ) != cl_eval.DEFAULT_N_SLICES:
@@ -2558,6 +2561,8 @@ def run_upcycle_or_cpt(args) -> dict[str, Any]:
         raise ValueError("--centered-l6-proto requires --mode cl_eval --cl-arm B2_PROTO")
     if bool(getattr(args, "freeze_locked_slots", False)):
         raise ValueError("--freeze-locked-slots requires --mode cl_eval with a proto router arm")
+    if getattr(args, "n_experts", None) is not None:
+        raise ValueError("--n-experts requires --mode cl_eval --cl-arm B2_PROTO")
     if getattr(args, "expert_ranks", None) is not None:
         raise ValueError("--expert-ranks requires --mode cl_eval")
     if bool(getattr(args, "allow_diag_over_cap", False)):
@@ -2976,6 +2981,14 @@ def run_cl_eval(args) -> dict[str, Any]:
         raise ValueError(
             f"unsupported --cl-arm {cl_arm!r}; choose B0, B2_COSINE_PROTO, B2_PROTO, JOINT"
         )
+    n_experts_arg = getattr(args, "n_experts", None)
+    if n_experts_arg is not None:
+        if isinstance(n_experts_arg, bool) or int(n_experts_arg) < 1:
+            raise ValueError(f"--n-experts must be a positive int, got {n_experts_arg!r}")
+        if cl_arm != "B2_PROTO":
+            raise ValueError(
+                f"--n-experts is only supported with --cl-arm B2_PROTO, got {cl_arm}"
+            )
     is_joint = cl_arm == "JOINT"
     order_free_joint = bool(getattr(args, "order_free_joint", False))
     if order_free_joint and not is_joint:
@@ -3096,9 +3109,9 @@ def run_cl_eval(args) -> dict[str, Any]:
         max_experts = 1
         routing = "oracle"
         proto_kwargs = {}
-    else:  # B2_PROTO (matched null control on Core-v1-CPT)
-        n_experts = 4
-        max_experts = 4
+    else:  # B2_PROTO (matched null control on Core-v1-CPT; opt-in --n-experts)
+        n_experts = 4 if n_experts_arg is None else int(n_experts_arg)
+        max_experts = n_experts
         routing = "proto"
         proto_kwargs = {
             "proto_layer": split_layer,
@@ -4203,6 +4216,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default=None)
     p.add_argument("--split-layer", type=int, default=6)
     p.add_argument("--k-pre", type=int, default=4)
+    p.add_argument(
+        "--n-experts",
+        type=int,
+        default=None,
+        help=(
+            "cl_eval B2_PROTO: allocated expert slots (default: 4; "
+            "e.g. 8 with --rank 12 --alpha 24.0 for 6,266,880 params = 12.70%% core)"
+        ),
+    )
     p.add_argument("--rank", type=int, default=16)
     p.add_argument(
         "--expert-ranks", default=None,

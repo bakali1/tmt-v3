@@ -291,3 +291,230 @@ def test_v3_preflight_checks_retention_and_each_nested_probe(tmp_path):
 def test_v2_cli_rejects_large_slice_count_without_opt_in():
     with pytest.raises(ValueError, match="requires --ce-ruler-version 3"):
         p35.main(["--mode", "cl_eval", "--ce-slices", "16"])
+
+
+def test_b2_proto_n_experts_validation_and_prereg_parity():
+    base_kwargs = dict(
+        tiny_model=True, base_checkpoint=None, split_layer=1, k_pre=4, rank=16, alpha=32.0,
+        cosine_scale=16.0, aux_loss_free=False, aux_alpha=0.0, bias_update_rate=1e-3,
+        adapter_dropout=0.0, base_lr=1e-4, adapter_lr=1e-3, weight_decay=0.01, grad_clip=1.0,
+        batch_size=2, grad_accum=1, steps=2, steps_per_task=2, sim_threshold=0.20,
+        precision="fp32", compile=False, seed=0, cl_arm="B2_PROTO", centered_l6_proto=False,
+        freeze_locked_slots=True, exclude_replay_slots_from_freeze=True,
+        reserve_replay_slot=True, replay_slot=1, expert_ranks=None,
+        allow_diag_over_cap=False, order_free_joint=False, task_order=None,
+    )
+    prereg_default = p35._prereg_dict(SimpleNamespace(**base_kwargs), mode="cl_eval:B2_PROTO")
+    prereg_four = p35._prereg_dict(
+        SimpleNamespace(**base_kwargs, n_experts=4), mode="cl_eval:B2_PROTO"
+    )
+    prereg_eight = p35._prereg_dict(
+        SimpleNamespace(**base_kwargs, n_experts=8), mode="cl_eval:B2_PROTO"
+    )
+    assert "n_experts" not in prereg_default
+    assert "n_experts" not in prereg_four
+    assert prereg_default == prereg_four
+    assert prereg_eight["n_experts"] == 8
+    assert p35.hash_payload(prereg_default) == p35.hash_payload(prereg_four)
+    assert p35.hash_payload(prereg_eight) != p35.hash_payload(prereg_default)
+
+    for bad_arm in ("B0", "JOINT", "B2_COSINE_PROTO"):
+        args = p35.build_parser().parse_args([
+            "--mode", "cl_eval", "--cl-arm", bad_arm, "--n-experts", "8",
+        ])
+        with pytest.raises(ValueError, match="only supported with --cl-arm B2_PROTO"):
+            p35.run_cl_eval(args)
+    for bad_n in ("0", "-2"):
+        args = p35.build_parser().parse_args([
+            "--mode", "cl_eval", "--cl-arm", "B2_PROTO", "--n-experts", bad_n,
+        ])
+        with pytest.raises(ValueError, match="positive int"):
+            p35.run_cl_eval(args)
+    args_up = p35.build_parser().parse_args([
+        "--mode", "upcycle", "--n-experts", "8",
+    ])
+    with pytest.raises(ValueError, match="--mode cl_eval --cl-arm B2_PROTO"):
+        p35.run_upcycle_or_cpt(args_up)
+
+    # K=8 r=12 arithmetic matches ADR-0027 (6,266,880 / 49,362,560 = 12.70% <= 15%).
+    sub = cl_train.BASE_SUBSTRATE
+    upper_layers = int(sub["n_layers"]) - 6
+    total_k8_r12 = 8 * p35._per_expert_params(
+        d_model=int(sub["d_model"]),
+        d_ff=int(sub["d_ff"]),
+        upper_layers=upper_layers,
+        rank=12,
+    )
+    assert total_k8_r12 == 6_266_880
+    cap = p35.check_adr0027_allocated_cap(
+        total_k8_r12, p35.CORE_V1_PARAMS, allow_diag_over_cap=False, label="k8_r12"
+    )
+    assert cap["allocated_pct_of_core"] == pytest.approx(12.70, abs=0.01)
+    assert cap["allocated_within_adr0027_15pct"] is True
+    assert cap["adr0027_compliant"] is True
+
+
+def test_b2_proto_k8_r12_smoke_and_t0_cache_isolation(tmp_path: Path, monkeypatch):
+    import json
+    from test_phase35_upcycle import _make_fake_cl_dirs, _make_fake_upcycle_dir
+    from tmt3.cl import t0_cache
+
+    torch = pytest.importorskip("torch")
+    torch.set_num_threads(1)
+    cl_dir_use, eval_dir_use, eval_shift_use = _make_fake_cl_dirs(tmp_path)
+    data_dir_use = _make_fake_upcycle_dir(tmp_path)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    cache_dir = tmp_path / "t0_cache"
+
+    monkeypatch.setenv("TMT_T0_CACHE_DIR", str(cache_dir))
+    common = [
+        "--mode", "cl_eval", "--cl-arm", "B2_PROTO", "--tiny-model",
+        "--data-dir", str(data_dir_use),
+        "--cl-data-dir", str(cl_dir_use),
+        "--eval-dir", str(eval_dir_use),
+        "--eval-shift-dir", str(eval_shift_use),
+        "--split-layer", "1",
+        "--rank", "12", "--alpha", "24.0",
+        "--sim-threshold", "0.20",
+        "--freeze-locked-slots", "--reserve-replay-slot", "--replay-slot", "1",
+        "--exclude-replay-slots-from-freeze",
+        "--batch-size", "2", "--grad-accum", "1", "--steps-per-task", "2",
+        "--max-eval-bytes", "4096", "--allow-diag-over-cap",
+        "--device", "cpu", "--precision", "fp32", "--seed", "0",
+        "--out-dir", str(out_dir), "--log-every", "10",
+    ]
+    # Cold K=8 r=12 run (saves adapter bundle + populates T0 cache).
+    out_k8_cold = out_dir / "k8_cold.json"
+    adapter_dir = out_dir / "adapter_k8"
+    args_cold = p35.build_parser().parse_args(common + [
+        "--n-experts", "8", "--out", str(out_k8_cold),
+        "--save-adapter", "--save-adapter-dir", str(adapter_dir),
+    ])
+    res_cold = p35.run_cl_eval(args_cold)
+    assert res_cold["status"] == "COMPLETED"
+    assert res_cold["prereg"]["n_experts"] == 8
+    assert res_cold["prereg"]["replay_slot"] == 1
+    assert res_cold["param_accounting"]["allocated_experts"] == 8
+    assert res_cold["param_accounting"]["expert_ranks"] == [12] * 8
+    assert res_cold["freeze_locked_slots"]["reserve_replay_slot"] == 1
+    assert 1 not in res_cold["freeze_locked_slots"]["frozen_slots_final"]
+    # Unused slots (4..7) stay unfilled and unlocked; slot arrays have length 8.
+    for st in ("T1", "T2", "T3"):
+        skips = res_cold["freeze_locked_slots"]["locked_slot_skipped_by_stage"][st]
+        for src_row in skips["by_source"].values():
+            assert len(src_row["docs_by_slot"]) == 8
+        assert skips["by_source"]["synth"]["docs"] == 0
+        assert skips["by_source"]["fw_replay"]["docs"] == 0
+        sr = res_cold["training"]["stages"][st]["router"]["source_routing"]
+        assert len(res_cold["training"]["stages"][st]["router"]["assignment_counts"]) == 8
+        for counts in sr.values():
+            assert len(counts) == 8
+    for slot in (4, 5, 6, 7):
+        assert slot not in res_cold["freeze_locked_slots"]["frozen_slots_final"]
+    saved_cfg = json.loads((adapter_dir / "config.json").read_text())
+    assert saved_cfg["n_experts"] == 8
+    assert saved_cfg["max_experts"] == 8
+    assert saved_cfg["reserve_replay_slot"] == 1
+    assert saved_cfg["expert_ranks"] == [12] * 8
+    manifest = json.loads((adapter_dir / "manifest.json").read_text())
+    assert manifest["files"]["adapter.npz"]["sha256"]
+    # Verify unused slots in saved adapter.npz remain finite with exact (8, ...) shape.
+    arr = np.load(adapter_dir / "adapter.npz")
+    moe_keys = [k for k in arr.files if k.startswith("moe.blocks.")]
+    assert moe_keys and all(arr[k].shape[0] == 8 for k in moe_keys)
+    # Verify #44 upload helper reuses manifest sha256 without re-hashing during upload.
+    import huggingface_hub
+    hash_calls = []
+    real_sha = p35._sha256_file
+    def counting_sha(path):
+        hash_calls.append(Path(path).name)
+        return real_sha(path)
+    uploaded = []
+    class FakeApi:
+        def upload_file(self, **kwargs):
+            uploaded.append(kwargs["path_in_repo"])
+            return SimpleNamespace(commit_url="fake://ok")
+    monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
+    monkeypatch.setattr(p35, "_sha256_file", counting_sha)
+    p35.upload_adapter_bundle_to_hf(
+        adapter_dir,
+        repo_id="bakali1/p4b-verify-scratch",
+        prefix="phase5_o1_reserve_het/test_k8_r12",
+    )
+    # _verify_adapter_bundle hashes adapter.npz + config.json once; upload loop hashes manifest.json only.
+    assert hash_calls.count("adapter.npz") == 1
+    assert hash_calls.count("config.json") == 1
+    assert hash_calls.count("manifest.json") == 1
+    assert len(uploaded) == 3
+    monkeypatch.setattr(p35, "_sha256_file", real_sha)
+    # Warm K=8 r=12 run matches T0 scores/statuses exactly (4 KB fixture is UNMEASURED for CE sets).
+    out_k8_warm = out_dir / "k8_warm.json"
+    args_warm = p35.build_parser().parse_args(common + [
+        "--n-experts", "8", "--out", str(out_k8_warm),
+    ])
+    res_warm = p35.run_cl_eval(args_warm)
+    for k in ("T1_eval", "T2_eval", "T3_eval", "fw_retain_eval", "synth_fact_eval", "probes_eval", "probes_eval_shift"):
+        assert res_warm["eval"]["T0"][k] == res_cold["eval"]["T0"][k]
+    # K=4 omitted == explicit 4 byte-for-byte parity.
+    out_k4 = out_dir / "k4.json"
+    args_k4 = p35.build_parser().parse_args(common + ["--out", str(out_k4)])
+    res_k4 = p35.run_cl_eval(args_k4)
+    out_k4_exp = out_dir / "k4_exp.json"
+    args_k4_exp = p35.build_parser().parse_args(common + ["--n-experts", "4", "--out", str(out_k4_exp)])
+    res_k4_exp = p35.run_cl_eval(args_k4_exp)
+    assert "n_experts" not in res_k4["prereg"]
+    assert "n_experts" not in res_k4_exp["prereg"]
+    assert res_k4["prereg_hash"] == res_k4_exp["prereg_hash"]
+    assert res_k4["param_accounting"]["allocated_experts"] == 4
+    assert res_k4["derived"]["ACQUIRE"] == res_k4_exp["derived"]["ACQUIRE"]
+    assert res_k4["derived"]["RETAIN"] == res_k4_exp["derived"]["RETAIN"]
+    assert res_k4["derived"]["BWT"] == res_k4_exp["derived"]["BWT"]
+    for st in ("T0", "after_T1", "after_T2", "after_T3"):
+        for k in ("T1_eval", "T2_eval", "T3_eval", "fw_retain_eval", "synth_fact_eval", "probes_eval", "probes_eval_shift"):
+            assert res_k4["eval"][st][k] == res_k4_exp["eval"][st][k]
+    # Fast direct #47 t0_cache isolation check: K=8 r=12 publishes, K=8 hits warm, K=4 misses guard.
+    t0_sets = ("T1_eval", "T2_eval", "T3_eval", "fw_retain_eval", "probes_eval", "probes_eval_shift", "synth_fact_eval")
+    def _make_stack(n_exp: int):
+        pcfg = cl_train.build_pretrain_config(
+            substrate=cl_train.TINY_SUBSTRATE, seq_len=int(cl_train.TINY_SUBSTRATE["seq_len"]),
+            batch_size=2, precision="fp32", seed=0, out_dir=str(out_dir),
+        )
+        m = cl_train.build_model(pcfg, device=torch.device("cpu"))
+        cfg = moe_experts.ExpertConfig(
+            n_experts=n_exp, max_experts=n_exp, rank=12, alpha=24.0, top_k=1,
+            routing="proto", split_layer=1, proto_layer=1, sim_threshold=0.20,
+            reserve_replay_slot=1, replay_sources=("fw_replay", "synth"),
+        )
+        st = moe_experts.attach_adapter_moe(m, cfg)
+        return m, st
+    corpus = cl_data.load_corpus(cl_dir_use)
+    p4b_cfg = p35.phase4b.Phase4bConfig(
+        arm="B2_PROTO_V2", eval_dir=str(eval_dir_use), eval_shift_dir=str(eval_shift_use),
+        max_eval_bytes=4096, precision="fp32", compile=False,
+    )
+    m8, s8 = _make_stack(8)
+    m4, s4 = _make_stack(4)
+    def _measured_point(val: float):
+        pt = {k: {"status": "MEASURED", "bpb": val, "routed_expert": 1} for k in t0_sets}
+        pt["eval_routing"] = {k: {"status": "MEASURED"} for k in t0_sets}
+        pt["unpinned_per_query"] = {k: {"status": "MEASURED", "bpb": val} for k in t0_sets}
+        pt["proto_eval_timing_ms"] = {"key_extract_ms": 1.0, "proto_assign_ms": 2.0}
+        return pt
+    calls = []
+    kw = dict(
+        root=REPO_ROOT, anchor_hash="tiny", slice_mode="disjoint", prefix_len=int(cl_train.TINY_SUBSTRATE["seq_len"]),
+        torch=torch, device=torch.device("cpu"), cfg=p4b_cfg, corpus=corpus,
+        train=b"t", ngram=b"n", load_probes=p35.phase4a._load_probe_blobs,
+        ruler_version=2, n_slices=3, substrate=cl_train.TINY_SUBSTRATE, arm="B2_PROTO", anchor_sha="tiny",
+    )
+    cache_iso = tmp_path / "t0_iso"
+    monkeypatch.setenv("TMT_T0_CACHE_DIR", str(cache_iso))
+    p_cold = t0_cache.evaluate(lambda: (calls.append("k8_cold"), _measured_point(1.5))[1], model=m8, stack=s8, **kw)
+    p_warm = t0_cache.evaluate(lambda: (calls.append("k8_warm"), _measured_point(9.9))[1], model=m8, stack=s8, **kw)
+    p_k4 = t0_cache.evaluate(lambda: (calls.append("k4_miss"), _measured_point(2.5))[1], model=m4, stack=s4, **kw)
+    assert calls == ["k8_cold", "k4_miss"]
+    assert p_cold["T1_eval"]["bpb"] == 1.5
+    assert p_warm["T1_eval"]["bpb"] == 1.5
+    assert p_warm["proto_eval_timing_ms"] == {"key_extract_ms": 0.0, "proto_assign_ms": 0.0}
+    assert p_k4["T1_eval"]["bpb"] == 2.5
