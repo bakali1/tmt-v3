@@ -41,6 +41,10 @@ DEFAULT_MODULE_TESTS: Dict[str, List[str]] = {
     "src/tmt3/cl/data.py": ["tests/test_fix_24_29_data_sep.py"],
     "src/tmt3/cl/eval.py": ["tests/test_phase4_cl.py"],
     "src/tmt3/cl/t0_cache.py": ["tests/test_t0_cache.py"],
+    "src/tmt3/cl/lora.py": ["tests/test_phase4_cl.py"],
+    "src/tmt3/eval/cl_ruler.py": ["tests/test_cl_ruler.py"],
+    "src/tmt3/eval/retrieval.py": ["tests/test_retrieval.py"],
+    "src/tmt3/data/contamination.py": ["tests/test_contamination.py"],
 }
 
 DEFAULT_MODULES = list(DEFAULT_MODULE_TESTS.keys())
