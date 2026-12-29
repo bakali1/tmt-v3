@@ -1,25 +1,499 @@
 {
   "schema_version": 2,
-  "updated_utc": "2026-12-29T16:22:00Z",
+  "updated_utc": "2026-12-29T21:19:04Z",
   "origin_main_base": "90d1e1b94ebf6a07e5315f8ff8107ce0a02f00d2",
   "notes": "Tracked as board.json + board.ndjson (never *.jsonl) because tools/check_secrets.sh flags *.jsonl as corpus-format extension.",
   "tasks": [
-    {"id": "S1-01", "domain": "S1", "priority": "P0", "host": "mac_m4", "status": "queued", "title": "Combined #44-#47 CPU parity gate + benchmark vs 7e2deb4"},
-    {"id": "S1-02", "domain": "S1", "priority": "P0", "host": "mac_m4", "status": "queued", "title": "p5-o1 + Arm 4 forensics with read-only HF JSONs -> docs/p5_o1_forensics_2026-12-29.md"},
-    {"id": "S1-03", "domain": "S1", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "Issue #36 _forward_hooks guards (frontend, delta_block, RMSNorm) Draft PR [NEEDS rima MX150 SMOKE]"},
-    {"id": "S1-04", "domain": "S1", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "Phase 5 package.py prep (opt-in resumable manifest, AdamW moment parity, K=8 r=12 0-CU dry-run)"},
-    {"id": "S2-01", "domain": "S2", "priority": "P0", "host": "archlinux", "status": "queued", "title": "1M-ctx Nemotron bug & slop sweep over #41-#47 + src/tmt3/ + tools/ + tests/ + configs/"},
-    {"id": "S2-02", "domain": "S2", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "Cross-model Flint repro tests for S2 candidates + deduped GitHub Issues (<=20)"},
-    {"id": "S2-03", "domain": "S2", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "Surgical Draft PR fixes for verified open #37/#38/#39/#40/#29 & P1/P2 findings"},
-    {"id": "S3-01", "domain": "S3", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "Hypothesis fuzzing for router, experts, package, data, ce_ruler, t0_cache, mixed-rank dispatch"},
-    {"id": "S3-02", "domain": "S3", "priority": "P2", "host": "mac_m4", "status": "queued", "title": "AST mutation testing in /tmp on core moe/cl/eval modules + strengthened assertions"},
-    {"id": "S3-03", "domain": "S3", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "Upgrade eval_v2+ (n=16-32 disjoint, prefix 64..1024, E49 code-byte probe) onto 90d1e1b9"},
-    {"id": "S4-01", "domain": "S4", "priority": "P0", "host": "agroaudit", "status": "queued", "title": "Live HTTP-200 paper scouting (arXiv/OpenAlex/S2/ACL) -> verified_papers.json + .ndjson"},
-    {"id": "S4-02", "domain": "S4", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "40-60+ scored ideas + cross-critique + 0-CU CPU/MLX toy falsification -> Top 5 pre-reg"},
-    {"id": "S5-01", "domain": "S5", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "HF JSON pulls + Matplotlib PNG dashboards (bpb, routing, E49, LoRA dW, #44-#47 bars)"},
-    {"id": "S5-02", "domain": "S5", "priority": "P1", "host": "archlinux", "status": "queued", "title": "Nemotron 3.5 Super VL QA loop on every figure PNG"},
-    {"id": "S5-03", "domain": "S5", "priority": "P2", "host": "mac_m4", "status": "queued", "title": "Grounded LaTeX report/preprint PDF + pdftoppm page PNGs + VL QA"},
-    {"id": "S6-01", "domain": "S6", "priority": "P0", "host": "archlinux", "status": "queued", "title": "1M-ctx Nemotron ADR/VISION/MASTER-PLAN/RESULTS drift audit at 90d1e1b9"},
-    {"id": "S6-02", "domain": "S6", "priority": "P1", "host": "archlinux", "status": "queued", "title": "Read-only cleanup plan refresh (archlinux, mac_m4, agroaudit, HF prefixes; 0 deletions)"}
+    {
+      "id": "S1-01",
+      "domain": "S1",
+      "priority": "P0",
+      "host": "mac_m4",
+      "status": "done",
+      "title": "Combined #44-#47 CPU parity gate + benchmark vs 7e2deb4",
+      "ts": "2026-12-29T16:57:10Z",
+      "owner": "s1-d2-s101-s103-luna",
+      "note": "972 collected (940 passed, 6 failed, 5 env errors, 21 skipped); ce_ngram_cache 3.9620x; token_reuse 0.9923x; mixed_rank parity loss 5.55809736"
+    },
+    {
+      "id": "S1-02",
+      "domain": "S1",
+      "priority": "P0",
+      "host": "mac_m4",
+      "status": "done",
+      "title": "p5-o1 + Arm 4 forensics with read-only HF JSONs -> docs/p5_o1_forensics_2026-12-29.md",
+      "ts": "2026-12-29T17:01:23Z",
+      "owner": "s1-d2-forensics-write-luna",
+      "note": "origin/wip/swarm-s1-backlog @ 202b86fa; Nemotron cross-model PASS_WITH_NOTES; all 4 anomalies resolved with verified HF SHA-256s at 0.00 CU"
+    },
+    {
+      "id": "S1-03",
+      "domain": "S1",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "title": "Issue #36 _forward_hooks guards (frontend, delta_block, RMSNorm) Draft PR [NEEDS rima MX150 SMOKE]",
+      "ts": "2026-12-29T17:01:41Z",
+      "owner": "s1-d2-issue36-critic",
+      "note": "Draft PR #64 open ([NEEDS rima MX150 SMOKE], adc680c0); Nemotron PASS_WITH_NOTES; Mac M4 16 passed 2 skipped",
+      "pr": "64"
+    },
+    {
+      "id": "S1-04",
+      "domain": "S1",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "title": "Phase 5 package.py prep (opt-in resumable manifest, AdamW moment parity, K=8 r=12 0-CU dry-run)",
+      "ts": "2026-12-29T16:58:59Z",
+      "note": "Draft PR #63 open (6cd2c8a2); Nemotron review NaN fix applied; 27 passed; check_secrets OK",
+      "owner": "s1-d2-package-critic",
+      "pr": "63"
+    },
+    {
+      "id": "S2-01",
+      "domain": "S2",
+      "priority": "P0",
+      "host": "archlinux",
+      "status": "done",
+      "title": "1M-ctx Nemotron bug & slop sweep over #41-#47 + src/tmt3/ + tools/ + tests/ + configs/",
+      "ts": "2026-12-29T16:43:48Z",
+      "owner": "s2-sub-orch",
+      "note": "Both S2-01a (#41-#47 sweep) and S2-01b (Dec-28 carryovers + tests/configs/launchers) complete"
+    },
+    {
+      "id": "S2-02",
+      "domain": "S2",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "title": "Cross-model Flint repro tests for S2 candidates + deduped GitHub Issues (<=20)",
+      "ts": "2026-12-29T16:44:08Z",
+      "owner": "s2-sub-orch",
+      "note": "12 verified deduped GitHub issues filed (#48-#59); 2 false positives dropped; S2-01a + S2-01b + S2-02a complete."
+    },
+    {
+      "id": "S2-03",
+      "domain": "S2",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "title": "Surgical Draft PR fixes for verified open #37/#38/#39/#40/#29 & P1/P2 findings",
+      "ts": "2026-12-29T16:58:15Z",
+      "owner": "s2-sub-orch",
+      "note": "Both Draft PRs opened & cross-model APPROVED: #61 (#58,#60,#49,#51,#52,#56, refs #29; 21/21 passed) and #62 (#37-#40; 95 passed).",
+      "pr": "61,62"
+    },
+    {
+      "id": "S3-01",
+      "domain": "S3",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "title": "Hypothesis fuzzing for router, experts, package, data, ce_ruler, t0_cache, mixed-rank dispatch",
+      "ts": "2026-12-29T18:28:04Z",
+      "owner": "s3-sub-orch",
+      "note": "11/11 fuzz_moe_cl + 4/4 fuzz_caches_dispatch + 12/12 fuzz_tools_manifests PASSED on Mac M4",
+      "pr": "https://github.com/bakali1/tmt-v3/pull/67"
+    },
+    {
+      "id": "S3-02",
+      "domain": "S3",
+      "priority": "P2",
+      "host": "mac_m4",
+      "status": "done",
+      "title": "AST mutation testing in /tmp on core moe/cl/eval modules + strengthened assertions",
+      "ts": "2026-12-29T18:28:04Z",
+      "owner": "s3-sub-orch",
+      "note": "AST mutants 75.00%->98.33% (+23.33 pp; 59/60 killed, 1 equivalent survivor) + review fixes in 2ca9838",
+      "pr": "https://github.com/bakali1/tmt-v3/pull/67"
+    },
+    {
+      "id": "S3-03",
+      "domain": "S3",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "title": "Upgrade eval_v2+ (n=16-32 disjoint, prefix 64..1024, E49 code-byte probe) onto 90d1e1b9",
+      "ts": "2026-12-29T18:28:04Z",
+      "owner": "s3-sub-orch",
+      "note": "eval_v2+ 12/12 PASSED on archlinux & Mac M4; Draft PR open",
+      "pr": "https://github.com/bakali1/tmt-v3/pull/67"
+    },
+    {
+      "id": "S4-01",
+      "domain": "S4",
+      "priority": "P0",
+      "host": "agroaudit",
+      "status": "done",
+      "title": "Live HTTP-200 paper scouting (arXiv/OpenAlex/S2/ACL) -> verified_papers.json + .ndjson",
+      "ts": "2026-12-29T17:12:46Z",
+      "owner": "s4-01-finalize",
+      "note": "75 HTTP-200 verified papers (arXiv 59, OpenAlex 16; JSON + NDJSON; 0 *.jsonl; check_secrets OK) pushed to origin/wip/swarm-s4-research @ 968c187d"
+    },
+    {
+      "id": "S4-02",
+      "domain": "S4",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "title": "40-60+ scored ideas + cross-critique + 0-CU CPU/MLX toy falsification -> Top 5 pre-reg",
+      "ts": "2026-12-29T17:13:13Z",
+      "owner": "s4-suborch",
+      "note": "60 ideas + Mac M4 toy sims (6169c829) + helium-low critique + Top 5 pre-reg (34 CU / 206.09 CU) pushed to origin/wip/swarm-s4-research"
+    },
+    {
+      "id": "S5-01",
+      "domain": "S5",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "title": "HF JSON pulls + Matplotlib PNG dashboards (bpb, routing, E49, LoRA dW, #44-#47 bars)",
+      "ts": "2026-12-29T16:42:48Z",
+      "owner": "s5-01-hf-plots",
+      "note": "Pushed 751ca78 to origin/wip/swarm-s5-visuals-paper: 11 HF JSONs + 7 adapter NPZs (117.37MB, untracked), 5 PNGs (<562KB each) + figure_manifest.json. fig1 FULL, fig2/4/5 PARTIAL, fig3 UNAVAILABLE_EXPLICIT."
+    },
+    {
+      "id": "S5-02",
+      "domain": "S5",
+      "priority": "P1",
+      "host": "archlinux",
+      "status": "done",
+      "title": "Nemotron 3.5 Super VL QA loop on every figure PNG",
+      "ts": "2026-12-29T16:53:53Z",
+      "owner": "s5-02-vl-qa",
+      "note": "PIL/code audit completed (opencode nemotron runtime lacked image input); real multimodal read_file inspection caught blank fig2 heatmaps + suptitle collision + fig1 legend/ylim clipping. Fix in progress on Mac M4."
+    },
+    {
+      "id": "S5-03",
+      "domain": "S5",
+      "priority": "P2",
+      "host": "mac_m4",
+      "status": "done",
+      "title": "Grounded LaTeX report/preprint PDF + pdftoppm page PNGs + VL QA",
+      "ts": "2026-12-29T16:59:29Z",
+      "owner": "s5-sub-orch",
+      "note": "Complete & pushed on wip/swarm-s5-visuals-paper (5pp PDF 1.30MB, 0 tectonic warnings, 64/64 grounding checks PASS, 3 verified S4 citations, fig1-fig5 + PDF pages PASS final multimodal QA)."
+    },
+    {
+      "id": "S6-01",
+      "domain": "S6",
+      "priority": "P0",
+      "host": "archlinux",
+      "status": "done",
+      "title": "1M-ctx Nemotron ADR/VISION/MASTER-PLAN/RESULTS drift audit at 90d1e1b9",
+      "ts": "2026-12-29T16:53:48Z",
+      "owner": "s6-hygiene",
+      "note": "Pushed docs/adr_drift_audit_2026-12-29.md on wip/swarm-s6-hygiene (Nemotron + Flint cross-check, 11 fixes applied)"
+    },
+    {
+      "id": "S6-02",
+      "domain": "S6",
+      "priority": "P1",
+      "host": "archlinux",
+      "status": "done",
+      "title": "Read-only cleanup plan refresh (archlinux, mac_m4, agroaudit, HF prefixes; 0 deletions)",
+      "ts": "2026-12-29T16:53:48Z",
+      "owner": "s6-hygiene",
+      "note": "Pushed docs/cleanup_plan_2026-12-29.md on wip/swarm-s6-hygiene (archlinux, Mac M4, agroaudit, HF prefixes, RIMA-05; 0 deletions)"
+    },
+    {
+      "id": "S5-04a",
+      "domain": "S5",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "owner": "s5-04a-polish",
+      "title": "Real E49 byte-embedding clique figure from base anchor phase3-window-final-step061035",
+      "ts": "2026-12-29T17:15:33Z",
+      "note": "Pushed real E49 fig3 (VERIFIED_FULL, 3194x2287, 558KB) + colorbar/xlim polish (6f354db) + updated vl_qa_report PASS. Holding S5-04b PDF recompile for S1/S3/S4."
+    },
+    {
+      "id": "S1-05",
+      "domain": "S1",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "owner": "s1-d2-s105-ab-luna",
+      "title": "A/B parity 7e2deb4 vs 90d1e1b9, 972-test failure classification, PR #57 vs #63 compatibility",
+      "ts": "2026-12-29T17:16:35Z",
+      "note": "origin/wip/swarm-s1-backlog @ 43c66c8691886892578cb3f7c5fe5ff8dbedbb49; A/B 8.180s->5.925s (1.381x); t0_cache 6.049s->0.069s (87.32x); bpb/routing/frozen delta 0.0"
+    },
+    {
+      "id": "S4-03",
+      "domain": "S4",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "owner": "s4-suborch",
+      "title": "Push toy_sims + adversarial Top-5 stress tests + ACL Anthology & Semantic Scholar scout",
+      "ts": "2026-12-29T18:14:29Z",
+      "note": "ALL 4 APIs LIVE! 144 HTTP-200 verified papers (arXiv 59, ACL 57, OpenAlex 16, S2 12) + real seeded I-07/I-08 sims + revised Top-5 verdicts pushed to origin/wip/swarm-s4-research @ 6d0b061c (check_secrets OK on archlinux, 0 *.jsonl)"
+    },
+    {
+      "id": "S5-04b",
+      "domain": "S5",
+      "priority": "P0",
+      "host": "mac_m4",
+      "status": "done",
+      "owner": "s5-sub-orch",
+      "title": "Flagship integrated fig5 (#44-#47 CPU + T4 runtime) + grounded preprint PDF rebuild (15-20 verified citations + S1/S3/S4/V1 summaries)",
+      "ts": "2026-12-29T18:53:38Z",
+      "note": "Complete & pushed on wip/swarm-s5-visuals-paper (fig5_pr44_47_runtime.png + 8pp PDF 1.96MB, 0 warnings, 103/103 verifier PASS, 15 verified citations: arXiv 4 / ACL 4 / OpenAlex 3 / S2 4, Table 1 bottomrule fixed & QA PASS)."
+    },
+    {
+      "id": "S4-04",
+      "domain": "S4",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "owner": "s4-suborch",
+      "title": "Real tiny PyTorch/MLX byte-level neural sims for I-21xI-16 (E49 cone) and I-18 (L=16..1024 prefix routing) + cross-model audit",
+      "ts": "2026-12-29T18:53:27Z",
+      "note": "Real PyTorch neural sims pushed (59b7fbd, ec869ed) + Nemotron cross-model audit PASS + portfolio updated (I-16 flipped back to TIGHTENED, I-21/I-18 TIGHTENED; check_secrets OK, 0 *.jsonl)"
+    },
+    {
+      "id": "S4-05",
+      "domain": "S4",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "owner": "s4-suborch",
+      "title": "Real PyTorch neural sims for I-08 (rank alloc) & I-07 (proto slot-locking) + Nemotron audit + Top-5 pre-reg spec (205.61 CU)",
+      "ts": "2026-12-29T19:04:42Z",
+      "note": "Real PyTorch I-08 & I-07 sims (9c19ebc, 04a9662) + Nemotron audit PASS (I-07 oracle caveat disclosed) + prereg_top5_2026-12-29.md (34 CU / 205.61 CU) pushed (check_secrets OK, 0 blobs)"
+    },
+    {
+      "id": "S6-03",
+      "status": "done",
+      "ts": "2026-12-29T19:56:01Z",
+      "owner": "s6-hygiene",
+      "note": "Pushed docs/manifest_and_config_audit_2026-12-29.md and docs/proposed_results_and_adr0019_sync_2026-12-29.md on wip/swarm-s6-hygiene (DeepSeek builder + Nemotron critic; 0 main edits, 0 deletions)"
+    },
+    {
+      "id": "S2-11",
+      "status": "done",
+      "ts": "2026-12-29T19:13:49Z",
+      "owner": "s2-sub-orch",
+      "note": "Final 7-PR (1,029 passed) & 8-PR (1,076 passed) Mac M4 stacked matrix pushed to origin/wip/swarm-s2-bugs-slop; Bash 3.2 check_secrets exit 0; 3 follow-ups flagged."
+    },
+    {
+      "id": "S3-06",
+      "status": "done",
+      "ts": "2026-12-29T20:04:29Z",
+      "owner": "s3-sub-orch",
+      "note": "Round-3 complete @ a87c887d: 58/58 fuzz + 18/18 hardening PASSED, AST mutants 78.33%->100.00% (60/60), 0 src/ bytes changed, 0 real bugs"
+    },
+    {
+      "id": "S4-06",
+      "domain": "S4",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "owner": "s4-suborch",
+      "title": "Non-oracle I-07 sim-infer arm (Mac M4) + deterministic CLI flag verification vs origin/main 3ff68a8 + Nemotron audit",
+      "ts": "2026-12-29T19:26:42Z",
+      "note": "Non-oracle I-07 KILLED (0.3054 acc, -0.5078 BWT, stale protos root cause confirmed by Nemotron audit) + TOTAL_INVALID_FLAGS=0 vs 3ff68a86 + Wave 1 reduced 34->30 CU (check_secrets OK, 0 blobs)"
+    },
+    {
+      "id": "S1-RIMA",
+      "domain": "S1",
+      "priority": "P0",
+      "host": "rima",
+      "status": "done",
+      "owner": "s1-rima-batch1-luna",
+      "title": "Batch 1 MX150 sm_61 CUDA queue: RIMA-01, RIMA-02, RIMA-03, RIMA-04, RIMA-06, RIMA-09",
+      "ts": "2026-12-29T19:46:18Z",
+      "note": "Batch 1 PASS on rima MX150 (RIMA-01/02/03/04/06/09); docs/rima_mx150_verification_2026-12-29.md @ 0eecc359773615b2696f2f0c699317942d25fb1c; RIMA-05/07/08 held"
+    },
+    {
+      "id": "S2-12",
+      "status": "done",
+      "ts": "2026-12-29T19:30:20Z",
+      "owner": "s2-sub-orch",
+      "note": "0 regressions! 7-PR stack on 3ff68a8: 1,063 passed, 24 skipped, 4 baseline env fails, 5 wave2_sample errors, targeted 38/38 passed, Bash 3.2 check_secrets exit 0. #62=d8b8e8b0, #65=e69af8a1."
+    },
+    {
+      "id": "S4-07",
+      "domain": "S4",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "owner": "s4-suborch",
+      "title": "Frozen-encoder realism test for I-07 (Mac M4, 4 arms, 3 seeds) + deepseek-v4.1-flash-free cross-model audit",
+      "ts": "2026-12-29T19:38:34Z",
+      "note": "Frozen-encoder I-07 realism test (encoder_max_drift=0.0): recovered 0.3054->0.4182 & 0.5227 agree, but still trails fixed/unlocked 0.5123 -> I-07 STAYS KILLED; DeepSeek V4.1 audit PASS; Wave 1 stays 30.00 CU / 205.61 CU (check_secrets OK, 0 blobs)"
+    },
+    {
+      "id": "V1-R4",
+      "status": "done",
+      "ts": "2026-12-29T19:35:29Z",
+      "owner": "D1-V1",
+      "note": "3/3 CERTIFIED (#62 d8b8e8b0, #65 e69af8a1, #66 0f55efc9); 17/17 FIX_VERIFIED preserved"
+    },
+    {
+      "id": "S1-RIMA-B2",
+      "domain": "S1",
+      "priority": "P0",
+      "host": "rima",
+      "status": "done",
+      "owner": "s1-rima-batch2-luna",
+      "title": "Batch 2 MX150 queue: RIMA-07, RIMA-08, RIMA-09 delta, RIMA-05 -> 9/9 done",
+      "ts": "2026-12-29T20:07:18Z",
+      "note": "Batch 2 PASS (RIMA-07 86p, RIMA-08 26p, RIMA-09d 22p, RIMA-05 clean); PENDING_RIMA 9/9 DONE @ 2cf9278300629e51fffb45572d111cc1e348dbc3"
+    },
+    {
+      "id": "S4-08",
+      "domain": "S4",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "owner": "s4-suborch",
+      "title": "Adversarial next-byte Cross-Entropy BPB falsification of I-08 (12 CU Wave-1 gate) + DeepSeek V4.1 audit",
+      "ts": "2026-12-29T20:09:53Z",
+      "note": "I-08 KILLED under byte-CE BPB (+0.2486 mean, +1.1350 worst, 3/3 seeds worse, p~0.071); DeepSeek V4.1 audit PASS; Wave 1 reduced 30->18 CU / 205.61 CU (187.61 CU headroom; check_secrets OK, 0 blobs)"
+    },
+    {
+      "id": "S1-RIMA-STACK",
+      "domain": "S1",
+      "priority": "P0",
+      "host": "rima",
+      "status": "done",
+      "owner": "s1-rima-stack7-luna",
+      "title": "7-PR stacked MX150 sm_61 GPU integration smoke (#64->#62->#63->#61->#65->#66->#67)",
+      "ts": "2026-12-29T20:18:13Z",
+      "note": "7-PR stack (#64->#62->#63->#61->#65->#66->#67) PASS on rima MX150: 145 passed in 429.67s, 92 MiB peak, check_secrets OK @ f365b2d60eedc5060bc12cb16f1cfb53508eec85"
+    },
+    {
+      "id": "S6-04",
+      "status": "done",
+      "ts": "2026-12-29T20:12:21Z",
+      "owner": "s6-hygiene",
+      "note": "Pushed updated docs/cleanup_plan_2026-12-29.md with live RIMA-05 inventory and #57/#61-#67 PR snapshot (DeepSeek + Nemotron VERIFIED; 0 deletions)"
+    },
+    {
+      "id": "S5-04c",
+      "domain": "S5",
+      "priority": "P0",
+      "host": "mac_m4",
+      "status": "done",
+      "owner": "s5-sub-orch",
+      "title": "Flagship Final Preprint PDF & Figure 6 (V1-R4, S2-12, S1-RIMA, S3 R1-R3, S4-04..08, S6-03)",
+      "ts": "2026-12-29T20:23:20Z",
+      "note": "Complete & pushed on wip/swarm-s5-visuals-paper (fig6 VERIFIED_FULL + 10pp PDF 2.24MB, 0 warnings, 175/175 verifier PASS, 15 verified citations, all 6 final 4-host milestones integrated, Round-3 QA PASS)."
+    },
+    {
+      "id": "S4-09",
+      "domain": "S4",
+      "priority": "P1",
+      "host": "mac_m4",
+      "status": "done",
+      "owner": "s4-suborch",
+      "title": "I-08v2 entropy-floored byte-CE rank allocation test (r_min=4, budget=48, 10.83%<=15%) + DeepSeek V4.1 audit",
+      "ts": "2026-12-29T20:14:57Z",
+      "note": "I-08v2 tied uniform within noise (-0.000051+-0.034854 BPB, |t|~0.002); uniform retained by parsimony; I-08/I-08v2 stay KILLED; DeepSeek V4.1 audit PASS; Wave 1 stays 18.00 CU / 205.61 CU (check_secrets OK, 0 blobs)"
+    },
+    {
+      "id": "S2-13",
+      "status": "done",
+      "ts": "2026-12-29T20:18:18Z",
+      "owner": "s2-sub-orch",
+      "note": "Wave-2 DeepSeek audit pushed (docs/bug_and_slop_audit_wave2_2026-12-29.md): 4 P1, 15 P2, 10 P3, 1 FP dropped, 1 PR#61 dup excluded. No issues/PRs filed."
+    },
+    {
+      "id": "S4-10",
+      "domain": "S4",
+      "priority": "P0",
+      "host": "rima",
+      "status": "done",
+      "owner": "s4-suborch",
+      "title": "Real src/tmt3 tiny-model MX150 sm_61 CUDA validation of Wave-1 survivors (I-18 & I-21+I-16) + DeepSeek V4.1 audit",
+      "ts": "2026-12-29T20:27:16Z",
+      "note": "Real tmt3 MX150 cuda:0 (206.53 MiB, 4027 MiB free): I-21+I-16 SURVIVED (-1.35 rare CE, -1.42 worst E49, cos 0.99974 at 0.26% fp32 & fp16-amp); I-18 latency 55.94x @ L=64 confirmed, needs proto_assign() wiring (router.py:828); DeepSeek V4.1 audit WARN recorded (check_secrets OK, 0 blobs)"
+    },
+    {
+      "id": "V1-W2",
+      "status": "done",
+      "ts": "2026-12-29T20:22:17Z",
+      "owner": "D1-V1",
+      "note": "17 verified: 13 CONFIRMED_REAL, 3 PARTIAL, 1 INTENTIONAL (W2-06), 0 FP; rec 6 issues + 2 PRs"
+    },
+    {
+      "id": "S4-11",
+      "domain": "S4",
+      "priority": "P0",
+      "host": "rima",
+      "status": "done",
+      "owner": "s4-suborch",
+      "title": "Wire real proto_assign() for I-18 on rima MX150 + test original upward I-07 schedule (reserve_replay_slot=1) + DeepSeek V4.1 audit",
+      "ts": "2026-12-29T20:37:19Z",
+      "note": "Real proto_assign() I-18 (Part A PASS: L=16..128 collapsed 0.240-0.274, L=512 peak 0.628 @ 2.305x -> gated) + Original I-07 vs I-07-locked reconciled (both excluded; reserve_replay_slot=1 gives 0.000 coll, 1.000 recall) + fixed frozen RouterConfig via dataclasses.replace (check_secrets OK, 0 blobs)"
+    },
+    {
+      "id": "S3-07",
+      "status": "done",
+      "ts": "2026-12-29T21:19:04Z",
+      "owner": "s3-sub-orch",
+      "note": "Round-4 DONE @ e46d20bed752c6c01a3e2778336c94b25cb2ef44: AST mutants 36/60->60/60 (100.00%, +40.00 pp); cumulative R1-R4 153/240->233/240 (97.08%); 19/19 hardening PASS; 0 src/ bytes; 4 bug candidates noted."
+    },
+    {
+      "id": "V1-PR74",
+      "status": "done",
+      "ts": "2026-12-29T20:31:07Z",
+      "owner": "D1-V1",
+      "note": "2 FIX_VERIFIED (#68,#70), 2 FIX_INCOMPLETE (#69 3rd-upload, #71 ownership race); 7/7 pairwise CLEAN; Mac M4 Codex quota hit"
+    },
+    {
+      "id": "S2-15",
+      "status": "done",
+      "ts": "2026-12-29T20:35:00Z",
+      "owner": "s2-sub-orch",
+      "note": "PR #74 micro-fixes pushed (#69 2-upload cap, #71 atomic mkdir ownership); 56/56 passed, check_secrets OK.",
+      "pr": "74"
+    },
+    {
+      "id": "V1-PR74-R2",
+      "status": "done",
+      "ts": "2026-12-29T20:37:13Z",
+      "owner": "D1-V1",
+      "note": "3 FIX_VERIFIED (#68,#70,#71), 1 FIX_INCOMPLETE (#69 crash before _append(FAILED) -> 3rd upload); 56 passed; 7/7 pairwise CLEAN"
+    },
+    {
+      "id": "S2-16",
+      "status": "done",
+      "ts": "2026-12-29T20:38:58Z",
+      "owner": "s2-sub-orch",
+      "note": "PR #74 crash window #5 closed (#69 5/5 crash points); 57/57 passed, check_secrets OK.",
+      "pr": "74"
+    },
+    {
+      "id": "V1-PR74-R3",
+      "status": "done",
+      "ts": "2026-12-29T20:40:55Z",
+      "owner": "D1-V1",
+      "note": "4/4 FIX_VERIFIED (#68-#71 @ 77105d66); 5/5 crash points PASS + #6 FAIL-CLOSED; 57 passed; 7/7 pairwise CLEAN"
+    },
+    {
+      "id": "S1-RIMA-STACK8",
+      "domain": "S1",
+      "priority": "P0",
+      "host": "rima",
+      "status": "done",
+      "owner": "s1-rima-stack8-helium",
+      "title": "8-PR stacked MX150 smoke (+#74, 14 suites) + local checkpoint cache check",
+      "ts": "2026-12-29T21:13:51Z",
+      "note": "8-PR stack (+#74) PASS on rima MX150: 202 passed in 571.91s, 92 MiB peak, check_secrets OK, checkpoint cache ABSENT @ a8caa803b0707a1d82d2c2c7e3688a3f84f050fc"
+    },
+    {
+      "id": "S4-12",
+      "domain": "S4",
+      "priority": "P1",
+      "host": "archlinux",
+      "status": "done",
+      "owner": "s4-suborch",
+      "title": "Automated Wave-1 pre-reg verifier (verify_prereg_wave1.py) + operator runbook + Nemotron cross-model review",
+      "ts": "2026-12-29T20:55:05Z",
+      "note": "verify_prereg_wave1.py ALL PASS (6 cmds, 48 flags, 0 invalid; 144 HTTP-200 papers; 16 JSONs finite; 18.00/205.61 CU, 187.61 headroom; 0 blobs) + wave1_execution_runbook_2026-12-29.md (check_secrets OK)"
+    }
   ]
 }

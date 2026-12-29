@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "updated_utc": "2026-12-29T17:12:23Z",
+  "updated_utc": "2026-12-29T21:18:58Z",
   "global_limits": {
     "max_depth2_total": 15,
     "max_helium_low": 6,
@@ -31,7 +31,7 @@
       "throttled_max_total": 2
     },
     "rima": {
-      "offline": true,
+      "offline": false,
       "max_total": 4,
       "max_heavy": 2,
       "max_cuda": 1
@@ -40,76 +40,8 @@
   "cuda_locks": {
     "rima_mx150": "/tmp/rima_mx150.lock"
   },
-  "active_workers": {
-    "s3-mac-exec-luna": {
-      "host": "mac_m4",
-      "domain": "S3",
-      "model": "codex/gpt-6-luna",
-      "heavy": true,
-      "helium_low": false,
-      "luna": true,
-      "files": [
-        "docs/fuzz_mutation_report_2026-12-29.md",
-        "tests/test_mutation_hardening.py"
-      ],
-      "acquired_utc": "2026-12-29T16:44:07Z"
-    },
-    "s5-04a-e49": {
-      "host": "mac_m4",
-      "domain": "S5",
-      "model": "codex/gpt-6-luna",
-      "heavy": true,
-      "helium_low": false,
-      "luna": true,
-      "files": [
-        "docs/figures/fig3_e49_byte_clique.png",
-        "docs/figures/figure_manifest.json",
-        "tools/render_swarm_figures.py"
-      ],
-      "acquired_utc": "2026-12-29T17:07:48Z"
-    },
-    "s4-01-finalize": {
-      "host": "agroaudit",
-      "domain": "S4",
-      "model": "opencode/flint-v1.1-free",
-      "heavy": false,
-      "helium_low": false,
-      "luna": false,
-      "files": [
-        "docs/research/README.md",
-        "docs/research/verified_papers.json",
-        "docs/research/verified_papers.ndjson",
-        "tools/scout_papers.py"
-      ],
-      "acquired_utc": "2026-12-29T17:08:07Z"
-    },
-    "s1-d2-s105a-exec-luna": {
-      "host": "mac_m4",
-      "domain": "S1",
-      "model": "codex/gpt-6-luna",
-      "heavy": true,
-      "helium_low": false,
-      "luna": true,
-      "files": [
-        "docs/benchmarks/pr44_47_cpu_parity_2026-12-29.json",
-        "docs/benchmarks/pr44_47_cpu_parity_2026-12-29.md"
-      ],
-      "acquired_utc": "2026-12-29T17:11:12Z"
-    }
-  },
-  "file_locks": {
-    "docs/fuzz_mutation_report_2026-12-29.md": "s3-mac-exec-luna",
-    "tests/test_mutation_hardening.py": "s3-mac-exec-luna",
-    "docs/figures/fig3_e49_byte_clique.png": "s5-04a-e49",
-    "docs/figures/figure_manifest.json": "s5-04a-e49",
-    "tools/render_swarm_figures.py": "s5-04a-e49",
-    "docs/research/README.md": "s4-01-finalize",
-    "docs/research/verified_papers.json": "s4-01-finalize",
-    "docs/research/verified_papers.ndjson": "s4-01-finalize",
-    "tools/scout_papers.py": "s4-01-finalize",
-    "docs/benchmarks/pr44_47_cpu_parity_2026-12-29.json": "s1-d2-s105a-exec-luna",
-    "docs/benchmarks/pr44_47_cpu_parity_2026-12-29.md": "s1-d2-s105a-exec-luna"
-  },
+  "active_workers": {},
+  "file_locks": {},
   "budgets": {
     "draft_prs_reserved": [
       {
@@ -141,6 +73,16 @@
         "worker": "s2-05-phase4b-integrity",
         "title": "fix(phase4b): resolve #59, #54, #55 and remove unused --force-hashing",
         "ts": "2026-12-29T16:59:27Z"
+      },
+      {
+        "worker": "s3-sub-orch",
+        "title": "test(s3): Hypothesis fuzz suites, /tmp AST mutant runner, and eval_v2+ (0-CU)",
+        "ts": "2026-12-29T18:27:55Z"
+      },
+      {
+        "worker": "s2-14-pr1",
+        "title": "fix(sync,data,smoke): resolve W2-01..W2-04 P1 defects",
+        "ts": "2026-12-29T20:23:43Z"
       }
     ],
     "issues_reserved": [
@@ -203,6 +145,36 @@
         "worker": "s2-02-issues",
         "title": "[P2/MoE] run_phase35_upcycle set_routed_keep(0.0) not restored in try/finally on exception",
         "ts": "2026-12-29T16:44:06Z"
+      },
+      {
+        "worker": "s2-14-w2-issues",
+        "title": "[P1/Sync] sync_hook.drain_at_exit ignores failed joins and background drainer exceptions",
+        "ts": "2026-12-29T20:23:23Z"
+      },
+      {
+        "worker": "s2-14-w2-issues",
+        "title": "[P1/Sync] SyncQueue strands persisted CORRUPT entries after crash between fsync and second upload",
+        "ts": "2026-12-29T20:23:30Z"
+      },
+      {
+        "worker": "s2-14-w2-issues",
+        "title": "[P1/Data] corpus._write_sample unlinks previous manifest entries without path-containment check",
+        "ts": "2026-12-29T20:23:32Z"
+      },
+      {
+        "worker": "s2-14-w2-issues",
+        "title": "[P1/Tools] smoke_phase3_resume_hub.py deletes pre-existing --out-dir on skip/error/interrupt",
+        "ts": "2026-12-29T20:23:35Z"
+      },
+      {
+        "worker": "s2-14-w2-issues",
+        "title": "[P2/Core] Wave-2 core/training safety guards (window_attn ring & autocast, head_dim, resume bounds)",
+        "ts": "2026-12-29T20:23:37Z"
+      },
+      {
+        "worker": "s2-14-w2-issues",
+        "title": "[P2/Tools] Wave-2 tools/eval/data correctness fixes (W2-05, W2-07, W2-08, W2-10, W2-13, W2-17, W2-18)",
+        "ts": "2026-12-29T20:23:39Z"
       }
     ]
   }
