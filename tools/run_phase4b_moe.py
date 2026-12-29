@@ -245,7 +245,6 @@ class Phase4bConfig:
     eval_shift_dir: str | None = None
     run_dir: str | None = None
     out: str | None = None
-    force_hashing: bool = False
     write: bool = True
 
     # -- derived -----------------------------------------------------------
@@ -493,7 +492,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--data-dir", default=None)
     p.add_argument("--eval-dir", default=None)
     p.add_argument("--eval-shift-dir", default=None)
-    p.add_argument("--force-hashing", action="store_true")
     p.add_argument("--no-write", action="store_true")
     p.add_argument("--json", action="store_true")
     return p
@@ -539,7 +537,6 @@ def config_from_args(args, parser: argparse.ArgumentParser) -> Phase4bConfig:
         eval_shift_dir=args.eval_shift_dir,
         run_dir=args.run_dir,
         out=args.out,
-        force_hashing=bool(args.force_hashing),
         write=not bool(args.no_write),
     )
     try:
@@ -828,6 +825,11 @@ def _resolve_base_path(cfg: Phase4bConfig) -> str | None:
     if isinstance(base_ref, str) and Path(base_ref).is_file():
         return str(Path(base_ref))
     pinned_ref = (base_ref is None) or (str(base_ref) in cl_upload.BASE_ALIASES)
+    if not pinned_ref and not cfg.is_tiny:
+        raise Phase4bError(
+            f"unpinned custom --base-checkpoint {base_ref!r} is not a local file "
+            "and not in BASE_ALIASES; pass a local checkpoint path or a pinned alias"
+        )
     resolved = cl_upload.resolve_base_checkpoint(
         base_ref,
         dest_dir=cfg.resolved_run_dir / "base",
@@ -854,14 +856,24 @@ def build_model(cfg: Phase4bConfig, device, *, base_path: str | None):
     model = cl_train.build_model(pretrain_cfg, device=device)
     base_info: dict[str, Any]
     if base_path is not None:
-        verify_sha = (
-            not cfg.is_tiny
-            and (cfg.base_checkpoint is None or str(cfg.base_checkpoint) in cl_upload.BASE_ALIASES)
+        pinned_ref = (
+            cfg.base_checkpoint is None
+            or str(cfg.base_checkpoint) in cl_upload.BASE_ALIASES
         )
+        verify_sha = not cfg.is_tiny and pinned_ref
+        expected_sha = cl_upload.BASE_SHA256 if verify_sha else None
+        if not cfg.is_tiny and not pinned_ref:
+            base_file = Path(base_path)
+            if not base_file.is_file():
+                raise Phase4bError(
+                    f"custom base checkpoint {base_path!r} is not a local file; "
+                    "cannot verify sha256"
+                )
+            expected_sha = hub.sha256_file(str(base_file))
         info = cl_train.load_base_weights(
             model,
             base_path,
-            expected_sha256=cl_upload.BASE_SHA256 if verify_sha else None,
+            expected_sha256=expected_sha,
             verify_sha=True,
         )
         base_info = {
@@ -1134,6 +1146,7 @@ def _train_stage_moe(
     grad_accum = int(cfg.grad_accum)
     skipped_steps = 0
     overflow_skips = 0
+    completed_step_indices: list[int] = []
     losses: list[float] = []
     aux_values: list[float] = []
     tokens_this_stage = 0
@@ -1296,6 +1309,7 @@ def _train_stage_moe(
         else:
             optimizer.step()
         stack.restore_unselected(optimizer)
+        completed_step_indices.append(int(local_step))
         losses.append(step_loss / float(grad_accum))
         aux_values.append(aux_total / float(grad_accum))
         tokens_this_stage += micro_batch * grad_accum * int(cfg.seq_len)
@@ -1358,7 +1372,11 @@ def _train_stage_moe(
         "steps": int(steps),
         "steps_completed": int(steps - skipped_steps),
         "mix": dict(stream.effective_mix),
-        "source_counts": stream.counts_for_steps(0, steps),
+        "source_counts": (
+            actual_source_counts(stream, completed_step_indices)
+            if skipped_steps > 0
+            else stream.counts_for_steps(0, steps)
+        ),
         "loss": float(np.mean(losses)) if losses else None,
         "loss_tail": losses[-10:],
         "aux_loss_mean": float(np.mean(aux_values)) if aux_values else 0.0,
@@ -1382,6 +1400,46 @@ def _train_stage_moe(
 # ---------------------------------------------------------------------------
 # evaluation (reuses the Phase 4a helpers; oracle labels per eval set)
 # ---------------------------------------------------------------------------
+def actual_source_counts(stream, step_indices: Sequence[int]) -> dict[str, int]:
+    """Count stream sources over only the completed (non-skipped) step indices."""
+    counts = {name: 0 for name in cl_data.SOURCE_ORDER}
+    batch = int(stream.batch_size)
+    for step_idx in step_indices:
+        lo = int(step_idx) * batch
+        hi = lo + batch
+        for choice in stream.choices[lo:hi]:
+            counts[cl_data.SOURCE_ORDER[int(choice)]] += 1
+    return counts
+
+
+def validate_eval_package(
+    pkg,
+    cfg: Phase4bConfig,
+    *,
+    path: Path | str | None = None,
+    expected_core_version_hash: str | None = None,
+) -> None:
+    """Validate an eval-only adapter package matches ``cfg`` (arm/seed/core hash)."""
+    expected_tag = moe_upload.expected_phase4b_tag(cfg.arm_norm, int(cfg.seed))
+    pkg_tag = getattr(pkg, "tag", None)
+    if pkg_tag is not None and str(pkg_tag) != str(expected_tag):
+        raise ValueError(
+            f"eval-only adapter package {path or getattr(pkg, 'source_path', '<unknown>')} "
+            f"tag {pkg_tag!r} != expected {expected_tag!r} "
+            f"(arm={cfg.arm_norm}, seed={int(cfg.seed)})"
+        )
+    pkg_core = getattr(pkg, "core_version_hash", None)
+    if (
+        expected_core_version_hash is not None
+        and pkg_core is not None
+        and str(pkg_core) != str(expected_core_version_hash)
+    ):
+        raise ValueError(
+            f"eval-only adapter package {path or getattr(pkg, 'source_path', '<unknown>')} "
+            f"core_version_hash {pkg_core!r} != expected {expected_core_version_hash!r}"
+        )
+
+
 def _proto_eval_policy(
     cfg: Phase4bConfig, stack, model, data: bytes, device, *,
     timing: dict[str, float] | None = None,
@@ -1687,6 +1745,7 @@ def run_phase4b(cfg: Phase4bConfig) -> dict[str, Any]:
         candidates = sorted(adapter_dir.glob("*.npz")) if adapter_dir.is_dir() else []
         if candidates:
             loaded_package = moe_package.load_adapter_package(candidates[-1])
+            validate_eval_package(loaded_package, cfg, path=candidates[-1])
             moe_package.apply_adapter_package(stack, loaded_package)
 
     # -- B3 wake/sleep components -----------------------------------------
