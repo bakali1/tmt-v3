@@ -1,0 +1,31 @@
+{
+  "environment": {
+    "mlx": "0.33.0",
+    "platform": "macOS-27.0.1-arm64-arm-64bit",
+    "python": "3.12.16",
+    "torch": "2.16.0",
+    "wall_time_seconds": 1.9924567499983823
+  },
+  "simulations": {
+    "sim_k_scaling_router": {
+      "result_file": "sim_k_scaling_router.json",
+      "rows": 60
+    },
+    "sim_lora_rank_allocation": {
+      "result_file": "sim_lora_rank_allocation.json",
+      "rows": 8
+    },
+    "sim_mixed_rank_dispatch": {
+      "result_file": "sim_mixed_rank_dispatch.json",
+      "rows": 18
+    },
+    "sim_rare_byte_drift": {
+      "result_file": "sim_rare_byte_drift.json",
+      "rows": 4
+    },
+    "sim_task_vector_merge": {
+      "result_file": "sim_task_vector_merge.json",
+      "rows": 24
+    }
+  }
+}

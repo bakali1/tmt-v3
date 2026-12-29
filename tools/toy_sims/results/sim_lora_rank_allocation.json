@@ -1,0 +1,86 @@
+{
+  "note": "Analytic truncated-spectrum proxy with deterministic synthetic spectra; active counts are adapter parameters, base excluded. Growing reference is intentionally unbounded.",
+  "rows": [
+    {
+      "active_parameters": 6144,
+      "avg_accuracy": 0.9213329107578085,
+      "avg_loss": 0.15733417848438308,
+      "budget_parameters": 6144,
+      "catastrophic_forgetting": 0.055066962469534075,
+      "strategy": "uniform_r12",
+      "tasks": 8,
+      "verdict": "KEEP"
+    },
+    {
+      "active_parameters": 5632,
+      "avg_accuracy": 0.9753425397614095,
+      "avg_loss": 0.049314920477180946,
+      "budget_parameters": 6144,
+      "catastrophic_forgetting": 0.013808177733610667,
+      "strategy": "energy_proportional",
+      "tasks": 8,
+      "verdict": "KEEP"
+    },
+    {
+      "active_parameters": 1024,
+      "avg_accuracy": 0.8760492557725011,
+      "avg_loss": 0.24790148845499765,
+      "budget_parameters": 6144,
+      "catastrophic_forgetting": 0.08676552095924918,
+      "strategy": "shared_subspace",
+      "tasks": 8,
+      "verdict": "KEEP"
+    },
+    {
+      "active_parameters": 55296,
+      "avg_accuracy": 1.0,
+      "avg_loss": 0.0,
+      "budget_parameters": 6144,
+      "catastrophic_forgetting": 0.0,
+      "strategy": "growing_per_task",
+      "tasks": 8,
+      "verdict": "REFERENCE"
+    },
+    {
+      "active_parameters": 12288,
+      "avg_accuracy": 0.9213329107578085,
+      "avg_loss": 0.15733417848438308,
+      "budget_parameters": 12288,
+      "catastrophic_forgetting": 0.055066962469534075,
+      "strategy": "uniform_r12",
+      "tasks": 16,
+      "verdict": "KEEP"
+    },
+    {
+      "active_parameters": 11264,
+      "avg_accuracy": 0.9753425397614095,
+      "avg_loss": 0.049314920477180946,
+      "budget_parameters": 12288,
+      "catastrophic_forgetting": 0.013808177733610667,
+      "strategy": "energy_proportional",
+      "tasks": 16,
+      "verdict": "KEEP"
+    },
+    {
+      "active_parameters": 1536,
+      "avg_accuracy": 0.8760492557725011,
+      "avg_loss": 0.24790148845499765,
+      "budget_parameters": 12288,
+      "catastrophic_forgetting": 0.08676552095924918,
+      "strategy": "shared_subspace",
+      "tasks": 16,
+      "verdict": "KEEP"
+    },
+    {
+      "active_parameters": 208896,
+      "avg_accuracy": 1.0,
+      "avg_loss": 0.0,
+      "budget_parameters": 12288,
+      "catastrophic_forgetting": 0.0,
+      "strategy": "growing_per_task",
+      "tasks": 16,
+      "verdict": "REFERENCE"
+    }
+  ],
+  "seed": 46048
+}
