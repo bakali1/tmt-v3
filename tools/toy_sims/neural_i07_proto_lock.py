@@ -4,16 +4,19 @@
 Models K=8 experts (slot 0 reserved replay slot; slots 1..7 domain experts) with
 a real tiny PyTorch MLP encoder (Linear->GELU->Linear) and per-slot PyTorch
 Linear(16, 4) expert heads trained online with AdamW on a 10x-skewed multi-task
-stream (T1 = task 0). Compares 3 arms across 3 seeds (0, 1, 2):
-  - fixed:           constant claim threshold 0.55, no slot locking
-  - cosine_unlocked: cosine annealing 0.78 -> 0.42, no slot locking
-  - cosine_locked:   cosine annealing 0.78 -> 0.42 WITH explicit slot locking
-                     (once a task claims a domain slot with margin/votes, lock it
-                     against takeover by later dominant tasks).
+stream (T1 = task 0). Compares 4 arms across 3 seeds (0, 1, 2):
+  - fixed:                   constant claim threshold 0.55, no slot locking
+  - cosine_unlocked:         cosine annealing 0.78 -> 0.42, no slot locking
+  - cosine_locked:           cosine annealing 0.78 -> 0.42 WITH slot locking
+                             (oracle task_id lookup at train & eval; upper bound)
+  - cosine_locked_sim_infer: cosine annealing 0.78 -> 0.42 WITH slot locking
+                             during TRAINING only; eval/inference uses PURE
+                             per-sample cosine-similarity routing with ZERO
+                             task_id oracle lookup!
 
 Measures real held-out load_ratio (max/mean >= 1.0), dead_expert_fraction,
 replay_slot_collisions, t1_initial_acc, t1_final_acc, t1_bwt (final - initial),
-and mean_final_acc across all 7 domain tasks.
+mean_final_acc across all 7 domain tasks, and routing_agreement_vs_oracle.
 Saves JSON output to tools/toy_sims/results/neural_i07_proto_lock.json.
 """
 from __future__ import annotations
@@ -44,7 +47,7 @@ T_START = 0.78
 T_END = 0.42
 T_FIXED = 0.55
 SEEDS = (0, 1, 2)
-ARMS = ("fixed", "cosine_unlocked", "cosine_locked")
+ARMS = ("fixed", "cosine_unlocked", "cosine_locked", "cosine_locked_sim_infer")
 
 OUT_PATH = Path(__file__).resolve().parent / "results" / "neural_i07_proto_lock.json"
 
@@ -184,7 +187,8 @@ def run_one(seed: int, arm: str, device: torch.device) -> dict:
         opt.step()
         return chosen
 
-    lock_enabled = arm == "cosine_locked"
+    lock_enabled = arm in ("cosine_locked", "cosine_locked_sim_infer")
+    oracle_eval = arm == "cosine_locked"
     # Phase 1: T1 warmup -> establish t1_initial_acc on T1's claimed slot.
     t1_slot = 1
     for s in range(T1_WARMUP_STEPS):
@@ -196,22 +200,57 @@ def run_one(seed: int, arm: str, device: torch.device) -> dict:
         task_id = int(torch.multinomial(probs, 1, generator=gen).item())
         route_and_update(task_id, s, STREAM_STEPS, lock_enabled)
 
-    # Evaluate T1 retention (BWT) and all tasks on their best-matching non-replay slot.
-    t1_final_acc = _eval_task(encoder, bank, t1_slot, eval_sets[0][0], eval_sets[0][1])
+    # Evaluate T1 retention (BWT) and all tasks.
+    # For cosine_locked_sim_infer, eval uses PURE per-sample similarity routing (ZERO task_id oracle!).
     task_accs = []
-    for t in range(N_TASKS):
-        if lock_enabled and t in locked_slots:
-            sl = locked_slots[t]
-        else:
-            with torch.no_grad():
+    agree_hits = 0
+    total_eval_samples = 0
+    t1_final_acc = _eval_task(encoder, bank, t1_slot, eval_sets[0][0], eval_sets[0][1])
+
+    with torch.no_grad():
+        domain_protos = torch.stack(protos[1:]) if len(protos) > 1 else None
+        for t in range(N_TASKS):
+            x_ev, y_ev, _ = eval_sets[t]
+            oracle_slot = locked_slots.get(t, t1_slot if t == 0 else -1)
+            if oracle_eval and t in locked_slots:
+                sl = locked_slots[t]
+                acc = _eval_task(encoder, bank, sl, x_ev, y_ev)
+                if oracle_slot != -1:
+                    agree_hits += x_ev.shape[0]
+                total_eval_samples += x_ev.shape[0]
+            elif arm == "cosine_locked_sim_infer":
+                # PURE per-sample similarity routing over frozen domain prototypes (zero task_id!).
+                z_ev = encoder(x_ev)
+                if domain_protos is not None:
+                    chosen_slots = (z_ev @ domain_protos.T).argmax(dim=-1) + 1  # [N]
+                else:
+                    chosen_slots = torch.zeros(x_ev.shape[0], dtype=torch.long, device=x_ev.device)
+                correct = 0
+                for s_id in range(K_SLOTS):
+                    mask = chosen_slots == s_id
+                    if bool(mask.any().item()):
+                        preds = bank.forward_slot(s_id, z_ev[mask]).argmax(dim=-1)
+                        correct += int((preds == y_ev[mask]).sum().item())
+                acc = correct / max(1, x_ev.shape[0])
+                if t == 0:
+                    t1_final_acc = acc
+                if oracle_slot != -1:
+                    agree_hits += int((chosen_slots == oracle_slot).sum().item())
+                total_eval_samples += x_ev.shape[0]
+            else:
                 zt = encoder(centroids[t].unsqueeze(0)).squeeze(0)
-                if len(protos) > 1:
-                    sims = torch.stack(protos[1:]) @ zt
+                if domain_protos is not None:
+                    sims = domain_protos @ zt
                     sl = int(sims.argmax().item()) + 1
                 else:
                     sl = 0
-        task_accs.append(_eval_task(encoder, bank, sl, eval_sets[t][0], eval_sets[t][1]))
+                acc = _eval_task(encoder, bank, sl, x_ev, y_ev)
+                if oracle_slot != -1 and sl == oracle_slot:
+                    agree_hits += x_ev.shape[0]
+                total_eval_samples += x_ev.shape[0]
+            task_accs.append(acc)
 
+    routing_agree = agree_hits / max(1, total_eval_samples)
     domain_counts = slot_counts[1:]
     mean_load = sum(domain_counts) / max(1, len(domain_counts))
     load_ratio = max(domain_counts) / mean_load if mean_load > 0 else float("inf")
@@ -228,6 +267,7 @@ def run_one(seed: int, arm: str, device: torch.device) -> dict:
         "t1_bwt": round(t1_final_acc - t1_initial_acc, 6),
         "mean_final_acc": round(statistics.fmean(task_accs), 6),
         "rare_tasks_final_acc": round(statistics.fmean(task_accs[4:]), 6),
+        "routing_agreement_vs_oracle": round(routing_agree, 6),
         "slot_counts": slot_counts,
     }
 
@@ -257,6 +297,7 @@ def main() -> None:
         "t1_bwt",
         "mean_final_acc",
         "rare_tasks_final_acc",
+        "routing_agreement_vs_oracle",
     )
     for arm in ARMS:
         arm_rows = [run_one(seed, arm, device) for seed in SEEDS]
