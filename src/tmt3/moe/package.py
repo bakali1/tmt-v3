@@ -173,10 +173,10 @@ def _sanitize_slot_state(
     if (
         raw_slot_of is not None
         and n_experts is not None
-        and len(raw_slot_of) > int(n_experts)
+        and len(raw_slot_of) != int(n_experts)
     ):
         raise PackageError(
-            f"slot_state.slot_of length {len(raw_slot_of)} exceeds n_experts {int(n_experts)}"
+            f"slot_state.slot_of length {len(raw_slot_of)} does not match n_experts {int(n_experts)}"
         )
     if n_experts is not None:
         for occupant in raw_assignment or []:
@@ -627,6 +627,15 @@ def apply_adapter_package(stack: ExpertStack, package: AdapterPackage) -> None:
             "cannot apply an adapter package without slot_state to a slot-mode stack"
         )
     if slots is not None and package.slot_state is not None:
+        cleaned = _sanitize_slot_state(
+            {
+                "slots": package.slot_state.get("slots", slots.slots),
+                "assignment": package.slot_state.get("assignment") or [],
+                "slot_of": package.slot_state.get("slot_of") or [],
+            },
+            package.experts,
+            n_experts=stack.n_experts,
+        )
         slots.flush()
         state_tensors = {
             expert: {
@@ -637,15 +646,6 @@ def apply_adapter_package(stack: ExpertStack, package: AdapterPackage) -> None:
         }
         for expert, state in state_tensors.items():
             slots.host[int(expert)] = state
-        cleaned = _sanitize_slot_state(
-            {
-                "slots": package.slot_state.get("slots", slots.slots),
-                "assignment": package.slot_state.get("assignment") or [],
-                "slot_of": package.slot_state.get("slot_of") or [],
-            },
-            state_tensors,
-            n_experts=stack.n_experts,
-        )
         assignment = cleaned["assignment"]
         for slot, occupant in enumerate(assignment):
             if occupant is not None:

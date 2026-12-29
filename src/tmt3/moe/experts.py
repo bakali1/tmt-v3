@@ -1369,7 +1369,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                     first_row.setdefault(digest, index)
                 fresh: dict[bytes, Any] = {}
                 if missing_unique:
-                    self._check_early_exit_parity(model, rows[:1], layer)
+                    self._check_early_exit_parity(model, rows, layer)
                     # One batched early-exit forward for this call's misses.
                     unique_rows = torch.stack(
                         [rows[first_row[digest]] for digest in missing_unique],

@@ -67,7 +67,37 @@ def test_router_rejects_label_batch_mismatch(mode):
 
 
 @requires_torch
-def test_proto_router_rejects_empty_task_mask():
+def test_early_exit_parity_checks_multiple_rows(monkeypatch):
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = arms.build_arm_stack(model, "B2_PROTO", seed=0)
+    seen_shapes = []
+    original_early = stack._early_exit_keys
+
+    def diverging_early(m, ids, layer):
+        seen_shapes.append(tuple(ids.shape))
+        out = original_early(m, ids, layer)
+        if out.shape[0] > 1:
+            out = out.clone()
+            out[1].add_(10.0)
+        return out
+
+    monkeypatch.setattr(stack, "_early_exit_keys", diverging_early)
+    ids = torch.stack(
+        [
+            torch.full((32,), 7, dtype=torch.long),
+            torch.full((32,), 9, dtype=torch.long),
+        ],
+        dim=0,
+    )
+    with pytest.raises(RuntimeError, match="early-exit|parity"):
+        stack.extract_keys(model, ids, layer=1)
+    assert seen_shapes and seen_shapes[0][0] == 2
+
+
+@requires_torch
+@pytest.mark.parametrize("rslot", [None, 0])
+@pytest.mark.parametrize("update", [False, True])
+def test_proto_router_rejects_empty_task_mask(rslot, update):
     valid_router = router.MoERouter(
         8, router.RouterConfig(
             n_experts=2, mode="proto", reserve_replay_slot=1
@@ -77,14 +107,14 @@ def test_proto_router_rejects_empty_task_mask():
 
     r = router.MoERouter(
         8, router.RouterConfig(
-            n_experts=2, mode="proto", reserve_replay_slot=1
+            n_experts=2, mode="proto", reserve_replay_slot=rslot
         )
     )
     r.active_mask.zero_()
     with pytest.raises(
-        ValueError, match=r"reserve_replay_slot=1, update=True"
+        ValueError, match=rf"reserve_replay_slot={rslot}, update={update}"
     ):
-        r.proto_assign(torch.ones(1, 8), update=True)
+        r.proto_assign(torch.ones(1, 8), update=update)
 
 
 def test_sanitize_slot_state_validates_dimensions_and_expert_bounds():
@@ -103,6 +133,11 @@ def test_sanitize_slot_state_validates_dimensions_and_expert_bounds():
             {"slots": 1, "assignment": [0], "slot_of": [0, -1, -1]},
             {0}, n_experts=2,
         )
+    with pytest.raises(package.PackageError, match="slot_of length 2"):
+        package._sanitize_slot_state(
+            {"slots": 1, "assignment": [0], "slot_of": [0, -1]},
+            {0}, n_experts=4,
+        )
     with pytest.raises(package.PackageError, match="occupant 2"):
         package._sanitize_slot_state(
             {"slots": 1, "assignment": [2]}, {2}, n_experts=2
@@ -113,3 +148,43 @@ def test_sanitize_slot_state_validates_dimensions_and_expert_bounds():
         )
     with pytest.raises(package.PackageError, match="slots must be >= 0"):
         package._sanitize_slot_state({"slots": -1, "assignment": []}, set())
+
+
+@requires_torch
+def test_apply_adapter_package_does_not_mutate_host_on_invalid_slot_state():
+    model = pretrain.ArmModel(_tiny_cfg())
+    stack = arms.build_arm_stack(model, "B2_PROTO", seed=0)
+    pkg = package.collect_adapter_package(stack)
+    # Snapshot host state before applying malformed slot_state
+    before_host = {
+        k: {n: v.detach().clone() for n, v in st.items()}
+        for k, st in stack.slots.host.items()
+    }
+    before_assignment = list(stack.slots.assignment)
+    before_slot_of = list(stack.slots.slot_of)
+    bad_pkg = package.AdapterPackage(
+        experts=pkg.experts,
+        router=pkg.router,
+        metadata=pkg.metadata,
+        active_mask=pkg.active_mask,
+        proto=pkg.proto,
+        slot_state={
+            "slots": stack.slots.slots,
+            "assignment": list(stack.slots.assignment),
+            "slot_of": [0],  # undersized!
+        },
+        router_config=pkg.router_config,
+        core_version_hash=pkg.core_version_hash,
+        tag=pkg.tag,
+    )
+    flushed = []
+    orig_flush = stack.slots.flush
+    stack.slots.flush = lambda: (flushed.append(True), orig_flush())[1]
+    with pytest.raises(package.PackageError, match="slot_of length 1"):
+        package.apply_adapter_package(stack, bad_pkg)
+    assert flushed == [], "slots.flush() must not run before slot_state validation"
+    assert list(stack.slots.assignment) == before_assignment
+    assert list(stack.slots.slot_of) == before_slot_of
+    for k, st in before_host.items():
+        for n, v in st.items():
+            assert torch.equal(stack.slots.host[k][n], v)
