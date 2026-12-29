@@ -78,3 +78,21 @@ Global remaining budget at verification time: **`8/20` issues** (`12/20` reserve
 ### `V1-PR74` Cleanup Verification
 - Temporary stack worktree `/tmp/tmt3_swarm_wt/v1-stack8-arch` and all `/tmp/v1_pr74_*` scratch dirs removed cleanly.
 - Hub locks `v1-pr74-astra` and `v1-pr74-mac-luna` released cleanly; zero `V1` locks active.
+
+## Draft PR `#74` Round-2 Re-Verification (`V1-PR74-R2` @ `bc949a63`)
+
+**Scope:** PR `#74` (`origin/wip/fix-w2-p1-sync-corpus-smoke` @ `bc949a63852ae69486e178a73b4929074d5721bf`, delta vs `66a0de61`: `3 files, +95/-4`) verified by `codex/gpt-6.3-astra` (medium, `archlinux`; zero `Mac M4` Codex used).
+
+### `V1-PR74-R2` Verdict Table (`3 FIX_VERIFIED`, `1 FIX_INCOMPLETE`)
+
+| Issue | ID | Prior R1 | R2 Verdict | Evidence |
+|---|---|---|---|---|
+| `#68` | `W2-01` | `FIX_VERIFIED` | **`FIX_VERIFIED`** | Empty diff for `src/tmt3/train/sync_hook.py`; regression tests passed. |
+| `#69` | `W2-02` | `FIX_INCOMPLETE` | **`FIX_INCOMPLETE`** | 4/5 crash points pass (`CORRUPT` #3->`FAILED 2`, #2->`SYNCED 2`; `UPLOADING` before retry #3->`FAILED 2`, #2->`SYNCED 2`). **Remaining gap:** `KeyboardInterrupt` after upload #2 mismatches and immediately before `_append(FAILED)` leaves `UPLOADING` with 2 attempts; reopen executes a **3rd upload** (`UPLOADING 2 -> SYNCED 3`), violating the strict 2-upload cap. |
+| `#70` | `W2-03` | `FIX_VERIFIED` | **`FIX_VERIFIED`** | Empty diff for `src/tmt3/data/corpus.py`; corpus tests passed. |
+| `#71` | `W2-04` | `FIX_INCOMPLETE` | **`FIX_VERIFIED`** | `12/12` independent probes passed across existing, concurrently-created, invocation-created, and `--keep-local` dirs with skip, invalid split, and `KeyboardInterrupt`. |
+
+- **Targeted pytest** (extracted archive of `bc949a63`): **`56 passed in 0.31s`**.
+- **Pairwise Mergeability (`bc949a63` vs `#61–#67`):** **`7/7 CLEAN`**.
+- **Cleanup:** `v1-pr74-r2-astra` released; all `/tmp/v1_pr74_r2_*` and pairwise worktrees removed cleanly.
+- **Recommendation:** Retain `#69` as blocking until the durable `UPLOADING` state distinguishes a retry awaiting execution from one that has already run.
