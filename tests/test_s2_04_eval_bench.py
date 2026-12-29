@@ -30,6 +30,38 @@ def test_overlap_guard_allows_disjoint_train_and_held_out() -> None:
     _overlap_guard([held_out], train)
 
 
+def test_overlap_guard_catches_interior_only_overlap_with_train() -> None:
+    """A shared interior span (>= OVERLAP_ANCHOR_BYTES) with no boundary
+    anchor match must still be caught (#48)."""
+    shared_200 = bytes(range(200))
+    train = b"T" * 500 + shared_200 + b"U" * 500
+    held_out = CESlice(domain="d0", data=b"H" * 500 + shared_200 + b"I" * 500)
+    with pytest.raises(OverlapError, match="partial byte overlap"):
+        _overlap_guard([held_out], train)
+
+
+def test_overlap_guard_allows_disjoint_large_bytes() -> None:
+    """Large non-matching prefix/interior/suffix: no overlap, no error."""
+    train = b"\x01" * 2000 + b"\x02" * 2000
+    held_out = CESlice(domain="d0", data=b"\x03" * 2000 + b"\x04" * 2000)
+    _overlap_guard([held_out], train)
+
+
+def test_overlap_guard_allows_tiny_disjoint_bytes() -> None:
+    _overlap_guard([CESlice(domain="d0", data=b"xyz")], b"abc")
+
+
+def test_overlap_guard_catches_unaligned_exact_anchor_interior_overlap() -> None:
+    """An exact OVERLAP_ANCHOR_BYTES shared span at unaligned offsets
+    (37 in data, 91 in train) must be caught."""
+    shared = bytes((i * 7 + 3) % 251 for i in range(OVERLAP_ANCHOR_BYTES))
+    data = b"A" * 37 + shared + b"B" * 300
+    train = b"C" * 91 + shared + b"D" * 300
+    held_out = CESlice(domain="d0", data=data)
+    with pytest.raises(OverlapError, match="partial byte overlap"):
+        _overlap_guard([held_out], train)
+
+
 def test_make_fitted_cell_se_uses_test_row_count() -> None:
     rng = np.random.default_rng(0)
     board_size = 20
