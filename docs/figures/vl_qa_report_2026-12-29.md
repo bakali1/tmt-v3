@@ -49,3 +49,14 @@
     - `0x09` (`\t`): `0x17` (`0.999963`), `0xf2` (`0.999962`), `0xc0` (`0.999961`), `0x1e` (`0.999961`), `0xc1` (`0.999960`).
     - `0x0d` (`\r`): `0x1d` (`0.999964`), `0x17` (`0.999963`), `0x1f` (`0.999962`), `0x7b` (`0.999961`), `0x14` (`0.999960`).
   - Note: PDF recompile (`S5-04b`) intentionally held until S1 (`pr44_47_cpu_parity_2026-12-29.json`), S3, and S4 (`verified_papers.json`) push.
+
+## S5-04b Flagship Integrated Figure & Preprint PDF QA (`bb3f077`)
+
+- **Flagship commits:** `9eb763a` (dual-panel `fig5_pr44_47_runtime.png` + 8-page integrated PDF + 103/103 verifier + 15 citations across all 4 APIs), `bb3f077` (fixed Table 1 `\\bottomrule` → newline + `\bottomrule` line break).
+- **`fig5_pr44_47_runtime.png` (`3822 × 1512 px`, `190,159 bytes`):** **`PASS`** — crisp dual panels (T4 runtime breakdown + Mac M4 `#44–#47` CPU speedups on log scale: `1.3807×` combined eval, `87.3221×` `t0_cache`, `3.9620×` `ce_ngram_cache`, `0.9923×` `eval_token_reuse`, `max_abs_bpb_delta = 0.0`).
+- **Preprint PDF (`tmt3_phase35_5_report.pdf`, 8 pages, `1,957,518 bytes`):**
+  - Round 1 (`9eb763a`): Pages 1 and 3–8 **`PASS`**; Page 2 Table 1 showed literal `bottomrule` due to `\\bottomrule` (2 backslashes).
+  - Round 2 (`bb3f077`): **`PASS` across all 8 pages** (Table 1 bottom rule renders crisply, `assert "bottomrule" not in txt` passed, `tectonic 0.17.0` exit 0 with 0 warnings/errors, `verify_report_numbers.py`: **103/103 PASS**).
+- **Verified citations (15 HTTP-200 records from `origin/wip/swarm-s4-research:docs/research/verified_papers.json` @ `6d0b061c`):** `arXiv: 4`, `ACL Anthology: 4`, `OpenAlex: 3`, `Semantic Scholar: 4`.
+- **Native secret scan (`archlinux`):** `bash tools/check_secrets.sh` exit 0.
+- **Note on OpenCode VL:** Earlier runs confirmed `opencode/nemotron-3.5-super-vl-free` lacked image input on `archlinux` and hit free-tier limits on `mac_m4`; all final pixel inspections were performed via native multimodal `read_file`.
