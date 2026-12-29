@@ -159,6 +159,96 @@ def availability_card(ax, title, searched, detail):
     ax.text(.06, .04, "No numerical values rendered because no matching tensor or measurement was found.", fontsize=9)
 
 
+def byte_label(i):
+    ch = chr(i)
+    shown = ch if 0x20 <= i <= 0x7e else (repr(ch)[1:-1] if i < 0x80 else f"\\x{i:02x}")
+    return f"0x{i:02x} '{shown}'"
+
+
+def e49_byte_summary(anchor_path):
+    """Read only the 256x640 embedding array from the verified HF archive."""
+    archive = np.load(anchor_path, allow_pickle=False)
+    key = "param/frontend.embedding.weight"
+    if key not in archive.files:
+        candidates = [k for k in archive.files if ("embed" in k.lower() or "embedding" in k.lower())
+                      and tuple(archive[k].shape) == (256, 640)]
+        if len(candidates) != 1:
+            raise RuntimeError(f"expected one (256, 640) embedding array; found {candidates}")
+        key = candidates[0]
+    weights = np.asarray(archive[key], dtype=np.float64)
+    if weights.shape != (256, 640):
+        raise RuntimeError(f"embedding shape is {weights.shape}, expected (256, 640)")
+    weights /= np.linalg.norm(weights, axis=1, keepdims=True)
+    cosine = weights @ weights.T
+    anchors = [0x7b, 0x09, 0x0d]
+    neighbors = {}
+    for byte in anchors:
+        order = np.argsort(-cosine[byte], kind="stable")
+        neighbors[byte] = [int(x) for x in order if x != byte][:8]
+    selected = anchors + sorted({x for b in anchors for x in neighbors[b][:5]} - set(anchors))
+    tri = np.triu_indices(256, 1)
+    offdiag = cosine[tri]
+    pairs = {f"0x{a:02x}-0x{b:02x}": float(cosine[a, b])
+             for a, b in ((0x7b, 0x09), (0x7b, 0x0d), (0x09, 0x0d))}
+    stats = {"mean": float(np.mean(offdiag)), "p50": float(np.quantile(offdiag, .5)),
+             "p95": float(np.quantile(offdiag, .95)), "max": float(np.max(offdiag))}
+    top5 = {f"0x{b:02x}": [{"byte": f"0x{x:02x}", "label": byte_label(x),
+                             "cosine": float(cosine[b, x])} for x in neighbors[b][:5]]
+            for b in anchors}
+    return cosine, selected, neighbors, pairs, stats, top5, key
+
+
+def make_fig3_e49(anchor_path, out):
+    cosine, selected, neighbors, pairs, stats, top5, key = e49_byte_summary(anchor_path)
+    mat = cosine[np.ix_(selected, selected)]
+    # A zoomed scale keeps this highly clustered embedding readable while the
+    # explicit subtitle and colorbar make the chosen range clear.
+    low = float(np.floor((np.min(mat) - .00002) * 10000) / 10000)
+    labels = [byte_label(i) for i in selected]
+    fig = plt.figure(figsize=(15.2, 9.4))
+    gs = fig.add_gridspec(1, 2, width_ratios=[1.35, 1], wspace=.38)
+    ax = fig.add_subplot(gs[0, 0])
+    im = ax.imshow(mat, vmin=low, vmax=1, cmap="viridis", aspect="equal")
+    ax.set_xticks(range(len(selected)), labels, rotation=55, ha="right", fontsize=7)
+    ax.set_yticks(range(len(selected)), labels, fontsize=7)
+    ax.set_title(f"A  Cosine similarity (zoomed color scale: {low:.4f}–1.0000)",
+                 loc="left", weight="bold", pad=12)
+    anchors = {0x7b, 0x09, 0x0d}
+    for i, b in enumerate(selected):
+        ax.get_xticklabels()[i].set_fontweight("bold" if b in anchors else "normal")
+        ax.get_yticklabels()[i].set_fontweight("bold" if b in anchors else "normal")
+        for j in range(len(selected)):
+            value = mat[i, j]
+            ax.text(j, i, f"{value:.6f}", ha="center", va="center", fontsize=5.2,
+                    color="white" if value > (low + 1) / 2 else "#18212b",
+                    weight="bold" if selected[i] in anchors and selected[j] in anchors else "normal")
+    cb = fig.colorbar(im, ax=ax, fraction=.046, pad=.04, format="%.5f")
+    cb.set_label("Cosine similarity")
+    bx = fig.add_subplot(gs[0, 1])
+    bar_colors = ["#0072B2", "#E69F00", "#009E73"]
+    rows = []
+    for b in (0x7b, 0x09, 0x0d):
+        for n in neighbors[b]: rows.append((b, n, cosine[b, n]))
+    for yi, (b, n, value) in enumerate(rows):
+        bx.barh(yi, value, color=bar_colors[(0x7b, 0x09, 0x0d).index(b)], height=.72)
+        bx.text(value + .000025, yi, f"{value:.6f}", va="center", fontsize=7)
+    bx.set_yticks(range(len(rows)), [f"{byte_label(b)} → {byte_label(n)}" for b, n, _ in rows], fontsize=7)
+    bx.invert_yaxis(); bx.set_xlim(max(0, low - .0001), 1.00012)
+    bx.set_xlabel("Cosine similarity")
+    bx.ticklabel_format(axis="x", style="plain", useOffset=False)
+    bx.set_title("B  Top 8 neighbors for each anchor byte", loc="left", weight="bold", pad=12)
+    bx.grid(axis="x", alpha=.2)
+    fig.suptitle("E49 byte embedding clique", y=.985, fontsize=16, weight="bold")
+    fig.text(.5, .948, "bakali1/tmt3-check-points · phase3-window-final-step061035 (sha256: 3003b015…) · "
+             f"{key} · shape (256, 640)", ha="center", fontsize=9)
+    fig.text(.5, .012, "Global off-diagonal cosine: " + ", ".join(f"{k}={v:.6f}" for k, v in stats.items()),
+             ha="center", fontsize=8)
+    fig.subplots_adjust(left=.16, right=.97, top=.89, bottom=.19)
+    save(fig, out / "fig3_e49_byte_clique.png")
+    return {"tensor_key": key, "tensor_shape": [256, 640], "pairwise_cosines": pairs,
+            "top5_neighbors": top5, "global_off_diagonal_cosine": stats}
+
+
 def dw_slot_vectors(data_dir):
     vectors, sources = {}, []
     for label, (rel, json_rel) in ADAPTERS.items():
@@ -263,8 +353,34 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", type=Path, default=Path("/tmp/tmt3_swarm_wt/s5-data"))
     parser.add_argument("--output-dir", type=Path, default=Path("docs/figures"))
+    parser.add_argument("--anchor-path", type=Path, help="Verified checkpoint archive for the E49 figure")
+    parser.add_argument("--e49-only", action="store_true", help="Render Figure 3 and update only its manifest records")
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    if args.e49_only:
+        if not args.anchor_path:
+            parser.error("--e49-only requires --anchor-path")
+        summary = make_fig3_e49(args.anchor_path, args.output_dir)
+        manifest_path = args.output_dir / "figure_manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        source = {"path": str(args.anchor_path.resolve()), "hf_repo": "bakali1/tmt3-check-points",
+                  "hf_path": "blobs/3003b015c73cc62e341d6933c1570c504f31b6ffa05cf34b19a9f2675e09dd7f",
+                  "sha256": sha(args.anchor_path), "size_bytes": args.anchor_path.stat().st_size, **summary}
+        manifest["sources"] = [s for s in manifest.get("sources", [])
+                                if s.get("hf_path") != source["hf_path"]] + [source]
+        from PIL import Image
+        image_path = args.output_dir / "fig3_e49_byte_clique.png"
+        with Image.open(image_path) as im: dims = list(im.size)
+        figure = {"path": str(image_path), "dimensions_px": dims, "size_bytes": image_path.stat().st_size,
+                  "sha256": sha(image_path), "status": "VERIFIED_FULL"}
+        manifest["figures"] = [figure if f.get("path", "").endswith("fig3_e49_byte_clique.png") else f
+                                for f in manifest["figures"]]
+        manifest["availability_notes"].pop("fig3_e49_byte_clique.png", None)
+        manifest["e49_byte_embedding"] = {k: summary[k] for k in
+                                          ("pairwise_cosines", "top5_neighbors", "global_off_diagonal_cosine")}
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+        print(json.dumps({"source": source, "figure": figure}, indent=2))
+        return
     style()
     records, sources = load_runs(args.data_dir)
     ad_sources = make_figures(records, args.data_dir, args.output_dir)

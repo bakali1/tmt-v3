@@ -103,6 +103,112 @@
       "hf_repo": null,
       "hf_path": null,
       "sha256": "0cc0ad77f9637aeceb11955dff04c023d526e9e6fa6d4fc7fd21edd51584d523"
+    },
+    {
+      "path": "/private/tmp/tmt3_swarm_wt/s5-data/anchor/blobs/3003b015c73cc62e341d6933c1570c504f31b6ffa05cf34b19a9f2675e09dd7f",
+      "hf_repo": "bakali1/tmt3-check-points",
+      "hf_path": "blobs/3003b015c73cc62e341d6933c1570c504f31b6ffa05cf34b19a9f2675e09dd7f",
+      "sha256": "3003b015c73cc62e341d6933c1570c504f31b6ffa05cf34b19a9f2675e09dd7f",
+      "size_bytes": 595332396,
+      "tensor_key": "param/frontend.embedding.weight",
+      "tensor_shape": [
+        256,
+        640
+      ],
+      "pairwise_cosines": {
+        "0x7b-0x09": 0.999951245344424,
+        "0x7b-0x0d": 0.9999612545217184,
+        "0x09-0x0d": 0.999956554959168
+      },
+      "top5_neighbors": {
+        "0x7b": [
+          {
+            "byte": "0x0d",
+            "label": "0x0d '\\r'",
+            "cosine": 0.9999612545217184
+          },
+          {
+            "byte": "0x06",
+            "label": "0x06 '\\x06'",
+            "cosine": 0.9999608052424755
+          },
+          {
+            "byte": "0x1c",
+            "label": "0x1c '\\x1c'",
+            "cosine": 0.9999601171329717
+          },
+          {
+            "byte": "0x1f",
+            "label": "0x1f '\\x1f'",
+            "cosine": 0.9999588287428134
+          },
+          {
+            "byte": "0x01",
+            "label": "0x01 '\\x01'",
+            "cosine": 0.9999583359411072
+          }
+        ],
+        "0x09": [
+          {
+            "byte": "0x17",
+            "label": "0x17 '\\x17'",
+            "cosine": 0.9999626409015689
+          },
+          {
+            "byte": "0xf2",
+            "label": "0xf2 '\\xf2'",
+            "cosine": 0.9999624031675887
+          },
+          {
+            "byte": "0xc0",
+            "label": "0xc0 '\\xc0'",
+            "cosine": 0.9999613345234011
+          },
+          {
+            "byte": "0x1e",
+            "label": "0x1e '\\x1e'",
+            "cosine": 0.9999608295873769
+          },
+          {
+            "byte": "0xc1",
+            "label": "0xc1 '\\xc1'",
+            "cosine": 0.999960136432541
+          }
+        ],
+        "0x0d": [
+          {
+            "byte": "0x1d",
+            "label": "0x1d '\\x1d'",
+            "cosine": 0.9999635422409812
+          },
+          {
+            "byte": "0x17",
+            "label": "0x17 '\\x17'",
+            "cosine": 0.9999627594426295
+          },
+          {
+            "byte": "0x1f",
+            "label": "0x1f '\\x1f'",
+            "cosine": 0.9999615451184682
+          },
+          {
+            "byte": "0x7b",
+            "label": "0x7b '{'",
+            "cosine": 0.9999612545217184
+          },
+          {
+            "byte": "0x14",
+            "label": "0x14 '\\x14'",
+            "cosine": 0.9999596345722249
+          }
+        ]
+      },
+      "global_off_diagonal_cosine": {
+        "mean": 0.29221425737210815,
+        "p50": 0.28371408934914777,
+        "p95": 0.8977559910468366,
+        "max": 0.9999661748363432
+      }
     }
   ],
   "figures": [
@@ -129,12 +235,12 @@
     {
       "path": "docs/figures/fig3_e49_byte_clique.png",
       "dimensions_px": [
-        2244,
-        1324
+        3196,
+        2287
       ],
-      "size_bytes": 84751,
-      "sha256": "e263691c36cb79d5b7101a97738e3e5b6962a3d24d83d9bd64dcca269447b744",
-      "status": "UNAVAILABLE_EXPLICIT"
+      "size_bytes": 542733,
+      "sha256": "fdc1f07c52bf498def1ef2808cc0c98c191f5c0ffb0844197b5828de7403fb60",
+      "status": "VERIFIED_FULL"
     },
     {
       "path": "docs/figures/fig4_lora_dw_cosine.png",
@@ -159,7 +265,6 @@
   ],
   "availability_notes": {
     "fig2_routing_accuracy.png": "HF files expose final unpinned_per_query slot counts; prefix_len 64\u21921024 per-prefix matrices were absent.",
-    "fig3_e49_byte_clique.png": "No matching E49 or byte embedding tensor/JSON path found in inspected repo file inventory.",
     "fig4_lora_dw_cosine.png": "Cosines are materialized from adapter LoRA factors; only matching slots/shapes are compared.",
     "fig5_runtime_and_opt_speedup.png": "CPU #44\u2013#47 benchmark JSONs were absent on inspected S1 branch; no unverified deltas plotted. Legacy ADR/P5 runs omit eval_elapsed_s, shown as unallocated residual."
   },
@@ -172,5 +277,101 @@
     ],
     "matching_paths": [],
     "meaning": "Full HF repo file inventory was searched case-insensitively; no E49/embedding candidate paths matched these terms."
+  },
+  "e49_byte_embedding": {
+    "pairwise_cosines": {
+      "0x7b-0x09": 0.999951245344424,
+      "0x7b-0x0d": 0.9999612545217184,
+      "0x09-0x0d": 0.999956554959168
+    },
+    "top5_neighbors": {
+      "0x7b": [
+        {
+          "byte": "0x0d",
+          "label": "0x0d '\\r'",
+          "cosine": 0.9999612545217184
+        },
+        {
+          "byte": "0x06",
+          "label": "0x06 '\\x06'",
+          "cosine": 0.9999608052424755
+        },
+        {
+          "byte": "0x1c",
+          "label": "0x1c '\\x1c'",
+          "cosine": 0.9999601171329717
+        },
+        {
+          "byte": "0x1f",
+          "label": "0x1f '\\x1f'",
+          "cosine": 0.9999588287428134
+        },
+        {
+          "byte": "0x01",
+          "label": "0x01 '\\x01'",
+          "cosine": 0.9999583359411072
+        }
+      ],
+      "0x09": [
+        {
+          "byte": "0x17",
+          "label": "0x17 '\\x17'",
+          "cosine": 0.9999626409015689
+        },
+        {
+          "byte": "0xf2",
+          "label": "0xf2 '\\xf2'",
+          "cosine": 0.9999624031675887
+        },
+        {
+          "byte": "0xc0",
+          "label": "0xc0 '\\xc0'",
+          "cosine": 0.9999613345234011
+        },
+        {
+          "byte": "0x1e",
+          "label": "0x1e '\\x1e'",
+          "cosine": 0.9999608295873769
+        },
+        {
+          "byte": "0xc1",
+          "label": "0xc1 '\\xc1'",
+          "cosine": 0.999960136432541
+        }
+      ],
+      "0x0d": [
+        {
+          "byte": "0x1d",
+          "label": "0x1d '\\x1d'",
+          "cosine": 0.9999635422409812
+        },
+        {
+          "byte": "0x17",
+          "label": "0x17 '\\x17'",
+          "cosine": 0.9999627594426295
+        },
+        {
+          "byte": "0x1f",
+          "label": "0x1f '\\x1f'",
+          "cosine": 0.9999615451184682
+        },
+        {
+          "byte": "0x7b",
+          "label": "0x7b '{'",
+          "cosine": 0.9999612545217184
+        },
+        {
+          "byte": "0x14",
+          "label": "0x14 '\\x14'",
+          "cosine": 0.9999596345722249
+        }
+      ]
+    },
+    "global_off_diagonal_cosine": {
+      "mean": 0.29221425737210815,
+      "p50": 0.28371408934914777,
+      "p95": 0.8977559910468366,
+      "max": 0.9999661748363432
+    }
   }
 }
