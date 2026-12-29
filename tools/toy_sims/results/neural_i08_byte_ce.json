@@ -1,0 +1,237 @@
+{
+  "schema_version": 1,
+  "simulation": "neural_i08_byte_ce",
+  "method": "Real frozen 2-block causal byte-LM (256-byte vocab, CrossEntropyLoss -> BPB) + K=8 bimodal-entropy LoRA adapters on block-2 down_proj with exact ADR-0027 budget parity (<=15%).",
+  "env": {
+    "python": "3.12.16",
+    "torch": "2.16.0",
+    "device": "cpu",
+    "platform": "macOS-27.0.1-arm64-arm-64bit",
+    "wall_time_s": 11.192
+  },
+  "hyperparams": {
+    "vocab_size": 256,
+    "d_model": 64,
+    "seq_len": 32,
+    "k_tasks": 8,
+    "total_rank_budget": 32,
+    "uniform_rank": 4,
+    "r_min": 1,
+    "r_max": 8,
+    "probe_rank": 12,
+    "probe_steps": 15,
+    "train_steps": 100,
+    "batch_size": 32,
+    "n_eval_batches": 12,
+    "lr": 0.015,
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "adr0027_cap_pct": 15.0
+  },
+  "summary": {
+    "n_seeds": 3,
+    "base_params": 85120,
+    "uniform_lora_params": 6144,
+    "energy_lora_params": 6144,
+    "exact_parity_all_seeds": true,
+    "backbone_max_drift_all_seeds": 0.0,
+    "active_param_pct": {
+      "mean": 7.218,
+      "std": 0.0
+    },
+    "uniform_mean_bpb": {
+      "mean": 4.49919,
+      "std": 0.262064
+    },
+    "energy_mean_bpb": {
+      "mean": 4.747741,
+      "std": 0.297816
+    },
+    "mean_bpb_delta": {
+      "mean": 0.24855,
+      "std": 0.09892
+    },
+    "uniform_worst_bpb": {
+      "mean": 8.278331,
+      "std": 0.425403
+    },
+    "energy_worst_bpb": {
+      "mean": 9.413342,
+      "std": 0.934921
+    },
+    "worst_bpb_delta": {
+      "mean": 1.13501,
+      "std": 0.864979
+    }
+  },
+  "runs": [
+    {
+      "seed": 0,
+      "base_params": 85120,
+      "uniform_lora_params": 6144,
+      "energy_lora_params": 6144,
+      "exact_parity": true,
+      "active_param_pct": 7.218,
+      "backbone_max_drift": 0.0,
+      "uniform_ranks": [
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "energy_ranks": [
+        5,
+        6,
+        1,
+        6,
+        3,
+        3,
+        5,
+        3
+      ],
+      "uniform_mean_bpb": 4.219332,
+      "energy_mean_bpb": 4.536944,
+      "mean_bpb_delta": 0.317612,
+      "uniform_worst_bpb": 8.011995,
+      "energy_worst_bpb": 10.281323,
+      "worst_bpb_delta": 2.269327,
+      "uniform_per_task_bpb": [
+        7.35326,
+        8.011995,
+        6.958678,
+        6.368489,
+        0.936741,
+        0.752758,
+        2.041442,
+        1.331291
+      ],
+      "energy_per_task_bpb": [
+        6.989382,
+        7.75107,
+        10.281323,
+        6.004808,
+        1.149255,
+        0.831289,
+        1.882624,
+        1.405799
+      ]
+    },
+    {
+      "seed": 1,
+      "base_params": 85120,
+      "uniform_lora_params": 6144,
+      "energy_lora_params": 6144,
+      "exact_parity": true,
+      "active_param_pct": 7.218,
+      "backbone_max_drift": 0.0,
+      "uniform_ranks": [
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "energy_ranks": [
+        2,
+        6,
+        3,
+        4,
+        4,
+        4,
+        5,
+        4
+      ],
+      "uniform_mean_bpb": 4.428701,
+      "energy_mean_bpb": 4.537362,
+      "mean_bpb_delta": 0.10866,
+      "uniform_worst_bpb": 7.944327,
+      "energy_worst_bpb": 8.115597,
+      "worst_bpb_delta": 0.171271,
+      "uniform_per_task_bpb": [
+        7.290617,
+        7.944327,
+        7.464688,
+        7.245218,
+        1.453524,
+        1.095669,
+        1.66562,
+        1.269948
+      ],
+      "energy_per_task_bpb": [
+        8.115597,
+        7.652666,
+        7.866539,
+        7.245218,
+        1.453524,
+        1.095669,
+        1.599733,
+        1.269948
+      ]
+    },
+    {
+      "seed": 2,
+      "base_params": 85120,
+      "uniform_lora_params": 6144,
+      "energy_lora_params": 6144,
+      "exact_parity": true,
+      "active_param_pct": 7.218,
+      "backbone_max_drift": 0.0,
+      "uniform_ranks": [
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "energy_ranks": [
+        3,
+        4,
+        8,
+        5,
+        3,
+        2,
+        3,
+        4
+      ],
+      "uniform_mean_bpb": 4.849538,
+      "energy_mean_bpb": 5.168916,
+      "mean_bpb_delta": 0.319378,
+      "uniform_worst_bpb": 8.878672,
+      "energy_worst_bpb": 9.843106,
+      "worst_bpb_delta": 0.964433,
+      "uniform_per_task_bpb": [
+        8.878672,
+        7.524813,
+        8.551428,
+        7.980639,
+        1.954479,
+        1.169148,
+        1.378536,
+        1.358593
+      ],
+      "energy_per_task_bpb": [
+        9.843106,
+        7.524813,
+        8.186636,
+        7.942654,
+        2.090255,
+        2.41676,
+        1.988511,
+        1.358593
+      ]
+    }
+  ]
+}
