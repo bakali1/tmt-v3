@@ -240,8 +240,9 @@ def make_figures(records, data_dir, out):
     left += np.array(eval_s); ax.barh(y, residual, left=left, color="#999999", label="unallocated elapsed / overhead")
     for i, t in enumerate(totals): ax.text(t + 22, i, f"{t:.0f} s total", va="center", fontsize=9)
     ax.set_yticks(y, names); ax.set_xlabel("Elapsed seconds"); ax.set_title("Measured runtime breakdown\nCL frozen/Reserve older schema lacks eval_elapsed_s; residual is unallocated")
-    ax.grid(axis="x", alpha=.2); ax.legend(frameon=False, loc="lower right")
-    ax.invert_yaxis(); fig.tight_layout()
+    ax.grid(axis="x", alpha=.2)
+    fig.legend(*ax.get_legend_handles_labels(), frameon=False, loc="lower center", bbox_to_anchor=(.5, .01), ncol=3)
+    ax.invert_yaxis(); fig.tight_layout(rect=[0, .07, 1, 1])
     save(fig, out / "fig5_runtime_and_opt_speedup.png")
 
     return ad_sources

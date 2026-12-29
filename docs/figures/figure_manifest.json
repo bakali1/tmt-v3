@@ -150,10 +150,10 @@
       "path": "docs/figures/fig5_runtime_and_opt_speedup.png",
       "dimensions_px": [
         2595,
-        1410
+        1419
       ],
-      "size_bytes": 110047,
-      "sha256": "fbb950ff99a0eef545be39672b55c66cf5539cde670e0bce14acd70c8bb08a89",
+      "size_bytes": 106567,
+      "sha256": "1e864dba3d710db6aecb6030933e12b6c52bb5c92b53804e8e4ac65431425ebe",
       "status": "VERIFIED_PARTIAL"
     }
   ],
