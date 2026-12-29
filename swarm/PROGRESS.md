@@ -18,7 +18,7 @@
 | Host | Env ID | Providers | Role | Caps | Turn-0 Status |
 |---|---|---|---|---|---|
 | `archlinux` | `a38b0acb-79d0-4690-9ed4-6ee1ee68d1d9` | `antigravity`, `opencode` | Depth-1 S1–S6, git/PR, hygiene, VL QA, light overflow | `4` Depth-2 (`1` heavy) | `7.0Gi` avail RAM, `37G` `/` free, `7.5G` `/tmp` free |
-| `Mac M4` | `adcf1444-8892-4f85-a786-7790bedf432a` | `opencode`, `codex` (`gpt-6-luna` ONLY, cap `<=3`; `agy` disabled) | Primary heavy CPU/pytest/bench/fuzz/mutant/plots/LaTeX/HF-RO | `8` Depth-2 (`3` heavy, `<=16G` RSS) | preflight running |
+| `Mac M4` | `adcf1444-8892-4f85-a786-7790bedf432a` | `opencode`, `codex` (`gpt-6-luna` ONLY, cap `<=3`; `agy` disabled) | Primary heavy CPU/pytest/bench/fuzz/mutant/plots/LaTeX/HF-RO | `8` Depth-2 (`3` heavy, `<=16G` RSS) | **`BOOTSTRAP_OK`**: 10 cores, 24 GB RAM, `362Gi` free, `caffeinate` PID `37870`, `/tmp/tmt3_swarm_wt/.venv/bin/python` (Py 3.12.16, `torch`+MPS, `mlx 0.33.0`, `pytest`/`hypothesis`/`matplotlib`/`pymupdf`/`reportlab`), `/tmp/tmt3_swarm_wt/bin/tectonic` `0.17.0`, HF RO `bakali1/p4b-verify-scratch` (`repo_type="model"`, 154 files), `test_smoke.py` `7 passed` |
 | `agroaudit` | `9c10c78c-037e-44b4-b754-9d4facdf97ee` | `antigravity`, `opencode` | Low-RSS API fetch, `gh` dedup, read-only scans | `3` Depth-2 (`2` if `<1Gi` or PSI `>0.5`) | `1.6Gi` avail (`1.9Gi` swap), PSI `avg10=0.12`, `7.0G` disk free, `p5-o1-driver` inactive, `main==90d1e1b9`, arXiv/OpenAlex HTTP 200 |
 | `rima` | `b4d8eed4-9b42-497f-94d5-d5512eb65650` | offline | MX150 `sm_61` CUDA queue in `swarm/PENDING_RIMA.md` | offline | `rima: offline` (`No route to host`) |
 
@@ -26,4 +26,5 @@
 
 | UTC | Elapsed | Done | Active (mac/arch/agro) | Helium Low | 429 / Timeouts | `NEEDS_HUMAN` | `Mac M4` RAM/Swap/Disk | `archlinux` RAM/Disk | `agroaudit` RAM/PSI/Disk | `rima` | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| `16:25Z` (T0) | `0m` | 0 | 0 / 0 / 0 | 0/6 | 0 / 0 | 0 | pending | `7.0Gi` / `37G` | `1.6Gi` / `0.12` / `7.0G` | offline | Hub bootstrapped on `wip/swarm-hub-dec29`; `colab`: `206.09 CU`, `0` active; `Mac M4` `gpt-6-luna` override enabled (`<=3`). |
+| `16:28Z` (T0+3m) | `3m` | 0 | 1(boot) / 0 / 0 (D1: S1,S2,S4,S6) | 0/6 | 0 / 0 | 0 | `~10.1Gi` avail / `364G` | `7.0Gi` / `37G` | `1.6Gi` / `0.12` / `7.0G` | offline | Hub pushed `ed1664a`; Wave 1 D1 launched; `Mac M4` bootstrapping `/tmp/tmt3_swarm_wt/.venv` via `gpt-6-luna`. |
+| `16:32Z` (T0+7m) | `7m` | 0 | 0 / 0 / 0 (D1: S1–S6) | 0/6 | 0 / 0 | 0 | `24GB` (`362Gi` free) | `7.0Gi` / `37G` | `1.6Gi` / `0.12` / `7.0G` | offline | `Mac M4` `BOOTSTRAP_OK` (`Py 3.12.16`, `torch`+MPS, `mlx 0.33.0`, `tectonic 0.17.0`, HF RO `154` files); Wave 2 (`S3, S5`) launched. |
