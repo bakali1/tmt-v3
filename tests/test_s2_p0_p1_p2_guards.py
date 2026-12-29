@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from tmt3.config import ConfigError, _as_number
-from tmt3.eval.cl_ruler import Thresholds, no_regression_verdict
+from tmt3.eval.cl_ruler import CLThresholds, no_regression_verdict
 from tmt3.train.tracer import PackedContext, fit_context_to_window
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -46,7 +46,7 @@ def test_no_regression_verdict_nonfinite_se_is_unmeasured(bad: float) -> None:
 
 @pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
 def test_no_regression_verdict_nonfinite_threshold_is_unmeasured(bad: float) -> None:
-    t = Thresholds(max_delta_nats_per_byte=bad)
+    t = CLThresholds(max_delta_nats_per_byte=bad)
     res = no_regression_verdict(0.0, pilot_se=0.01, thresholds=t)
     assert res["status"] == "UNMEASURED"
     assert res["flagged"] is False
@@ -72,7 +72,7 @@ def test_config_as_number_accepts_finite() -> None:
 # ---------------------------------------------------------------------------
 def test_fit_context_to_window_reserves_tail_separator() -> None:
     store = _make_store({0: "abc"})
-    packed = PackedContext(slots=[0])
+    packed = PackedContext(text="abc", slots=[0])
     # Budget 4, tail "q" (1 B) -> room = 3 B.
     # Slot "abc" (3 B) + "\n" before tail (1 B) = 4 B > 3 B, so it must be dropped.
     context, kept, dropped = fit_context_to_window(store, packed, tail="q", max_len=4)
@@ -84,7 +84,7 @@ def test_fit_context_to_window_reserves_tail_separator() -> None:
 
 def test_fit_context_to_window_keeps_when_separator_fits() -> None:
     store = _make_store({0: "abc"})
-    packed = PackedContext(slots=[0])
+    packed = PackedContext(text="abc", slots=[0])
     context, kept, dropped = fit_context_to_window(store, packed, tail="q", max_len=5)
     assert context == "abc\nq"
     assert len(context.encode("utf-8")) == 5
