@@ -41,7 +41,7 @@ def _force_fake_cuda_fp32_triton(monkeypatch):
     """Simulate a CUDA FP32 + Triton-available environment on CPU tensors."""
     monkeypatch.setattr(_triton_tmt0, "triton_available", lambda: True)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
-    monkeypatch.setattr(torch, "is_autocast_enabled", lambda: False)
+    monkeypatch.setattr(torch, "is_autocast_enabled", lambda *args: False)
 
 
 @requires_torch
