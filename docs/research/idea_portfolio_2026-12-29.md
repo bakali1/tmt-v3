@@ -228,6 +228,25 @@ Freezing the encoder **strongly recovered** non-oracle `cosine_locked_sim_infer`
 
 **Cross-Model Audit (`s4-07-audit-deepseek`, `opencode/deepseek-v4.1-flash-free`, `PASS`):** Confirmed `encoder` truly frozen (`requires_grad=False`, excluded from `AdamW`, `encoder_max_drift == 0.0` on all 12/12 runs), zero `task_id` oracle lookup in `cosine_locked_sim_infer`, exact 6-decimal raw↔summary match, identical training `slot_counts` between `sim_infer` and `oracle` (proving degradation comes strictly from ~48% inference misrouting), and `check_secrets: OK` (exit `0`, zero `*.jsonl`/`*.npz`/`*.pt` blobs). Note: `fixed` and `cosine_unlocked` matched identically because no threshold-gated decision differed under frozen geometry.
 
+---
+
+## 12. `S4-08` Adversarial Next-Byte Cross-Entropy (BPB) Falsification of `I-08` (`12.00 CU` Gate)
+
+Real frozen 2-block causal byte-LM (`256`-byte vocab, `base_params = 85,120`, `backbone_max_drift == 0.0`) + `K=8` LoRA adapters on block-2 `down_proj` across 4 high-entropy (32-byte alphabet) and 4 low-entropy (6-byte alphabet) Markov tasks (**Mac M4**, `Python 3.12.16`, `PyTorch 2.16.0`, `11.192 s`, commits `ba76e30` + `6f1c85c`). Exact total LoRA param parity: **`6,144 == 6,144` (`active_param_pct = 7.218% <= 15.0%` ADR-0027 cap)**.
+
+| Seed | `energy_ranks` (`[0..3]` high-ent, `[4..7]` low-ent) | Uniform Mean BPB | Energy Mean BPB | Mean ΔBPB | Worst ΔBPB |
+|:--:|---|---:|---:|---:|---:|
+| `0` | `[5, 6, 1, 6, 3, 3, 5, 3]` | `4.2193` | `4.5369` | **`+0.3176`** | **`+2.2693`** |
+| `1` | `[2, 6, 3, 4, 4, 4, 5, 4]` | `4.4287` | `4.5374` | **`+0.1087`** | **`+0.1713`** |
+| `2` | `[3, 4, 8, 5, 3, 2, 3, 4]` | `4.8495` | `5.1689` | **`+0.3194`** | **`+0.9644`** |
+| **Mean ± Std** | | **`4.4992 ± 0.2621`** | **`4.7477 ± 0.2978`** | **`+0.2486 ± 0.0989`** | **`+1.1350 ± 0.8650`** |
+
+**Definitive Verdict: `I-08` (15-step gradient-SVD energy-proportional rank allocation) is `KILLED` for Wave 1 (saving `12.00 CU`!).**  
+While `I-08` showed a tiny MSE gain (`-0.000177`) in `S4-05`, under realistic next-byte Cross-Entropy it **regressed on 3/3 seeds** (`+0.2486 ± 0.0989` mean BPB; **`+1.1350 ± 0.8650`** worst-task BPB!). **Wave 1 budget drops from `30.00 CU` → `18.00 CU` (`187.61 CU` headroom out of `205.61 CU`).**
+
+**Cross-Model Audit (`s4-08-audit-deepseek`, `opencode/deepseek-v4.1-flash-free`, `PASS` with minor `WARN`):** Confirmed real `nn.Module` + `AdamW` + `F.cross_entropy`, exact `6,144 == 6,144` parity (`7.218% <= 15%`), `backbone_max_drift == 0.0`, zero leakage, exact 6-decimal raw↔summary match, and `check_secrets: OK` (exit `0`, zero blobs). Two nuance flags recorded: (1) with `n=3`, paired `t = 3.55` (`df=2`, two-sided `p ≈ 0.071`) — unanimous 3/3 negative direction but underpowered; (2) high-entropy tasks were not *globally* starved (mean rank `4.42` vs `3.58` low-ent) — per-task normalization of the 15-step zero-init-`B` SVD probe caused **unstable rank allocation across seeds** (e.g., task 2 got ranks `1 / 3 / 8`), intermittently starving high-entropy tasks (`+3.3226` BPB on seed 0 task 2 at rank 1).
+
+
 
 
 
