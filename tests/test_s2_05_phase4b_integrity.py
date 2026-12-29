@@ -60,6 +60,29 @@ def test_validate_eval_package_mismatch_core_hash_raises():
         p4b.validate_eval_package(pkg, cfg, expected_core_version_hash="cafebabe")
 
 
+@pytest.mark.parametrize("bad_tag", [None, "", "   "])
+def test_validate_eval_package_rejects_missing_or_empty_tag(bad_tag):
+    cfg = p4b.Phase4bConfig(arm="B0", seed=13)
+    pkg = SimpleNamespace(tag=bad_tag, core_version_hash="abc123", source_path="x.npz")
+    with pytest.raises(ValueError, match="has no tag"):
+        p4b.validate_eval_package(pkg, cfg, path="x.npz")
+
+
+@pytest.mark.parametrize("bad_core", [None, "", "   "])
+def test_validate_eval_package_rejects_missing_core_hash_when_expected(bad_core):
+    cfg = p4b.Phase4bConfig(arm="B0", seed=13)
+    expected_tag = moe_upload.expected_phase4b_tag("B0", 13)
+    pkg = SimpleNamespace(tag=expected_tag, core_version_hash=bad_core, source_path="x.npz")
+    with pytest.raises(ValueError, match="missing core_version_hash"):
+        p4b.validate_eval_package(pkg, cfg, expected_core_version_hash="cafebabe")
+
+
+def test_eval_only_caller_passes_expected_core_version_hash():
+    text = (REPO_ROOT / "tools" / "run_phase4b_moe.py").read_text(encoding="utf-8")
+    assert "expected_core_version_hash=expected_core_version_hash" in text
+    assert "moe_experts.compute_core_version_hash(model)" in text
+
+
 # ---------------------------------------------------------------------------
 # #54: custom --base-checkpoint resolution fails loud when unpinned non-file
 # ---------------------------------------------------------------------------
@@ -77,13 +100,115 @@ def test_resolve_base_path_unpinned_non_file_raises(tmp_path: Path):
 def test_resolve_base_path_local_file_allowed(tmp_path: Path):
     ckpt = tmp_path / "custom_base.safetensors"
     ckpt.write_bytes(b"fake-checkpoint-bytes")
-    cfg = p4b.Phase4bConfig(
+    cfg_sha = p4b.Phase4bConfig(
+        arm="B0",
+        seed=13,
+        base_checkpoint=str(ckpt),
+        base_checkpoint_sha256="a" * 64,
+        run_dir=str(tmp_path),
+    )
+    assert p4b._resolve_base_path(cfg_sha) == str(ckpt)
+    cfg_opt = p4b.Phase4bConfig(
+        arm="B0",
+        seed=13,
+        base_checkpoint=str(ckpt),
+        allow_unverified_base=True,
+        run_dir=str(tmp_path),
+    )
+    assert p4b._resolve_base_path(cfg_opt) == str(ckpt)
+    cfg_bare = p4b.Phase4bConfig(
         arm="B0",
         seed=13,
         base_checkpoint=str(ckpt),
         run_dir=str(tmp_path),
     )
-    assert p4b._resolve_base_path(cfg) == str(ckpt)
+    with pytest.raises(p4b.Phase4bError, match="requires --base-checkpoint-sha256"):
+        p4b._resolve_base_path(cfg_bare)
+
+
+def test_custom_base_checkpoint_sha_flags_exposed():
+    parser = p4b.build_parser()
+    opts = {opt for action in parser._actions for opt in action.option_strings}
+    assert "--base-checkpoint-sha256" in opts
+    assert "--allow-unverified-base" in opts
+
+
+def test_custom_base_checkpoint_no_self_attestation_in_source():
+    text = (REPO_ROOT / "tools" / "run_phase4b_moe.py").read_text(encoding="utf-8")
+    assert "expected_sha = hub.sha256_file" not in text
+    assert "--base-checkpoint-sha256" in text
+    assert "--allow-unverified-base" in text
+
+
+def test_build_model_custom_file_requires_sha_or_opt_in(tmp_path: Path, monkeypatch):
+    ckpt = tmp_path / "custom_base.safetensors"
+    ckpt.write_bytes(b"fake-checkpoint-bytes")
+    monkeypatch.setattr(p4b.pretrain, "torch", SimpleNamespace())
+    monkeypatch.setattr(p4b.cl_train, "build_model", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(p4b.cl_train, "load_base_weights", lambda *a, **kw: {
+        "path": str(ckpt), "sha256": "0" * 64, "param_count": 1, "base_optimizer_entries_ignored": 0,
+    })
+    for tiny in (False, True):
+        cfg = p4b.Phase4bConfig(
+            arm="B0",
+            seed=13,
+            base_checkpoint=str(ckpt),
+            tiny_model=tiny,
+            run_dir=str(tmp_path),
+        )
+        with pytest.raises(p4b.Phase4bError, match="requires --base-checkpoint-sha256"):
+            p4b.build_model(cfg, device="cpu", base_path=str(ckpt))
+
+
+def test_build_model_custom_file_accepts_explicit_sha_and_opt_in(tmp_path: Path, monkeypatch):
+    ckpt = tmp_path / "custom_base.safetensors"
+    ckpt.write_bytes(b"fake-checkpoint-bytes")
+    calls = []
+    fake_model = SimpleNamespace(
+        to=lambda *a, **kw: None,
+        train=lambda *a, **kw: None,
+        parameters=lambda: [],
+        named_parameters=lambda: [],
+    )
+    fake_router_cfg = SimpleNamespace(warmup_steps=0)
+    fake_stack = SimpleNamespace(
+        router=SimpleNamespace(config=fake_router_cfg, num_parameters=lambda: 0),
+        expert_parameter_count=lambda: 0,
+        active_expert_parameter_count=lambda: 0,
+        num_parameters=lambda: 0,
+    )
+    monkeypatch.setattr(p4b.pretrain, "torch", SimpleNamespace())
+    monkeypatch.setattr(p4b.cl_train, "build_model", lambda *a, **kw: fake_model)
+    monkeypatch.setattr(p4b.moe_arms, "build_arm_stack", lambda *a, **kw: fake_stack)
+
+    def fake_load(model, path, *, expected_sha256=None, verify_sha=True):
+        calls.append((expected_sha256, verify_sha))
+        return {
+            "path": str(path),
+            "base_sha256": expected_sha256 or "unverified",
+            "step": 0,
+            "stream_pos": 0,
+            "param_count": 1,
+            "base_optimizer_entries_ignored": 0,
+        }
+
+    monkeypatch.setattr(p4b.cl_train, "load_base_weights", fake_load)
+    sha = "a" * 64
+    cfg_sha = p4b.Phase4bConfig(
+        arm="B0", seed=13, base_checkpoint=str(ckpt),
+        base_checkpoint_sha256=sha.upper(), run_dir=str(tmp_path),
+    )
+    _, _, info_sha = p4b.build_model(cfg_sha, device="cpu", base_path=str(ckpt))
+    assert calls[-1] == (sha, True)
+    assert info_sha["base"]["sha_verified"] is True
+
+    cfg_opt = p4b.Phase4bConfig(
+        arm="B0", seed=13, base_checkpoint=str(ckpt),
+        allow_unverified_base=True, run_dir=str(tmp_path),
+    )
+    _, _, info_opt = p4b.build_model(cfg_opt, device="cpu", base_path=str(ckpt))
+    assert calls[-1] == (None, False)
+    assert info_opt["base"]["sha_verified"] is False
 
 
 # ---------------------------------------------------------------------------
