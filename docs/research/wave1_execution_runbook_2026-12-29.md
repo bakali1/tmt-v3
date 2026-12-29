@@ -93,3 +93,10 @@ python3 tools/run_phase4b_moe.py --arm B2 --seed 0 --device cuda --top-k 1 --slo
 
 **Order of execution:** Step 0 (`0.00 CU`) → Step 1 (`10.00 CU`) → Step 2 (`8.00 CU`, gated) = **`18.00 CU ≤ 205.61 CU`**.  
 **Artifact rule:** no `*.jsonl`, `*.npz`, or `*.pt` files committed under `docs/research/` or `tools/toy_sims/`; JSON metrics only.
+
+---
+
+## Verified Wave-1 Grounding References (`S4-13`, `168` HTTP-200 Papers)
+
+- **`I-21 + I-16`:** *Understanding and Exploiting Anisotropy in Post-Training* (2026, https://arxiv.org/abs/2609.32792) · *Representation Collapse in Sequential Post-Training of Large Language Models* (2026, https://arxiv.org/abs/2605.30524) · *Variance-Restored Associative Right-Whitening for Continual Low-Rank Adaptation of Large Language Models* (2026, https://arxiv.org/abs/2612.12461)
+- **`I-18`:** *Latent Prototype Routing: Achieving Near-Perfect Load Balancing in Mixture-of-Experts* (2025, https://arxiv.org/abs/2506.21328) · *PMR: MoE Routing with Shared Prototypes and Congestion Pricing* (2026, https://arxiv.org/abs/2611.19413)

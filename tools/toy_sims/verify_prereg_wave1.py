@@ -3,7 +3,7 @@
 
 Pure Python 3 stdlib. Exits 0 only when ALL checks PASS:
   1. CLI flags in prereg commands exist in origin/main (3ff68a86) AST.
-  2. Citation URLs in portfolio/prereg exist in verified_papers.json (144, HTTP 200).
+  2. Citation URLs in portfolio/prereg exist in verified_papers.json (>=168, HTTP 200).
   3. JSON simulation artifacts are finite and satisfy key parity/drift/VRAM assertions.
   4. Wave-1 CU arithmetic in the prereg summary table sums to 18.00 <= 205.61 (187.61 headroom).
   5. No *.jsonl, *.npz, or *.pt files under docs/research/ or tools/toy_sims/.
@@ -108,7 +108,7 @@ def check_cli_flags() -> str:
 def check_citations() -> str:
     papers_doc = json.loads(PAPERS.read_text(encoding="utf-8"))
     papers = papers_doc["papers"]
-    assert len(papers) == 144, f"expected 144 papers, got {len(papers)}"
+    assert len(papers) >= 168, f"expected >=168 papers, got {len(papers)}"
     bad_status = [p.get("url") for p in papers if p.get("http_status") != 200]
     assert not bad_status, f"papers with http_status != 200: {bad_status[:5]}"
     known_urls = {p.get("url", "").rstrip("/") for p in papers}

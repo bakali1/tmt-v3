@@ -344,6 +344,23 @@ To prevent conflating two distinct schedules:
 - **Part A (`I-18`): `PASS`** — all 21 runs filled `4/4` slots via real `proto_assign()`, exact raw↔summary match, zero NaN/Inf, `peak_vram_mib = 206.56 < 512`, zero eval leakage, `L=16..128` collapsed (`0.240–0.274`), `L=512` peaked (`0.628`, `2.305×` speedup; high seed variance noted: `std 0.267/0.276` at `L=512/1024`).
 - **Part B (Original `I-07`): `WARN` (reproducibility fix applied)** — confirmed `reserve_replay_slot=1` genuinely protects slot 1 (`replay_recall=1.0`, `non_replay_collisions=0.0`, `task_mask[rslot]=False`), and caught that committed line 246 mutated frozen `RouterConfig` (`FrozenInstanceError`); patched to `dataclasses.replace(router.config, sim_threshold=float(thr))` without altering `src/`. (Re-run confirmation optional before any future revisit of upward annealing.)
 
+---
+
+## 16. `S4-13` Targeted 2025/2026 Wave-1 Literature Enrichment (`144 → 168` Verified Papers)
+
+Added **24** new live HTTP-200 verified 2025/2026 papers (`I-21 + I-16`: `12`, `I-18`: `12`; `2026`: `21`, `2025`: `3`; `arxiv`: `23`, `openalex`: `1`) via `tools/scout_wave1_enrich.py` into `docs/research/verified_papers.json` and `.ndjson` (**168** total each, `0` duplicates, all `http_status == 200`, `0` `*.jsonl` files). Locked Wave-1 budget (**`18.00 CU` / `205.61 CU`**) and CLI flags are unchanged.
+
+### Highest-Signal New Citations
+
+- **`I-21 + I-16` (Embedding Anisotropy, Collapse & Trust-Region LoRA):**
+  - *Understanding and Exploiting Anisotropy in Post-Training* (2026) — https://arxiv.org/abs/2609.32792 — Directly informs `E49` embedding-cone drift and trust-region anchoring (`I-21`).
+  - *Representation Collapse in Sequential Post-Training of Large Language Models* (2026) — https://arxiv.org/abs/2605.30524 — Characterizes sequential post-training collapse; motivates paired anchored-base + calibrated loss (`I-21 + I-16`).
+  - *Variance-Restored Associative Right-Whitening for Continual Low-Rank Adaptation of Large Language Models* (2026) — https://arxiv.org/abs/2612.12461 — Continual LoRA whitening/trust-region geometry to curb forgetting.
+- **`I-18` (Prototype / Load-Balanced MoE Routing):**
+  - *Latent Prototype Routing: Achieving Near-Perfect Load Balancing in Mixture-of-Experts* (2025) — https://arxiv.org/abs/2506.21328 — Prototype-based MoE routing directly aligned with `I-18` load-ratio and dead-expert gates.
+  - *PMR: MoE Routing with Shared Prototypes and Congestion Pricing* (2026) — https://arxiv.org/abs/2611.19413 — Shared-prototype MoE routing with congestion pricing for balance under shift.
+
+
 
 
 

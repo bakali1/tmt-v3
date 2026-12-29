@@ -1,45 +1,66 @@
 {
   "schema_version": 1,
-  "generated_utc": "2026-12-29T18:09:57Z",
+  "generated_utc": "2026-12-29T23:32:50Z",
   "stats": {
-    "total": 144,
+    "total": 168,
     "target_min": 55,
     "target_max": 75,
-    "prior_reverified": 75,
-    "newly_added": 69,
+    "prior_reverified": 144,
+    "newly_added": 24,
     "by_theme": {
-      "byte_lm": 19,
-      "cl_adapters": 32,
+      "small_scaling": 51,
       "consolidation_memory": 17,
+      "cl_adapters": 41,
+      "routing_ood": 28,
       "efficiency_fusion": 38,
-      "routing_ood": 16,
-      "small_scaling": 51
+      "byte_lm": 23,
+      "wave1_i21_i16": 12,
+      "wave1_i18": 12
     },
-    "http_200_verified": 144,
+    "http_200_verified": 168,
     "by_year": {
-      "2024": 15,
-      "2025": 30,
-      "2026": 99
+      "2026": 120,
+      "2025": 33,
+      "2024": 15
     },
     "api_source_counts": {
-      "aclanthology": 57,
-      "arxiv": 59,
-      "openalex": 16,
-      "semantic_scholar": 12
+      "arxiv": 82,
+      "openalex": 17,
+      "semantic_scholar": 12,
+      "aclanthology": 57
+    },
+    "wave1_enrichment": {
+      "new_papers": 24,
+      "by_line": {
+        "wave1_i21_i16": 12,
+        "wave1_i18": 12
+      },
+      "by_api_source": {
+        "arxiv": 23,
+        "openalex": 1
+      },
+      "by_year": {
+        "2026": 21,
+        "2025": 3
+      }
     }
   },
   "api_attempts": {
     "aclanthology": 15,
-    "arxiv": 54,
-    "openalex": 12,
-    "semantic_scholar": 93
+    "arxiv": 80,
+    "openalex": 14,
+    "semantic_scholar": 93,
+    "url_verify": 24
   },
   "rejection_reasons": {
     "aclanthology_no_results": 6,
-    "duplicate": 179,
+    "duplicate": 193,
     "http_not_200": 9,
     "semantic_scholar_http_429": 82,
-    "overflow": 221
+    "overflow": 221,
+    "irrelevant": 387,
+    "year_out_of_range": 41,
+    "missing_abstract": 3
   },
   "rejected_items": [
     {
@@ -2231,6 +2252,2231 @@
       "title": "Gradient-guided adapter merging for neuroimaging vision-language models",
       "url": "https://www.semanticscholar.org/paper/c578345f615129e21141ea333a656ca40d1e400c",
       "reason": "http_not_200"
+    },
+    {
+      "title": "Orthogonal Preconditioning Axes in Heavy-Tailed Output Spaces: Local Adaptivity Meets Global Spectral Conditioning",
+      "url": "https://arxiv.org/abs/2612.41755",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "IMPRINT: Rethinking Retrieval for Long-Term Conversational Agent Memory",
+      "url": "https://arxiv.org/abs/2612.30095",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Count what repeats, spell what is rare: memories filled by counting mostly recall seen text",
+      "url": "https://arxiv.org/abs/2612.08392",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Manifold Projection and Iterative Autoencoder Refinement for Masked Language Modeling",
+      "url": "https://arxiv.org/abs/2609.30288",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "TIDE: Every Layer Knows the Token Beneath the Context",
+      "url": "https://arxiv.org/abs/2605.06216",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Leviathan: Decoupling Input and Output Representations in Language Models",
+      "url": "https://arxiv.org/abs/2601.22040",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "GREAT: Generalizable Backdoor Attacks in RLHF via Emotion-Aware Trigger Synthesis",
+      "url": "https://arxiv.org/abs/2510.09260",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Probing the Embedding Space of Transformers via Minimal Token Perturbations",
+      "url": "https://arxiv.org/abs/2506.18011",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Mechanistic Insights into Grokking from the Embedding Layer",
+      "url": "https://arxiv.org/abs/2505.15624",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Hierarchical Contextual Manifold Alignment for Structuring Latent Representations in Large Language Models",
+      "url": "https://arxiv.org/abs/2502.03766",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Weighted Sampling for Masked Language Modeling",
+      "url": "https://arxiv.org/abs/2302.14225",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Rare Tokens Degenerate All Tokens: Improving Neural Text Generation via Adaptive Gradient Gating for Rare Token Embeddings",
+      "url": "https://arxiv.org/abs/2109.03127",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Invoice Haystack: Benchmarking Document Retrieval and Visual Question Answering Under Strong Visual Homogeneity",
+      "url": "https://arxiv.org/abs/2606.25343",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Evaluating Large Language Models for Hausa and Fongbe Machine Translation: Benchmarks, Failures, and Metric Reliability",
+      "url": "https://arxiv.org/abs/2606.22269",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Emergent Ordinal Geometry in Transformers Trained on Local Comparisons",
+      "url": "https://arxiv.org/abs/2606.01269",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Early Quantization Shrinks Codebook: A Simple Fix for Diversity-Preserving Tokenization",
+      "url": "https://arxiv.org/abs/2603.17052",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Dispersion Loss Counteracts Embedding Condensation and Improves Generalization in Small Language Models",
+      "url": "https://arxiv.org/abs/2602.00217",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Empowering Large Language Model for Sequential Recommendation via Multimodal Embeddings and Semantic IDs",
+      "url": "https://arxiv.org/abs/2509.02017",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "CTRAP: Embedding Collapse Trap to Safeguard Large Language Models from Harmful Fine-Tuning",
+      "url": "https://arxiv.org/abs/2505.16559",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "LLMInit: A Free Lunch from Large Language Models for Selective Initialization of Recommendation",
+      "url": "https://arxiv.org/abs/2503.01814",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Exploring Embedding Priors in Prompt-Tuning for Improved Interpretability and Control",
+      "url": "https://arxiv.org/abs/2412.18582",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Representation Collapsing Problems in Vector Quantization",
+      "url": "https://arxiv.org/abs/2411.16550",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Zero-LLM Cross-Lingual Graph-Constrained MCP Dispatch: Non-Bijective Statutory Chaining, Split-Conformal Abstention, and the Linear-Readout Expressivity Dichotomy",
+      "url": "https://arxiv.org/abs/2612.29724",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "PRISM: Validation-Free Online Batch Selection for LLM Fine-Tuning via Preconditioned Conic Ghost Matching",
+      "url": "https://arxiv.org/abs/2611.27578",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "On the Geometric Bottlenecks of Cross-Lingual Knowledge Editing",
+      "url": "https://arxiv.org/abs/2611.10646",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Controlling Action-Head Co-Adaptation to VLM Representation Anisotropy",
+      "url": "https://arxiv.org/abs/2611.04006",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "QuantumMatterExplorer: An Autonomous Agent for the Discovery of Quantum Many-Body Phases of Matter",
+      "url": "https://arxiv.org/abs/2610.32001",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "An Analysis of Semantic and Spatio-Temporal Co-evolution for Edge Classification on Dynamic Text-Attributed Graphs",
+      "url": "https://arxiv.org/abs/2610.25906",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Covariance-aware Scoring: A Geometric Correction for Vision-Language Test-Time Adaptation",
+      "url": "https://arxiv.org/abs/2611.00024",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "PersonaManifold: Revealing and Exploiting Curved Geometry in LLM Persona Representations",
+      "url": "https://arxiv.org/abs/2609.34571",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Masking Frequent Tokens Sharpens Direct Preference Optimization",
+      "url": "https://arxiv.org/abs/2609.32445",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Rethinking Pivot Programming Languages in Code Language Models",
+      "url": "https://arxiv.org/abs/2609.22988",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ECOKV: Geometry-Aware KV Cache Eviction via Complementary Diversity Metrics",
+      "url": "https://arxiv.org/abs/2609.06663",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Activation-Keyed Momentum: An Anisotropic Momentum Update via the Delta Rule",
+      "url": "https://arxiv.org/abs/2608.19491",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "MALT: Lightweight Curvature-Aware Muon via Diagonal Preconditioning",
+      "url": "https://arxiv.org/abs/2608.05088",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "From transcription to semantic corpus analysis: unsupervised learning of sentence representations for ancient languages",
+      "url": "https://arxiv.org/abs/2607.24542",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Measuring Monosemanticity in Sparse Autoencoders via Latent Activation Coherence",
+      "url": "https://arxiv.org/abs/2607.17770",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Regularize or Localize: When Training-Time KV-Cache Geometry Pays Under Quantization",
+      "url": "https://arxiv.org/abs/2607.17019",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "MLLM-Microscope: Unlocking Hidden Structure Within Multimodal Large Language Models",
+      "url": "https://arxiv.org/abs/2606.00909",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "MemPoison: Bypassing Selective Memory Mechanisms to Plant Backdoors in LLM Agents",
+      "url": "https://arxiv.org/abs/2605.29960",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ACE: Anisotropy-Controllable Embedding for LLM-enhanced Sequential Recommendation",
+      "url": "https://arxiv.org/abs/2605.29322",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Representation Without Reward: A JEPA Audit for LLM Fine-Tuning",
+      "url": "https://arxiv.org/abs/2605.15394",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Towards Faster Language Model Inference Using Mixture-of-Experts Flow Matching",
+      "url": "https://arxiv.org/abs/2604.15009",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Shared Emotion Geometry Across Small Language Models: A Cross-Architecture Study of Representation, Behavior, and Methodological Confounds",
+      "url": "https://arxiv.org/abs/2604.11050",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Extracting and Steering Emotion Representations in Small Language Models: A Methodological Comparison",
+      "url": "https://arxiv.org/abs/2604.04064",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "From Refusal Tokens to Refusal Control: Discovering and Steering Category-Specific Refusal Directions",
+      "url": "https://arxiv.org/abs/2603.13359",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "LLM-driven discovery for carbon allotropes with bond-network entropy",
+      "url": "https://arxiv.org/abs/2602.22706",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Orchestrating Heterogeneous Experts: A Scalable MoE Framework with Anisotropy-Preserving Fusion",
+      "url": "https://arxiv.org/abs/2602.00003",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Scaling Language-Centric Omnimodal Representation Learning",
+      "url": "https://arxiv.org/abs/2510.11693",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Rethinking RoPE Scaling in Quantized LLM: Theory, Outlier, and Channel-Band Analysis with Weight Rescaling",
+      "url": "https://arxiv.org/abs/2510.00028",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Metis: Training LLMs with FP4 Quantization",
+      "url": "https://arxiv.org/abs/2509.00404",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "PolarGrad: A Class of Matrix-Gradient Optimizers from a Unifying Preconditioning Perspective",
+      "url": "https://arxiv.org/abs/2505.21799",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Compression Hacking: Towards a Unified Informatics and Geometric Perspective on Intrinsic Evaluation of Large Language Models",
+      "url": "https://arxiv.org/abs/2505.17793",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Operon-aware graph models for bacterial stress dynamics, epistasis, and cross-species benchmarking",
+      "url": "https://arxiv.org/abs/2612.07818",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Understanding the Effects of Hyper-Connections on Self-Attention Dynamics: A Bifurcation Analysis",
+      "url": "https://arxiv.org/abs/2612.04435",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Are Joint-Embedding Predictive Objectives Effective for Longitudinal EHRs?",
+      "url": "https://arxiv.org/abs/2610.29528",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Sep-Latent: Separator Tokens as Natural Compression Anchors for Implicit Reasoning",
+      "url": "https://arxiv.org/abs/2610.22924",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Vision-Predictor-Action: Towards Efficient Embodied AI via Neuro-Symbolic JEPA Predictors",
+      "url": "https://arxiv.org/abs/2610.15556",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Skip the Talk, Re-Focus on Vision: Latent Reasoning for Reasoning Segmentation in Multimodal Large Language Models",
+      "url": "https://arxiv.org/abs/2609.30783",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "GEOSTEER: Geodesic Optimization for Activation Steering in Large Language Models",
+      "url": "https://arxiv.org/abs/2609.10658",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "DriftAD: Visually-Guided Text Drift for Few-Shot Industrial Anomaly Detection",
+      "url": "https://arxiv.org/abs/2608.23723",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "SCALPEL: Semantic Cross-modal Alignment via LLM-Powered Encoder Learning for Medical Vision-Language Representation",
+      "url": "https://arxiv.org/abs/2607.26885",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "What CLIP Knows but Cannot Say: Recovering Negation from Frozen Intermediate Features",
+      "url": "https://arxiv.org/abs/2607.23271",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "S-squared-VLA: Decoupling Semantic and Spatial Streams in Vision-Language-Action Models for Autonomous Driving",
+      "url": "https://arxiv.org/abs/2607.13926",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "The Wiola Architecture for Efficient Small Language Models",
+      "url": "https://arxiv.org/abs/2607.01394",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "The Multilingual Quantization Tax: Structural Collapse and Typological Fragility in Edge SLMs",
+      "url": "https://arxiv.org/abs/2608.09941",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "The Rescue Effect: Spatio-Semantic Early Exit Bypasses Quantization Collapse in CLIP",
+      "url": "https://arxiv.org/abs/2605.26415",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Feature Lottery? A Bifurcation Theory of Concept Emergence",
+      "url": "https://arxiv.org/abs/2605.24057",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "What's Holding Back Latent Visual Reasoning?",
+      "url": "https://arxiv.org/abs/2605.18445",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Layer Collapse in Diffusion Language Models",
+      "url": "https://arxiv.org/abs/2605.06366",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Latent Denoising Improves Visual Alignment in Large Multimodal Models",
+      "url": "https://arxiv.org/abs/2604.21343",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "DIAURec: Dual-Intent Space Representation Optimization for Recommendation",
+      "url": "https://arxiv.org/abs/2604.09087",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Learning Task-Invariant Properties via Dreamer: Enabling Efficient Policy Transfer for Quadruped Robots",
+      "url": "https://arxiv.org/abs/2604.02911",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Dynamical Systems Theory Behind a Hierarchical Reasoning Model",
+      "url": "https://arxiv.org/abs/2603.22871",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Early Quantization Shrinks Codebook: A Simple Fix for Diversity-Preserving Tokenization",
+      "url": "https://arxiv.org/abs/2603.17052",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Ablate and Rescue: A Causal Analysis of Residual Stream Hyper-Connections",
+      "url": "https://arxiv.org/abs/2603.14833",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Krause Synchronization Transformers",
+      "url": "https://arxiv.org/abs/2602.11534",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Spherical Steering: Geometry-Aware Activation Rotation for Language Models",
+      "url": "https://arxiv.org/abs/2602.08169",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "On the Spectral Flattening of Quantized Embeddings",
+      "url": "https://arxiv.org/abs/2602.00969",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "SpanNorm: Reconciling Training Stability and Performance in Deep Transformers",
+      "url": "https://arxiv.org/abs/2601.22580",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Mechanistic Analysis of Catastrophic Forgetting in Large Language Models During Continual Fine-tuning",
+      "url": "https://arxiv.org/abs/2601.18699",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Sherry: Hardware-Efficient 1.25-Bit Ternary Quantization via Fine-grained Sparsification",
+      "url": "https://arxiv.org/abs/2601.07892",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Attention Needs to Focus: A Unified Perspective on Attention Allocation",
+      "url": "https://arxiv.org/abs/2601.00919",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "TIP and Polish: Text-Image-Prototype Guided Multi-Modal Generation via Commonality-Discrepancy Modeling and Refinement",
+      "url": "https://arxiv.org/abs/2511.21698",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Spectral Alignment as Predictor of Loss Explosion in Neural Network Training",
+      "url": "https://arxiv.org/abs/2510.04202",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Don't Just Chase \"Highlighted Tokens\" in MLLMs: Revisiting Visual Holistic Context Retention",
+      "url": "https://arxiv.org/abs/2510.02912",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Large Language Models Can Perform Automatic Modulation Classification via Discretized Self-supervised Candidate Retrieval",
+      "url": "https://arxiv.org/abs/2510.00316",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Tracing the Representation Geometry of Language Models from Pretraining to Post-training",
+      "url": "https://arxiv.org/abs/2509.23024",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Long-Context Generalization with Sparse Attention",
+      "url": "https://arxiv.org/abs/2506.16640",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "On the Generalization Gap of Streaming Federated Learning with Markovian Data",
+      "url": "https://arxiv.org/abs/2610.38686",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "HASTE: Hierarchical and Attribute-aware Supervision for Generative Recommendation",
+      "url": "https://arxiv.org/abs/2610.17368",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "CA-OPD: Confidence-Aware On-Policy Distillation for Structured Visual Prediction",
+      "url": "https://arxiv.org/abs/2609.02401",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Geometric Properties of the Voronoi Tessellation in Latent Semantic Manifolds of Large Language Models",
+      "url": "https://arxiv.org/abs/2604.06767",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Tracing the Representation Geometry of Language Models from Pretraining to Post-training",
+      "url": "https://arxiv.org/abs/2509.23024",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Exploiting Vocabulary Frequency Imbalance in Language Model Pre-training",
+      "url": "https://arxiv.org/abs/2508.15390",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Measuring LLM Code Generation Stability via Structural Entropy",
+      "url": "https://arxiv.org/abs/2508.14288",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Power-Law Decay Loss for Large Language Model Finetuning: A Theory Perspective",
+      "url": "https://arxiv.org/abs/2505.16900",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Pretraining Data Detection for Large Language Models: A Divergence-based Calibration Method",
+      "url": "https://arxiv.org/abs/2409.14781",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Heavy-Tailed Class Imbalance and Why Adam Outperforms Gradient Descent on Language Models",
+      "url": "https://arxiv.org/abs/2402.19449",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "SkyWard: Learning Visual Lookahead Risk When Local Geometry Fails in UAV-VLN",
+      "url": "https://arxiv.org/abs/2612.36200",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "LiMo: Cross-Scale Collaboration for Mitigating Hallucinations in Large Vision-Language Models",
+      "url": "https://arxiv.org/abs/2612.32219",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "SRA: Selective Residual Adaptation for LLM Reasoning Enhancement",
+      "url": "https://arxiv.org/abs/2610.34199",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "I$^2$-Med: Interpretable Medical Inference through Visual-Guided Dynamic Logits Calibration",
+      "url": "https://arxiv.org/abs/2610.23858",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Countering the Over-Reliance Trap: Mitigating Object Hallucination for LVLMs via a Self-Validation Framework",
+      "url": "https://arxiv.org/abs/2601.22451",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Theoretical Foundations and Mitigation of Hallucination in Large Language Models",
+      "url": "https://arxiv.org/abs/2507.22915",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Make LVLMs Focus: Context-Aware Attention Modulation for Better Multimodal In-Context Learning",
+      "url": "https://arxiv.org/abs/2505.17097",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Enhancing In-Context Learning via Implicit Demonstration Augmentation",
+      "url": "https://arxiv.org/abs/2407.00100",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Listen Again and Choose the Right Answer: A New Paradigm for Automatic Speech Recognition with Large Language Models",
+      "url": "https://arxiv.org/abs/2405.10025",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Tokenizer Tokens Tell Training Tales",
+      "url": "https://arxiv.org/abs/2610.39919",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Measuring the Wrong Thing: Internal Harmfulness Scores Anti-Rank Successful Jailbreaks",
+      "url": "https://arxiv.org/abs/2608.09624",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Not All 4-bit Quantizers Are Equal: Deployment-Time Mitigation of PII Leakage in Fine-Tuned Small Language Models",
+      "url": "https://arxiv.org/abs/2609.25014",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Weighted Sampling for Masked Language Modeling",
+      "url": "https://arxiv.org/abs/2302.14225",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "DeepWork: A Four-Tier Live-Browser Enterprise Benchmark and Forkable RL Gym",
+      "url": "https://arxiv.org/abs/2612.08483",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Variational Optimal Control for Diffusion Guidance",
+      "url": "https://arxiv.org/abs/2610.37146",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Adversarial Post-Training of Foundation Models for High-Frequency Trading",
+      "url": "https://arxiv.org/abs/2610.25604",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "OneReal: Real-Anchored Supervision for Generalizable AI-Generated Image Detection",
+      "url": "https://arxiv.org/abs/2612.43231",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "StyleSlot: Temporal Slot Separation and Scheduled Anti-CFG Distillation for Style Transfer",
+      "url": "https://arxiv.org/abs/2612.41771",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "DaCapo: Unified Real-Time Character Replacement for Minute-Scale Videos",
+      "url": "https://arxiv.org/abs/2612.41409",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "UniLatent: Scalable Latent Alignment Across Heterogeneous Image and Video VAEs",
+      "url": "https://arxiv.org/abs/2612.40750",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "On the Transmission of Image Quality Cues in Vision Encoders",
+      "url": "https://arxiv.org/abs/2612.39597",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Geometric Regularization with Optimal Transport for Zero-Shot Cross-Lingual Question Answering",
+      "url": "https://arxiv.org/abs/2612.38136",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "jina-embeddings-v5.1-omni: Improving Embeddings Across Tasks and Modalities",
+      "url": "https://arxiv.org/abs/2612.31221",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Anchoring Meaning, Controlling Linguistic Realization: Healthy-Control Mixing for Wernicke-Associated Transcript Generation",
+      "url": "https://arxiv.org/abs/2612.30779",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ForceEdit: Scaling Multi-Turn Image Editing to 1,000 Turns",
+      "url": "https://arxiv.org/abs/2612.16323",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ExoRoute: Activity-Aware Exocentric Conditioning for Exocentric-to-Egocentric Video Generation",
+      "url": "https://arxiv.org/abs/2612.13049",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Rosetta: Reinforcement Learning for Binary Decompilation via Differential Execution",
+      "url": "https://arxiv.org/abs/2612.12500",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "LynnReal-Omni 2.0: Scaling Agentic Multimodal Video Models with a Director LLM for 1080p Film Production and World Interaction",
+      "url": "https://arxiv.org/abs/2612.11071",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Spero-1: An open-weight English text-to-speech system with zero-MOS post-training, defect-gated synthesis, and lossless Triton serving",
+      "url": "https://arxiv.org/abs/2612.08475",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Beyond Text Anchors: Learning Discriminative Visual Details for Domain-Generalized Class-Incremental Learning",
+      "url": "https://arxiv.org/abs/2612.06778",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Source-Free Cross-Domain Continual Learning via Orthogonal Sharpness-Aware Vision Language Models",
+      "url": "https://arxiv.org/abs/2612.05443",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "OccReason-KITTI: A Benchmark for 3D Occlusion Reasoning",
+      "url": "https://arxiv.org/abs/2612.05038",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "AnySpaceTime: Feed-Forward Spacetime Novel View Synthesis from Arbitrary Observations",
+      "url": "https://arxiv.org/abs/2612.04781",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "QUOTE: Query-Anchored Unbalanced Optimal Transport for Efficient Video Temporal Grounding",
+      "url": "https://arxiv.org/abs/2612.02686",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Epistemically Gated Chrono-Topological Visual Memory for Physical-World Multimodal Reasoning",
+      "url": "https://arxiv.org/abs/2612.01396",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Gauge-Invariant Bilinear Deep Unfolding for Cross-Domain Specific Emitter Identification: dentifiability, Cramér-Rao Bounds, and Linear Convergence",
+      "url": "https://arxiv.org/abs/2611.40740",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Success Can Still Fail: Objective Choice in Recursive Self-Training",
+      "url": "https://arxiv.org/abs/2611.38977",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "IRadiDINO: Radiometric Variation-Aware Domain Generalization for Aerial Thermal Infrared Vehicle Detection",
+      "url": "https://arxiv.org/abs/2611.37092",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ContinualDrive: A Deployment-Anchored, Multi-Axis Benchmark for Continual Updates of Learned Driving Planners",
+      "url": "https://arxiv.org/abs/2611.32529",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ET: Efficient Transfer from Softmax to Hybrid Attention",
+      "url": "https://arxiv.org/abs/2611.31770",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Dynamics Forcing: Mitigating Error Accumulation in Causal Video World Models",
+      "url": "https://arxiv.org/abs/2611.29839",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Can Your AI Twin Meet People for You? It Can Hold a Conversation. But What Does It Need to Judge Like You?",
+      "url": "https://arxiv.org/abs/2611.28692",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Device-Centric Cooperative Floor-Level Estimation under Sparse Anchor Deployment for Construction-Site Applications",
+      "url": "https://arxiv.org/abs/2611.22184",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "FaceRiff: Data-Efficient Unified Text-to-3D Face Asset Synthesis via Geometric Conditioning",
+      "url": "https://arxiv.org/abs/2611.21867",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "SMELL: Sparsity-aware Memory Efficient Federated Fine-tuning for Long-context LLMs",
+      "url": "https://arxiv.org/abs/2611.19349",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Beyond the Transcript: Measuring and Improving the Use of Acoustic Information in Audio Language Models",
+      "url": "https://arxiv.org/abs/2611.11573",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Breaking the Privacy Promise: Gradient Inversion Attacks on Federated Low-Rank Adapted Vision Transformers",
+      "url": "https://arxiv.org/abs/2611.09652",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "The Alignment Tax Is Graded: Task-Selective Capability Loss Under Length-Normalized DPO with SFT Retention",
+      "url": "https://arxiv.org/abs/2611.06476",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Where Did the Update Go? Certifying Declared Change Envelopes for Model Updates",
+      "url": "https://arxiv.org/abs/2611.04192",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "RASP: Read-All, Sparse-Plasticity Continual Learning in a Stationary-Size LoRA",
+      "url": "https://arxiv.org/abs/2611.03513",
+      "reason": "duplicate"
+    },
+    {
+      "title": "RoboJev: An Open Vision-Language Judge for Robot Success Detection",
+      "url": "https://arxiv.org/abs/2610.33718",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "LSA-PAST: Layer-Specific Adaptation and Prototype Transport for Compositional Incremental Learning",
+      "url": "https://arxiv.org/abs/2610.27203",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "LexA: Scaling Language Model Adaptation Beyond GPU Memory",
+      "url": "https://arxiv.org/abs/2612.45385",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "SAPE: Sandwich Adapters for Parameter Efficiency in Large Language Model Fine-Tuning",
+      "url": "https://arxiv.org/abs/2608.15360",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "When Efficiency Leaks: Privacy Backdoor in Federated Language Model Fine-Tuning",
+      "url": "https://arxiv.org/abs/2606.20553",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "FlowComposer: Composable Flows for Compositional Zero-Shot Learning",
+      "url": "https://arxiv.org/abs/2603.16641",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Persian-Phi: Efficient Cross-Lingual Adaptation of Compact LLMs via Curriculum Learning",
+      "url": "https://arxiv.org/abs/2512.07454",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "SemiAdapt and SemiLoRA: Efficient Domain Adaptation for Transformer-based Low-Resource Language Translation with a Case Study on Irish",
+      "url": "https://arxiv.org/abs/2510.18725",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Instant Personalized Large Language Model Adaptation via Hypernetwork",
+      "url": "https://arxiv.org/abs/2510.16282",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "MEASER: Malware embedding attacks on open-source LLMs",
+      "url": "https://arxiv.org/abs/2510.10486",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "GroupCoOp: Group-robust Fine-tuning via Group Prompt Learning",
+      "url": "https://arxiv.org/abs/2509.23781",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "How Can Quantum Deep Learning Improve Large Language Models?",
+      "url": "https://arxiv.org/abs/2509.16244",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Dynamic Embedding of Hierarchical Visual Features for Efficient Vision-Language Fine-Tuning",
+      "url": "https://arxiv.org/abs/2508.17638",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ProtTeX-CC: Activating In-Context Learning in Protein LLM via Two-Stage Instruction Compression",
+      "url": "https://arxiv.org/abs/2508.12212",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Surgical Knowledge Rewrite in Compact LLMs: An 'Unlearn-then-Learn' Strategy with ($IA^3$) for Localized Factual Modulation and Catastrophic Forgetting Mitigation",
+      "url": "https://arxiv.org/abs/2508.07075",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Soft Head Selection for Injecting ICL-Derived Task Embeddings",
+      "url": "https://arxiv.org/abs/2507.20906",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Drag-and-Drop LLMs: Zero-Shot Prompt-to-Weights",
+      "url": "https://arxiv.org/abs/2506.16406",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Rethinking Few-Shot Adaptation of Vision-Language Models in Two Stages",
+      "url": "https://arxiv.org/abs/2503.11609",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Towards Real Zero-Shot Camouflaged Object Segmentation without Camouflaged Annotations",
+      "url": "https://arxiv.org/abs/2410.16953",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "TPP-LLM: Modeling Temporal Point Processes by Efficiently Fine-Tuning Large Language Models",
+      "url": "https://arxiv.org/abs/2410.02062",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Deconfounded Causality-aware Parameter-Efficient Fine-Tuning for Problem-Solving Improvement of LLMs",
+      "url": "https://arxiv.org/abs/2409.02686",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "The Inter-Intra Modal Measure: A Predictive Lens on Fine-Tuning Outcomes in Vision-Language Models",
+      "url": "https://arxiv.org/abs/2407.15731",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "FineCLIPER: Multi-modal Fine-grained CLIP for Dynamic Facial Expression Recognition with AdaptERs",
+      "url": "https://arxiv.org/abs/2407.02157",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "MeteoRA: Multiple-tasks Embedded LoRA for Large Language Models",
+      "url": "https://arxiv.org/abs/2405.13053",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "PoliTune: Analyzing the Impact of Data Selection and Fine-Tuning on Economic and Political Biases in Large Language Models",
+      "url": "https://arxiv.org/abs/2404.08699",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "KnowLA: Enhancing Parameter-efficient Finetuning with Knowledgeable Adaptation",
+      "url": "https://arxiv.org/abs/2403.14950",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Tracking Meets LoRA: Faster Training, Larger Model, Stronger Performance",
+      "url": "https://arxiv.org/abs/2403.05231",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Non-Intrusive Adaptation: Input-Centric Parameter-efficient Fine-Tuning for Versatile Multimodal Modeling",
+      "url": "https://arxiv.org/abs/2310.12100",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "SimTeG: A Frustratingly Simple Approach Improves Textual Graph Learning",
+      "url": "https://arxiv.org/abs/2308.02565",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Efficient Few-Shot Learning Without Prompts",
+      "url": "https://arxiv.org/abs/2209.11055",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Reconsidering Degeneration of Token Embeddings with Definitions for Encoder-based Pre-trained Language Models",
+      "url": "https://arxiv.org/abs/2408.01308",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Incoherent Feedback: Eliminating Massive Activations at Softmax Boundaries",
+      "url": "https://arxiv.org/abs/2612.31016",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "TANGO: Watermarking Masked Diffusion Language Models in Token Pairs",
+      "url": "https://arxiv.org/abs/2609.35224",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Manifold Projection and Iterative Autoencoder Refinement for Masked Language Modeling",
+      "url": "https://arxiv.org/abs/2609.30288",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "A Novel Semantic Manifold Alignment Attack against Embedding-to-Embedding Obfuscation in Privacy-Preserving LLMs",
+      "url": "https://arxiv.org/abs/2609.06749",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Learning Representations through Token Prediction: Geometry, Approximation, and Downstream Guarantees",
+      "url": "https://arxiv.org/abs/2608.30072",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Don't Waste Bits! Adaptive KV-Cache Quantization for Lightweight On-Device LLMs",
+      "url": "https://arxiv.org/abs/2604.04722",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "SilLang: Improving Gait Recognition with Silhouette Language Encoding",
+      "url": "https://arxiv.org/abs/2603.23976",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Sylber 2.0: A Universal Syllable Embedding",
+      "url": "https://arxiv.org/abs/2601.22306",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "False Friends Are Not Foes: Investigating Vocabulary Overlap in Multilingual Language Models",
+      "url": "https://arxiv.org/abs/2509.18750",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Hyperbolic Fine-Tuning for Large Language Models",
+      "url": "https://arxiv.org/abs/2410.04010",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Understanding Token Probability Encoding in Output Embeddings",
+      "url": "https://arxiv.org/abs/2406.01468",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Learnable Linguistic Watermarks for Tracing Model Extraction Attacks on Large Language Models",
+      "url": "https://arxiv.org/abs/2405.01509",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Learning Associative Memories with Gradient Descent",
+      "url": "https://arxiv.org/abs/2402.18724",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Weighted Sampling for Masked Language Modeling",
+      "url": "https://arxiv.org/abs/2302.14225",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "No Word Embedding Model Is Perfect: Evaluating the Representation Accuracy for Social Bias in the Media",
+      "url": "https://arxiv.org/abs/2211.03634",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Exploiting prompt learning with pre-trained language models for Alzheimer's Disease detection",
+      "url": "https://arxiv.org/abs/2210.16539",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "STRATA: Simple, Gradient-Free Attacks for Models of Code",
+      "url": "https://arxiv.org/abs/2009.13562",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "R-grams: Unsupervised Learning of Semantic Units in Natural Language",
+      "url": "https://arxiv.org/abs/1808.04670",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "DTA: Decoupled Two-Stage Vision-Language Alignment Method for Long-Tailed Dermoscopic Skin Lesion Classification",
+      "url": "https://arxiv.org/abs/2612.10675",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Diagnosing Cross-Domain Gains in LLM-Enhanced Sequential Recommendation",
+      "url": "https://arxiv.org/abs/2612.09812",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Intent-guided Semantic Regularization for LLM-enhanced Sequential Recommendation",
+      "url": "https://arxiv.org/abs/2612.03208",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Slim Foundation Models for Latency-Critical Recommendation Serving",
+      "url": "https://arxiv.org/abs/2611.11013",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "PACERec: Progressive Adaptation of LLM Item Embeddings with Collaborative Evidence for Recommendation",
+      "url": "https://arxiv.org/abs/2611.03068",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "HEARSAYBENCH: Can AI Navigate from Abstract Human Rights to Lived Lives?",
+      "url": "https://arxiv.org/abs/2610.39062",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "GRAFT: Restoring the Missing Sampling Interface in Continuous Diffusion Language Models",
+      "url": "https://arxiv.org/abs/2610.29136",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ACE-Compression: An Ability-Centric Evaluation of Compressed Large Language Models",
+      "url": "https://arxiv.org/abs/2610.27913",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Pattern Intelligence: Unsupervised, LLM-Interpreted Discovery of Systematic Underpayment and Denial Patterns in Healthcare Revenue Cycle Management",
+      "url": "https://arxiv.org/abs/2610.27684",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Sparse RL Relaxation for LLM Reasoning",
+      "url": "https://arxiv.org/abs/2610.27220",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "SMI: Ontology-Grounded Semantic IDs for Hierarchy-Aware Medical Concept Representation",
+      "url": "https://arxiv.org/abs/2610.18672",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "EHRAdapt: Adapting Pretrained Language Models to Electronic Health Records with Semantic Priors for Rare Clinical Events",
+      "url": "https://arxiv.org/abs/2609.34007",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "An Explicit World Model Based on Data-First Ontology: DaoQL Multimodal Storage Validation and Counterfactual Reasoning Evaluation",
+      "url": "https://arxiv.org/abs/2607.17269",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "How Token Influence Decays with Distance: A Green-Function View of Trained Language Models",
+      "url": "https://arxiv.org/abs/2606.29139",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Transductive Zero-Shot Audio Classification with Audio-Language Models",
+      "url": "https://arxiv.org/abs/2606.17160",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Harmonizing Semantic and Collaborative in LLMs: Reasoning-based Embedding Generator for Sequential Recommendation",
+      "url": "https://arxiv.org/abs/2606.16703",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "The Long Tail, Not the Front Page: Cold-Start Prediction of Crowd Highlight Salience",
+      "url": "https://arxiv.org/abs/2606.11654",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "CARE: Class-Adaptive Expert Consensus for Reliable Learning with Long-Tailed Noisy Labels",
+      "url": "https://arxiv.org/abs/2605.23254",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Automated ICD Classification of Psychiatric Diagnoses: From Classical NLP to Large Language Models",
+      "url": "https://arxiv.org/abs/2605.21154",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "KEPIL: Knowledge-Enhanced Prompt-Image Learning for Prompt-Robust Disease Detection",
+      "url": "https://arxiv.org/abs/2605.09132",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Prototype Guided Post-pretraining for Single-Cell Representation Learning",
+      "url": "https://arxiv.org/abs/2605.07938",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "LLMs Reading the Rhythms of Daily Life: Aligned Understanding for Behavior Prediction and Generation",
+      "url": "https://arxiv.org/abs/2604.23578",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Tango: Taming Visual Signals for Efficient Video Large Language Models",
+      "url": "https://arxiv.org/abs/2604.09547",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Assessing Multimodal Chronic Wound Embeddings with Expert Triplet Agreement",
+      "url": "https://arxiv.org/abs/2603.29376",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "TailNLG: A Multilingual Benchmark Addressing Verbalization of Long-Tail Entities",
+      "url": "https://arxiv.org/abs/2603.27768",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "From Synthetic to Native: Benchmarking Multilingual Intent Classification in Logistics Customer Service",
+      "url": "https://arxiv.org/abs/2603.23172",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "SCOPE: Scalable Training-Free Semantic Coreset Selection for Long-Tailed Federated Learning",
+      "url": "https://arxiv.org/abs/2603.12976",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "A Neuro-Symbolic Framework Combining Inductive and Deductive Reasoning for Autonomous Driving Planning",
+      "url": "https://arxiv.org/abs/2603.12421",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "SGG-R$^{\\rm 3}$: From Next-Token Prediction to End-to-End Unbiased Scene Graph Generation",
+      "url": "https://arxiv.org/abs/2603.07961",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "GRIP: Geometric Refinement and Adaptive Information Potential for Data Efficiency",
+      "url": "https://arxiv.org/abs/2603.00031",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "LEC-KG: An LLM-Embedding Collaborative Framework for Domain-Specific Knowledge Graph Construction -- A Case Study on SDGs",
+      "url": "https://arxiv.org/abs/2602.02090",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Mobility-Embedded POIs: Learning What A Place Is and How It Is Used from Human Movement",
+      "url": "https://arxiv.org/abs/2601.21149",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "SMc2f: Robust Scenario Mining for Robotic Autonomy from Coarse to Fine",
+      "url": "https://arxiv.org/abs/2601.12010",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ArcAligner: Adaptive Recursive Aligner for Compressed Context Embeddings in RAG",
+      "url": "https://arxiv.org/abs/2601.05038",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Structural and Disentangled Adaptation of Large Vision Language Models for Multimodal Recommendation",
+      "url": "https://arxiv.org/abs/2512.06883",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Unleashing the Power of Vision-Language Models for Long-Tailed Multi-Label Visual Recognition",
+      "url": "https://arxiv.org/abs/2511.20641",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "LLMs-based Augmentation for Domain Adaptation in Long-tailed Food Datasets",
+      "url": "https://arxiv.org/abs/2511.16037",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Learning to reason about rare diseases through retrieval-augmented agents",
+      "url": "https://arxiv.org/abs/2511.04720",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "LLMDiRec: LLM-Enhanced Intent Diffusion for Sequential Recommendation",
+      "url": "https://arxiv.org/abs/2601.03259",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "RecMind: LLM-Enhanced Graph Neural Networks for Personalized Consumer Recommendations",
+      "url": "https://arxiv.org/abs/2509.06286",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Semantic-aware Decoding for Diverse Text-to-SQL under Schema Ambiguity",
+      "url": "https://arxiv.org/abs/2611.30873",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Bridging CLIP with DINO: Cross-Modal Information Maximization for Online Test-Time Adaptation",
+      "url": "https://arxiv.org/abs/2611.04489",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Don't Repeat Yourself: Stopping Verbatim Loops at Sampling Time",
+      "url": "https://arxiv.org/abs/2608.22761",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Senses Wide Shut: A Representation-Action Gap in Omnimodal LLMs",
+      "url": "https://arxiv.org/abs/2605.13737",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Context-Fidelity Boosting: Enhancing Faithful Generation through Watermark-Inspired Decoding",
+      "url": "https://arxiv.org/abs/2604.22335",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "The Unreasonable Effectiveness of Entropy Minimization in LLM Reasoning",
+      "url": "https://arxiv.org/abs/2505.15134",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "FLAM: Frame-Wise Language-Audio Modeling",
+      "url": "https://arxiv.org/abs/2505.05335",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "A Preliminary Study on the Robustness of Code Generation by Large Language Models",
+      "url": "https://arxiv.org/abs/2503.20197",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Enhancing Zero-Shot Vision Models by Label-Free Prompt Distribution Learning and Bias Correcting",
+      "url": "https://arxiv.org/abs/2410.19294",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Efficient and Long-Tailed Generalization for Pre-trained Vision-Language Model",
+      "url": "https://arxiv.org/abs/2406.12638",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Transformer Language Models Handle Word Frequency in Prediction Head",
+      "url": "https://arxiv.org/abs/2305.18294",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Do World Models Simulate Time Internally?",
+      "url": "https://arxiv.org/abs/2612.35304",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "NullSlot: Open-World Modular LLMs with Hot-Swappable Parametric Extensions",
+      "url": "https://arxiv.org/abs/2612.34879",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Starved by Attention: Mitigating Silent Expert Death in Sparse MoEs via Transient Language-Modeling Auxiliary Loss",
+      "url": "https://arxiv.org/abs/2612.17604",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Structure--Residual Inductive Biases for Language Model Pretraining",
+      "url": "https://arxiv.org/abs/2611.23197",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Attention Sees, MLP Refuses: Tracing the Attention-to-MLP Safety Pathway in LLMs",
+      "url": "https://arxiv.org/abs/2610.13078",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Metonymic Circuits for Abstract Concept Grounding in Vision Transformers",
+      "url": "https://arxiv.org/abs/2610.06928",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Structured Residual Connectivity Matters for Diffusion Transformers",
+      "url": "https://arxiv.org/abs/2609.33203",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "The Key Handoff: Retrieval in Hybrid Language Models",
+      "url": "https://arxiv.org/abs/2609.32942",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Where Hallucinations Live: A Cross-Architecture Circuit in VQ-Tokenized Vision-Language Models",
+      "url": "https://arxiv.org/abs/2609.29048",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Why Vision Fails as a Universal Bridge: Rectifying Modality Asynchrony in Multilingual MLLMs",
+      "url": "https://arxiv.org/abs/2608.15085",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Keep the Needle, Prune the Haystack: Defect-Preserving Token Pruning for Efficient Zero-Shot Anomaly Detection",
+      "url": "https://arxiv.org/abs/2608.03681",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Relation Before Entity: Deferred Commitment in Language Model Factual Recall",
+      "url": "https://arxiv.org/abs/2609.17537",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "What VGGT Knows About Overlap: Probing Geometric Foundation Models for Co-Visibility",
+      "url": "https://arxiv.org/abs/2607.09503",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "From Observation to Intervention: A Causal Audit of Expert Importance in Mixture-of-Experts Models",
+      "url": "https://arxiv.org/abs/2606.10703",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Look Less, Reason More: Block-wise Attention Skipping for Efficient Multimodal LLMs",
+      "url": "https://arxiv.org/abs/2606.08511",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "A Unifying View of Attention Sinks: From Mechanisms to Architectural Interventions",
+      "url": "https://arxiv.org/abs/2606.08105",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "LimiX-2M: Mitigating Low-Rank Collapse and Attention Bottlenecks in Tabular Foundation Models",
+      "url": "https://arxiv.org/abs/2606.04485",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Evading Visual Aphasia: Contrastive Adaptive Semantic Token Pruning for Vision-Language Models",
+      "url": "https://arxiv.org/abs/2605.09429",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Towards Adaptive Continual Model Merging via Manifold-Aware Expert Evolution",
+      "url": "https://arxiv.org/abs/2604.22464",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "On the Nature of Attention Sink that Shapes Decoding Strategy in Omni-LLMs",
+      "url": "https://arxiv.org/abs/2603.14337",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "DynaMoE: Dynamic Token-Level Expert Activation with Layer-Wise Adaptive Capacity for Mixture-of-Experts Neural Networks",
+      "url": "https://arxiv.org/abs/2603.01697",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Mechanistic Analysis of Catastrophic Forgetting in Large Language Models During Continual Fine-tuning",
+      "url": "https://arxiv.org/abs/2601.18699",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Detecting the Disturbance: A Nuanced View of Introspective Abilities in LLMs",
+      "url": "https://arxiv.org/abs/2512.12411",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Hierarchical Cross-modal Prompt Learning for Vision-Language Models",
+      "url": "https://arxiv.org/abs/2507.14976",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Decoding Knowledge Attribution in Mixture-of-Experts: A Framework of Basic-Refinement Collaboration and Efficiency Analysis",
+      "url": "https://arxiv.org/abs/2505.24593",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Talking Heads: Understanding Inter-layer Communication in Transformer Language Models",
+      "url": "https://arxiv.org/abs/2406.09519",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Learning to Skip for Language Modeling",
+      "url": "https://arxiv.org/abs/2311.15436",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Training-Data Extraction from Genomic Language Models",
+      "url": "https://arxiv.org/abs/2610.15396",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Auditing Proxy-Based Validation Across Text Spans",
+      "url": "https://arxiv.org/abs/2609.25808",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Pay for Hints, Not Answers: LLM Shepherding for Cost-Efficient Inference",
+      "url": "https://arxiv.org/abs/2601.22132",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "No Need to Talk: Asynchronous Mixture of Language Models",
+      "url": "https://arxiv.org/abs/2410.03529",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "SOTER: A Generative Time-Series Foundation Model for Wearable Human Physiological Signals",
+      "url": "https://arxiv.org/abs/2609.16804",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "T1: Terminal Agent Reinforcement Learning for Long-Horizon Tasks",
+      "url": "https://arxiv.org/abs/2609.11042",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "A Controlled Audit of Architectural Complexity in Uncertainty-Aware Multi-Organ Ultrasound Classification",
+      "url": "https://arxiv.org/abs/2608.28063",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Multi-Domain Learning with Global Expert Mapping",
+      "url": "https://arxiv.org/abs/2604.18842",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Multimodal Protein Language Models for Enzyme Kinetic Parameters: From Substrate Recognition to Conformational Adaptation",
+      "url": "https://arxiv.org/abs/2603.12845",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "RepetitionCurse: Measuring and Understanding Router Imbalance in Mixture-of-Experts LLMs under DoS Stress",
+      "url": "https://arxiv.org/abs/2512.23995",
+      "reason": "duplicate"
+    },
+    {
+      "title": "Branch Learning in MRI: More Data, More Models, More Training",
+      "url": "https://arxiv.org/abs/2512.20330",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Adaptive Individual Uncertainty under Out-Of-Distribution Shift with Expert-Routed Conformal Prediction",
+      "url": "https://arxiv.org/abs/2510.15233",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Bayesian Mixture-of-Experts: Towards Making LLMs Know What They Don't Know",
+      "url": "https://arxiv.org/abs/2509.23830",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Extracting Uncertainty Estimates from Mixtures of Experts for Semantic Segmentation",
+      "url": "https://arxiv.org/abs/2509.04816",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Learning to See and Act: Task-Aware Virtual View Exploration for Robotic Manipulation",
+      "url": "https://arxiv.org/abs/2508.05186",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "MIRA: Medical Time Series Foundation Model for Real-World Health Data",
+      "url": "https://arxiv.org/abs/2506.07584",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Adapting Foundation Vision-Language Models to Medical Diagnosis via Query-Driven Expert Bridging",
+      "url": "https://arxiv.org/abs/2505.21698",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "MVMoE: Multi-Task Vehicle Routing Solver with Mixture-of-Experts",
+      "url": "https://arxiv.org/abs/2405.01029",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Boosting Continual Learning of Vision-Language Models via Mixture-of-Experts Adapters",
+      "url": "https://arxiv.org/abs/2403.11549",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "DPA-MoE: A Runtime Precision Control Framework for MoE Inference",
+      "url": "https://arxiv.org/abs/2610.21378",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Breaking the Uniformity Trap: Scaling Video Diffusion Model via SplitMoE",
+      "url": "https://arxiv.org/abs/2609.38140",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Domain-Adaptive Dual-Gating Mixture of Experts for Generalizable Speech Deepfake Detection",
+      "url": "https://arxiv.org/abs/2609.33709",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "MedMix: Specialization-Consistent Federated Sparse MoEs under Modality Heterogeneity",
+      "url": "https://arxiv.org/abs/2608.13911",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Share First, Route What Remains: A Unified Framework for Token-Adaptive MoE Computation",
+      "url": "https://arxiv.org/abs/2608.10392",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "AirMoE: Statistic-Augmented Over-the-Air MoE for Collaborative Intelligence",
+      "url": "https://arxiv.org/abs/2607.16562",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "GMGaze: MoE-Based Context-Aware Gaze Estimation with CLIP and Multiscale Transformer",
+      "url": "https://arxiv.org/abs/2605.00799",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "PASM: Population Adaptive Symbolic Mixture-of-Experts Model for Cross-location Hurricane Evacuation Decision Prediction",
+      "url": "https://arxiv.org/abs/2604.00074",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Mixed Effects Mixture of Experts: Modeling Double Heterogeneous Trajectories",
+      "url": "https://arxiv.org/abs/2603.07479",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ButterflyViT: 354$\\times$ Expert Compression for Edge Vision Transformers",
+      "url": "https://arxiv.org/abs/2603.06746",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Test-Time Mixture of World Models for Embodied Agents in Dynamic Environments",
+      "url": "https://arxiv.org/abs/2601.22647",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "GazeFormer-MoE: Context-Aware Gaze Estimation via CLIP and MoE Transformer",
+      "url": "https://arxiv.org/abs/2601.12316",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Scalable Heterogeneous Graph Learning via Heterogeneous-aware Orthogonal Prototype Experts",
+      "url": "https://arxiv.org/abs/2601.05537",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "MdaIF: Robust One-Stop Multi-Degradation-Aware Image Fusion with Language-Driven Semantics",
+      "url": "https://arxiv.org/abs/2511.12525",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "HiCL: Hippocampal-Inspired Continual Learning",
+      "url": "https://arxiv.org/abs/2508.16651",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Hierarchical MoE: Continuous Multimodal Emotion Recognition with Incomplete and Asynchronous Inputs",
+      "url": "https://arxiv.org/abs/2508.02133",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Advancing Compositional LLM Reasoning with Structured Task Relations in Interactive Multimodal Communications",
+      "url": "https://arxiv.org/abs/2507.21199",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "M6-T: Exploring Sparse Expert Models and Beyond",
+      "url": "https://arxiv.org/abs/2105.15082",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "Beyond the Smoothness-Recall Paradox: Dual-Regime Composable NTK Memory for Long-Context Transformers",
+      "url": "https://arxiv.org/abs/2612.37426",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "MultiTurnRoute: A Platform for Building and Evaluating Multi-Turn LLM Routers",
+      "url": "https://arxiv.org/abs/2611.10848",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "PagedMoE: Cross-Precision Expert Caching for Token-Level Dynamic Precision in SSD-Resident MoE Inference",
+      "url": "https://arxiv.org/abs/2611.03173",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Training-Data Extraction from Genomic Language Models",
+      "url": "https://arxiv.org/abs/2610.15396",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Conformal Certification of Reasoning Trace Prefixes",
+      "url": "https://arxiv.org/abs/2605.30085",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "REPOT: Recoverable Program-of-Thought via Checkpoint Repair",
+      "url": "https://arxiv.org/abs/2605.30052",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "No Expert Left Behind: Calibrating MoE Quantization from the Router Itself",
+      "url": "https://arxiv.org/abs/2612.29854",
+      "reason": "duplicate"
+    },
+    {
+      "title": "ReMoE: An Interpretable Mixture-of-Experts Framework for Human Mobility Recovery Forecasting Across Disasters",
+      "url": "https://arxiv.org/abs/2611.22133",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Dynamic TMoE: A Drift-Aware Dynamic Mixture of Experts Framework for Non-Stationary Time Series Forecasting",
+      "url": "https://arxiv.org/abs/2605.20678",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Rewiring Experts on the Fly:Continuous Rerouting for Better Online Adaptation in Mixture-of-Expert models",
+      "url": "https://arxiv.org/abs/2510.14853",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "CAPT: Cross-modal Anchored Prompt Tuning for Universal Cross-Domain Retrieval",
+      "url": "https://arxiv.org/abs/2612.36840",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Counterfactual Sparse Matching for Shift-Robust Retrieval in Camera Networks",
+      "url": "https://arxiv.org/abs/2612.36485",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "FourRestore: Exploring Lightweight Architectures for Composite Image Restoration",
+      "url": "https://arxiv.org/abs/2612.13873",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ProtoEEG: Structured Prototype Alignment for EEG Visual Decoding",
+      "url": "https://arxiv.org/abs/2610.33065",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Hyperbolic Prototype Routing for Rehearsal-Free Class-Incremental Learning",
+      "url": "https://arxiv.org/abs/2609.39550",
+      "reason": "duplicate"
+    },
+    {
+      "title": "Learning to Beat: Phenotype-Guided Latent Flow with Regional Motion Priors for Biventricular Motion Synthesis",
+      "url": "https://arxiv.org/abs/2608.19738",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Dynamic Cross-Modal Prompt Generation for Multimodal Continual Instruction Tuning",
+      "url": "https://arxiv.org/abs/2605.10765",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Routing Matters in MoE: Scaling Diffusion Transformers with Explicit Routing Guidance",
+      "url": "https://arxiv.org/abs/2510.24711",
+      "reason": "duplicate"
+    },
+    {
+      "title": "Latent Prototype Routing: Achieving Near-Perfect Load Balancing in Mixture-of-Experts",
+      "url": "https://arxiv.org/abs/2506.21328",
+      "reason": "duplicate"
+    },
+    {
+      "title": "Fuel and Time Optimal USV Trajectory Planning under Flexible Refueling Constraints",
+      "url": "https://arxiv.org/abs/2011.03097",
+      "reason": "year_out_of_range"
+    },
+    {
+      "title": "CANest: Converting a Dense LLM into a Prefix-Nested Backbone for Multi-Budget Adaptive Inference",
+      "url": "https://arxiv.org/abs/2612.42694",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "HyLin: Modality-Aware Hybrid Attention for Efficient Long-Context Vision-Language Models",
+      "url": "https://arxiv.org/abs/2612.41283",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Marlin: Recurrent KV Memory for Looped Language Models",
+      "url": "https://arxiv.org/abs/2612.39723",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "DynAI: Coupled Dynamic Behavior Synthesis for Frontier LLM System Simulation",
+      "url": "https://arxiv.org/abs/2612.38243",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Co-Optimizing Compute and Network for Fast KV Cache Migration Across LLM Agents",
+      "url": "https://arxiv.org/abs/2612.34363",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "LinTree: Hierarchical Tree Compression and Phase-Synchronized Prefixing for Constant-Cost Long-Context Inference",
+      "url": "https://arxiv.org/abs/2612.34279",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Construct Before You Repair: Surrogate Contexts for Non-Prefix KV Cache Reuse",
+      "url": "https://arxiv.org/abs/2612.32638",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "EVidRL: Efficient Long-Video Reinforcement Learning through Cross-Stage Execution Orchestration",
+      "url": "https://arxiv.org/abs/2612.29397",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ViPDA: Harness Pre-trained Visual Priors with Dual-Path Adaptation for Improved VLM Industrial Anomaly Detection",
+      "url": "https://arxiv.org/abs/2612.18297",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Depth Without Composition: Why Pretrained Looped Language Models Fail Latent Two-Hop Reasoning",
+      "url": "https://arxiv.org/abs/2612.17704",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "RV-WSP: Forward-Only Weight Editing for Ten-Class Visual Recognition",
+      "url": "https://arxiv.org/abs/2612.07010",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Recurloop Transformer: Superposition Across Depth and Tokens",
+      "url": "https://arxiv.org/abs/2612.03907",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Distilling Language Knowledge Across Generative Processes",
+      "url": "https://arxiv.org/abs/2612.03006",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Beyond Routing Flips: How Numerical Mismatch Changes Learning Signals in Mixture-of-Experts Reinforcement Learning",
+      "url": "https://arxiv.org/abs/2612.02954",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Sequence-Level Score Centering Stabilizes Off-Policy LLM Reinforcement Learning",
+      "url": "https://arxiv.org/abs/2612.02448",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Beyond the Sink Interpretation: Radial Attention in Flow-Based VLA Policies",
+      "url": "https://arxiv.org/abs/2611.26385",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Ostinato: Low-Latency CPU-GPU MoE Inference for Local Agents",
+      "url": "https://arxiv.org/abs/2611.11533",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "MultiTurnRoute: A Platform for Building and Evaluating Multi-Turn LLM Routers",
+      "url": "https://arxiv.org/abs/2611.10848",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Where Do Reported Long-Video QA Gains Come From? A Controlled Audit of Frame Selection, Evidence Injection, and Expert Routing",
+      "url": "https://arxiv.org/abs/2611.07329",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "J-Anchor: Defending Against Prefill Attacks via J-Space Selective Refusal Restoration",
+      "url": "https://arxiv.org/abs/2611.01342",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "CED-MoE: Reversible Service Tiers from Frozen Expert Routers",
+      "url": "https://arxiv.org/abs/2611.34983",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "EPIC: Rethinking Trust Regions for Autoregressive LLM Policies via Exact-KL Prefix Importance-Ratio Clipping",
+      "url": "https://arxiv.org/abs/2610.29999",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Understanding KV Residency in Production-Scale Agentic LLM Workloads",
+      "url": "https://arxiv.org/abs/2610.22863",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "An Experimental Study on the Functional Correctness of Network Device Configurations Produced by Large Language Models",
+      "url": "https://arxiv.org/abs/2610.19958",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "CascadeLedger: Counterfactual Auditing of Information and Resource Integrity in LLM Cascades",
+      "url": "https://arxiv.org/abs/2610.20668",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Not All Drift Is a Mechanism: Tracing Prompt Adaptation in LLMs",
+      "url": "https://arxiv.org/abs/2610.18412",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Training-Data Extraction from Genomic Language Models",
+      "url": "https://arxiv.org/abs/2610.15396",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "TurnCost: Turns, Not Observations: Cache-Aware Loop Engineering for Coding Agents",
+      "url": "https://arxiv.org/abs/2610.15093",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "TraceQuery: learning what to recompute from full-denoising trajectory in diffusion language models",
+      "url": "https://arxiv.org/abs/2610.33008",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "AGAR: a reinforcement learning substrate for LLM program evolution",
+      "url": "https://arxiv.org/abs/2610.09215",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Cascadia: A Control-Plane-Free Alternative to Hyperconverged AI Infrastructure",
+      "url": "https://arxiv.org/abs/2609.38697",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Learning from Think-Mode Advantage via On-Policy Distillation",
+      "url": "https://arxiv.org/abs/2609.37044",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "SMat-Attention: Structured Long-Context Sequence Modeling",
+      "url": "https://arxiv.org/abs/2609.36062",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Self-Adapting Group of Experts for Multi-Agent Reasoning",
+      "url": "https://arxiv.org/abs/2609.35412",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Token-Disentangled Latent Test-Time Scaling for Vision-Language Reasoning",
+      "url": "https://arxiv.org/abs/2609.35228",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ReSight-SMC: Two-Stage Power Sampling via Island SMC with Visual Scouts",
+      "url": "https://arxiv.org/abs/2609.34905",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "PACER: Progressive Availability-Conditioned Evidence Routing for Radiology Report Generation under Incomplete Clinical Context",
+      "url": "https://arxiv.org/abs/2609.34487",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Image Keys and Values are Asymmetric in MLLM Text-to-Image Attention",
+      "url": "https://arxiv.org/abs/2612.36056",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "No Expert Left Behind: Calibrating MoE Quantization from the Router Itself",
+      "url": "https://arxiv.org/abs/2612.29854",
+      "reason": "duplicate"
+    },
+    {
+      "title": "Confidence-Routed Cascades From Encoders to Large Language Models for Fast Detection of Unsafe and Jailbreak Prompts",
+      "url": "https://arxiv.org/abs/2612.24715",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "SHIFT-JEV: Certified Abstention and Gain-Gated Continual Adaptation for LLM-Based Decision Models under Distribution Shift",
+      "url": "https://arxiv.org/abs/2610.34329",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "The Hitchhiker's Guide to System 1 Models: Fast Decision-Making Beyond LLMS",
+      "url": "https://arxiv.org/abs/2610.33775",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Anatomy of Off-Policy Policy Gradient: Importance Sampling, KL Regularization, and Baselines",
+      "url": "https://arxiv.org/abs/2610.25725",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ObjDream: Guiding Vision-Language-Action Models with Object-Level Understanding and Future State Prediction",
+      "url": "https://arxiv.org/abs/2610.20223",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "AURA: Adaptive Uncertainty-Routed Analysis for Email Threat Detection",
+      "url": "https://arxiv.org/abs/2609.19873",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "CD-LoRA: Consistency-Driven Low-Rank Adaptation for Multi-Task Fine-Tuning",
+      "url": "https://arxiv.org/abs/2608.21909",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Every Coin Has Two Sides: On the Dual Nature of Generalization in On-Policy Distillation of Large Language Models",
+      "url": "https://arxiv.org/abs/2608.16647",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Attributes Should Come from Images, Not Class Names: Distribution-Conditioned Attribute Selection for Vision-Language Models",
+      "url": "https://arxiv.org/abs/2607.18695",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "RAISE: LLM-based Automated Heuristic Design with Robust Adversary Instance Search",
+      "url": "https://arxiv.org/abs/2606.31801",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Causal methods for LLM development and evaluation",
+      "url": "https://arxiv.org/abs/2605.25998",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "TimeSRL: Generalizable Time-Series Behavioral Modeling via Semantic RL-Tuned LLMs -- A Case Study in Mental Health",
+      "url": "https://arxiv.org/abs/2605.21295",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Sparse Spectral LoRA: Routed Experts for Medical VLMs",
+      "url": "https://arxiv.org/abs/2604.01310",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "PASM: Population Adaptive Symbolic Mixture-of-Experts Model for Cross-location Hurricane Evacuation Decision Prediction",
+      "url": "https://arxiv.org/abs/2604.00074",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Adaptive Domain Models: Bayesian Evolution, Warm Rotation, and Principled Training for Geometric and Neuromorphic AI",
+      "url": "https://arxiv.org/abs/2603.18104",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Rethinking the Role of LLMs in Time Series Forecasting",
+      "url": "https://arxiv.org/abs/2602.14744",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "MoEEdit: Efficient and Routing-Stable Knowledge Editing for Mixture-of-Experts LLMs",
+      "url": "https://arxiv.org/abs/2602.10965",
+      "reason": "duplicate"
+    },
+    {
+      "title": "STILL: Selecting Tokens for Intra-Layer Hybrid Attention to Linearize LLMs",
+      "url": "https://arxiv.org/abs/2602.02180",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Routing by Analogy: kNN-Augmented Expert Assignment for Mixture-of-Experts",
+      "url": "https://arxiv.org/abs/2601.02144",
+      "reason": "duplicate"
+    },
+    {
+      "title": "Resting Neurons, Active Insights: Robustifying Activation Pruning in LLMs via Spontaneity",
+      "url": "https://arxiv.org/abs/2512.12744",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Modeling Expert Interactions in Sparse Mixture of Experts via Graph Structures",
+      "url": "https://arxiv.org/abs/2510.16411",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ACEvo: Adversarial Co-Evolution of Problem Distributions and Solvers for Combinatorial Optimization",
+      "url": "https://arxiv.org/abs/2506.02594",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Improving Generalization of Neural Combinatorial Optimization for Vehicle Routing Problems via Test-Time Projection Learning",
+      "url": "https://arxiv.org/abs/2506.02392",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "DriveMind: A Dual Visual Language Model-based Reinforcement Learning Framework for Autonomous Driving",
+      "url": "https://arxiv.org/abs/2506.00819",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Generalizable Vision-Language Few-Shot Adaptation with Predictive Prompts and Negative Learning",
+      "url": "https://arxiv.org/abs/2505.11758",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Continual Pre-training of MoEs: How robust is your router?",
+      "url": "https://arxiv.org/abs/2503.05029",
+      "reason": "duplicate"
+    },
+    {
+      "title": "Tokenisation and Embedding Layers in Large Language Models",
+      "url": "https://doi.org/10.5281/zenodo.19688079",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Why Adaptive Optimizers Underestimate Rare Tokens",
+      "url": "https://arxiv.org/abs/2609.37535",
+      "reason": "duplicate"
+    },
+    {
+      "title": "The Impact of Korean Tokenizers on Hallucination Phenomena in Korean Large Language Models",
+      "url": "https://doi.org/10.29403/li.30.1.6",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Near-Zero Token Embeddings Silently Stall Training in Gated Sequence Models",
+      "url": "https://arxiv.org/abs/2611.04449",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "COMPACT: Common-token Optimized Model Pruning Across Channels and Tokens",
+      "url": "https://doi.org/10.24963/ijcai.2026/641",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Retrofitting Large Language Models with Dynamic Tokenization",
+      "url": "https://doi.org/10.18653/v1/2025.acl-long.1444",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Leviathan: Decoupling Input and Output Representations in Language Models",
+      "url": "https://arxiv.org/abs/2601.22040",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Embeddings Are Overpriced? A Frozen 16 MB Vocabulary for Small and Ternary Language Models",
+      "url": "https://arxiv.org/abs/2610.22428",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "From Contrastive Embeddings to Generative Manifolds: Vocabulary-Free Output Heads for Small Language Models",
+      "url": "https://arxiv.org/abs/2612.17062",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "TIDE: Every Layer Knows the Token Beneath the Context",
+      "url": "https://arxiv.org/abs/2605.06216",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Dynamic Beads: One Tag per Token Sets Code Length, Embedding Size and Layer Depth",
+      "url": "https://doi.org/10.5281/zenodo.24643216",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "From Characters to Tokens: Dynamic Grouping with Hierarchical BPE",
+      "url": "https://doi.org/10.18653/v1/2025.findings-emnlp.595",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Scaling Embedding Layers in Language Models",
+      "url": "https://doi.org/10.52202/085713-1074",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "AI Tokens Meet Critical Minerals: A Mineral-Per-Token Framework Toward Upstream AI Governance and Downstream Diversification",
+      "url": "https://doi.org/10.1109/ghtc71023.2026.11798177",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Vision-centric Token Compression in Large Language Model",
+      "url": "https://doi.org/10.52202/085713-1111",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Geometry Informed Tokenization of Molecules for Language Model Generation",
+      "url": "https://proceedings.mlr.press/v267/li25cn.html",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "The cell as a token: high-dimensional geometry in language models and cell embeddings",
+      "url": "https://doi.org/10.1093/bioinformatics/btaf595",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "A Survey on Vision-Language-Action Models: An Action Tokenization Perspective",
+      "url": "http://arxiv.org/abs/2507.01925",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "EHRAdapt: Adapting Pretrained Language Models to Electronic Health Records with Semantic Priors for Rare Clinical Events",
+      "url": "https://arxiv.org/abs/2609.34007",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "The Evolution of AI: From Classical Machine Learning to Modern Large Language Models",
+      "url": "https://doi.org/10.1109/access.2025.3621344",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Seeing Clearly, Reasoning Confidently: Plug-and-Play Remedies for Vision Language Model Blindness",
+      "url": "https://doi.org/10.1109/cvpr54509.2026.01755",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "The impact of tokenizer selection in genomic language models",
+      "url": "https://doi.org/10.1093/bioinformatics/btaf456",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "TokSuite: Measuring the Impact of Tokenizer Choice on Language Model Behavior",
+      "url": "https://proceedings.mlr.press/v306/altintas26a.html",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "A law of next-token prediction in large language models",
+      "url": "https://doi.org/10.1103/5rn3-49lc",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "TOP-G: Task-Oriented Polyexpert Gemma Prompt-Routed Mixtures of Distilled LoRA Experts and On-Device Training-in-Motion over a 4-bit Gemma 4 Base with Native MLX",
+      "url": "https://doi.org/10.13140/rg.2.2.22757.97764",
+      "reason": "missing_abstract"
+    },
+    {
+      "title": "RouteHijack: Routing-Aware Attack on Mixture-of-Experts LLMs",
+      "url": "https://arxiv.org/abs/2605.02946",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Training Consistent Mixture-of-Experts-Based Prompt Generator for Continual Learning",
+      "url": "https://doi.org/10.1609/aaai.v39i18.34108",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Geometric Routing Enables Causal Expert Control in Mixture of Experts",
+      "url": "https://arxiv.org/abs/2604.14434",
+      "reason": "duplicate"
+    },
+    {
+      "title": "Parameter-Free Mixture of Experts for Black-Box Prompt Tuning",
+      "url": "https://doi.org/10.1109/icassp55912.2026.11463113",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "GMoPE:A Prompt-Expert Mixture Framework for Graph Foundation Models",
+      "url": "http://arxiv.org/abs/2511.03251",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Read Routing Entropy at a Fixed Position: A Cross-Model Study of the Prefix Effect in Mixture-of-Experts Routing",
+      "url": "https://doi.org/10.5281/zenodo.20779602",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Do Instructional Fingerprints Produce Stable Expert-Routing Signatures in a Mixture-of-Experts Model?",
+      "url": "https://doi.org/10.5281/zenodo.22006607",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "RepetitionCurse: Measuring and Understanding Router Imbalance in Mixture-of-Experts LLMs under DoS Stress",
+      "url": "https://proceedings.mlr.press/v306/huang26bc.html",
+      "reason": "duplicate"
+    },
+    {
+      "title": "The Price of Hiding the Route: Lower Bounds and Mechanisms for Routing Privacy in Mixture-of-Experts Inference",
+      "url": "https://arxiv.org/abs/2612.10721",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Heterogeneous Mixture-of-Experts with Cooperative Routing for Text-Based Person Search",
+      "url": "https://doi.org/10.1109/bddm68348.2025.11442179",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Attribute-Aware Mixture-of-Experts Prompting for Visible-Thermal Object Tracking",
+      "url": "https://doi.org/10.1109/ccris71163.2026.11721742",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Debate Agent Router in Mixture of Vision-Language Model Experts for Autonomous Driving",
+      "url": "https://doi.org/10.2139/ssrn.6959429",
+      "reason": "missing_abstract"
+    },
+    {
+      "title": "Multilingual Routing in Mixture-of-Experts",
+      "url": "https://proceedings.iclr.cc/paper_files/paper/2026/hash/1b558190825286a3defcc78d02fa2189-Abstract-Conference.html",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Prefetch-Steered Routing: Deterministic Cache-Aware Expert Selection for Offloaded Mixture-of-Experts Decoding",
+      "url": "https://arxiv.org/abs/2610.34721",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "RouteSizer: Sizing Wide Expert Parallelism from Routing Statistics in Mixture-of-Experts Inference",
+      "url": "https://arxiv.org/abs/2612.28236",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "PT-MoE: An Efficient Finetuning Framework for Integrating Mixture-of-Experts into Prompt Tuning",
+      "url": "https://doi.org/10.52202/085713-2790",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Your Mixture-of-Experts LLM Is Secretly an Embedding Model For Free",
+      "url": "https://proceedings.iclr.cc/paper_files/paper/2025/hash/aed2049f68827943dda5a63b7c4ba0a2-Abstract-Conference.html",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Black-Box Measurements of a Flash-Routed Mixture-of-Experts Language Model on a Mac",
+      "url": "https://doi.org/10.5281/zenodo.24202550",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "Task-Conditioned Routing Signatures in Sparse Mixture-of-Experts Transformers",
+      "url": "https://doi.org/10.5281/zenodo.20417766",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "ScoutRoute: Efficient Mixture-of-Experts Routing Using Internal Language Model Signals",
+      "url": "https://arxiv.org/abs/2610.23443",
+      "reason": "irrelevant"
+    },
+    {
+      "title": "MoMCE: Mixture of Modality and Cue Experts for Multimodal Deception Detection",
+      "url": "https://doi.org/10.1007/978-3-032-36987-1_35",
+      "reason": "missing_abstract"
+    },
+    {
+      "title": "Scalable Prompt Routing via Fine-Grained Latent Task Discovery",
+      "url": "http://arxiv.org/abs/2603.19415",
+      "reason": "duplicate"
     }
   ],
   "papers": [
@@ -5675,6 +7921,507 @@
         "small_scaling"
       ],
       "abstract_snippet": "Low-resource languages challenge multilingual LLMs due to limited high-quality training data, leading to weaker performance on complex reasoning and knowledge tasks. To address this, we propose improving training data quality through data synthesis, moving beyond simple resource scaling. First, we introduce SynTrans, which translates high-quality, knowledge-rich English data into low-resource lang"
+    },
+    {
+      "title": "Calibrating WEAT Against Anisotropy: ZCA Whitening as a Geometric Pre-Processing Step for Embedding Association Tests",
+      "authors": [
+        "Seitaro Ono",
+        "Senna Ross",
+        "Jun Saiki"
+      ],
+      "year": 2026,
+      "source_id": "2608.06908",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2608.06908",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:15Z",
+      "themes": [
+        "byte_lm",
+        "wave1_i21_i16"
+      ],
+      "abstract_snippet": "We propose Zero-phase Component Analysis (ZCA) whitening as a geometric pre-processing step for the Word Embedding Association Test (WEAT). WEAT is a bias measurement method widely used in both computational social science and AI fairness research. It relies on cosine similarity as a measure of semantic association, which assumes that the embedding space is approximately isotropic. However, prior "
+    },
+    {
+      "title": "Latent Prototype Routing: Achieving Near-Perfect Load Balancing in Mixture-of-Experts",
+      "authors": [
+        "Jiajie Yang"
+      ],
+      "year": 2025,
+      "source_id": "2506.21328",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2506.21328",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:15Z",
+      "themes": [
+        "routing_ood",
+        "wave1_i18"
+      ],
+      "abstract_snippet": "Mixture-of-Experts (MoE) architectures have emerged as a key strategy for scaling large language models (LLMs) efficiently. However, current MoE systems suffer from severe load imbalance, where only a small subset of experts is consistently activated during training and inference, leading to significant underutilization of model capacity and computational resources. In this work, we revisit expert"
+    },
+    {
+      "title": "Understanding and Exploiting Anisotropy in Post-Training",
+      "authors": [
+        "Samyak Jha",
+        "Harshvardhan Saini",
+        "Yizhen Liao",
+        "Yiming Tang",
+        "Dianbo Liu"
+      ],
+      "year": 2026,
+      "source_id": "2609.32792",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2609.32792",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:17Z",
+      "themes": [
+        "cl_adapters",
+        "wave1_i21_i16"
+      ],
+      "abstract_snippet": "LLM post-training combines supervised fine-tuning (SFT), a mode-covering forward-KL objective, with reinforcement learning (RL), a mode-seeking reverse-KL objective. Frequency-weighted likelihood training leaves a well-known signature: \\emph{anisotropy}, in which a few residual channels carry disproportionately large activations. Anisotropy is widely documented and usually treated as a defect, yet"
+    },
+    {
+      "title": "PMR: MoE Routing with Shared Prototypes and Congestion Pricing",
+      "authors": [
+        "Wending Wang",
+        "Binqi Huang",
+        "Ju'an Li",
+        "Yu Guo",
+        "Lei Duan",
+        "Yuqi Ouyang",
+        "Dengchun Li"
+      ],
+      "year": 2026,
+      "source_id": "2611.19413",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2611.19413",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:18Z",
+      "themes": [
+        "routing_ood",
+        "wave1_i18"
+      ],
+      "abstract_snippet": "Conventional linear routers in sparse mixture-of-experts models select experts directly from token-expert matching scores, coupling input matching with expert allocation. We propose Prototype-Mediated Routing (PMR), a two-stage router with shared prototypes. PMR first computes each token's distribution over prototypes, then uses it to mix prototype-conditioned expert distributions according to the"
+    },
+    {
+      "title": "Representation Collapse in Sequential Post-Training of Large Language Models",
+      "authors": [
+        "Yichen Liu",
+        "Mingyu Chen",
+        "Hao Wang",
+        "Xiaoran Xu",
+        "Chenxi Lin",
+        "Rui Zhang",
+        "Yutong Zhou",
+        "Yuxin Yang",
+        "Jiarui Wu",
+        "Wei Sun"
+      ],
+      "year": 2026,
+      "source_id": "2605.30524",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2605.30524",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:20Z",
+      "themes": [
+        "cl_adapters",
+        "wave1_i21_i16"
+      ],
+      "abstract_snippet": "Large language models are now adapted through chains of post-training stages rather than through a single instruction-tuning pass. This paper studies whether such sequential post-training gradually compresses internal representations into low-rank, anisotropic, and homogeneous feature spaces. We define a measurement suite for hidden states, logits, token trajectories, and LoRA updates, and we use "
+    },
+    {
+      "title": "ACE: Adaptive Calibration-Free Expert Skipping for MoE-based LLMs",
+      "authors": [
+        "Zukang Xu",
+        "Zhixiong Zhao",
+        "Xing Hu",
+        "Jiangyong Yu",
+        "Houji Wen",
+        "Jun Li",
+        "Zhe Jiang",
+        "Dawei Yang"
+      ],
+      "year": 2026,
+      "source_id": "2609.05228",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2609.05228",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:22Z",
+      "themes": [
+        "routing_ood",
+        "wave1_i18"
+      ],
+      "abstract_snippet": "Mixture-of-Experts (MoE) architectures provide an efficient paradigm for scaling large language models (LLMs), yet fixed top-k routing activates the same number of expert slots for every token, causing substantial redundant computation. Existing expert-skipping methods often rely on router confidence, calibration data, or additional training, and therefore cannot reliably estimate the actual contr"
+    },
+    {
+      "title": "Reconsidering Degeneration of Token Embeddings with Definitions for Encoder-based Pre-trained Language Models",
+      "authors": [
+        "Zhang, Ying",
+        "Dongyuan Li",
+        "Manabu Okumura"
+      ],
+      "year": 2026,
+      "source_id": "W4403576120",
+      "api_source": "openalex",
+      "url": "https://openreview.net/forum?id=3liQS0NptI",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:23Z",
+      "themes": [
+        "byte_lm",
+        "wave1_i21_i16"
+      ],
+      "abstract_snippet": "Learning token embeddings based on token co-occurrence statistics has proven effective for both pre-training and fine-tuning in natural language processing. However, recent studies have pointed out that the distribution of learned embeddings degenerates into anisotropy (i.e., non-uniform distribution), and even pre-trained language models (PLMs) suffer from a loss of semantics-related information "
+    },
+    {
+      "title": "Depth-Aware Sensitivity Analysis of Mixture-of-Experts Models via Magnitude-Based Expert Masking",
+      "authors": [
+        "Pradeep Kumar Sharma",
+        "Shantanu Godbole",
+        "Hritvik Shrivastava"
+      ],
+      "year": 2026,
+      "source_id": "2608.13565",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2608.13565",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:24Z",
+      "themes": [
+        "routing_ood",
+        "wave1_i18"
+      ],
+      "abstract_snippet": "Mixture-of-Experts (MoE) architectures scale large language models (LLMs) while preserving computational efficiency through sparse activation. Despite their widespread adoption, the relative importance of individual MoE layers remains insufficiently characterized, particularly for model compression. This paper presents a systematic layer-wise sensitivity analysis of the Qwen3.6-35B-A3B model (40 M"
+    },
+    {
+      "title": "Variance-Restored Associative Right-Whitening for Continual Low-Rank Adaptation of Large Language Models",
+      "authors": [
+        "YongShun Wang",
+        "Yong Ma"
+      ],
+      "year": 2026,
+      "source_id": "2612.12461",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2612.12461",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:26Z",
+      "themes": [
+        "cl_adapters",
+        "wave1_i21_i16"
+      ],
+      "abstract_snippet": "Rehearsal-free continual low-rank adaptation (LoRA) of large language models (LLMs) with static backbone merging must curb forgetting without eroding foundational skills such as mathematical reasoning. Parameter-space heuristics ignore historical input geometry, whereas dense input-covariance whitening demands $30.5$ GiB of persistent state on $8\\text{B}$ models and freezes $\\mathbf{A}_t$, limitin"
+    },
+    {
+      "title": "Learning Without Looking Back: Spherical Prototype Routing and Chebyshev Adaptation for Domain-Incremental Learning",
+      "authors": [
+        "Soham Lahiri",
+        "Bikash Santra"
+      ],
+      "year": 2026,
+      "source_id": "2612.17312",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2612.17312",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:29Z",
+      "themes": [
+        "routing_ood",
+        "wave1_i18"
+      ],
+      "abstract_snippet": "Domain-incremental learning (DIL) requires adapting to sequential domains without catastrophic forgetting or access to domain identities at inference. We propose ScePA, a rehearsal-free framework that integrates spherical prototype-based domain routing with parameter-efficient continual adaptation. First, our k-nearest-neighbor Domain Spherical Codebooks (kNN-DSC) identify domains by aggregating t"
+    },
+    {
+      "title": "AMAQ: Adaptive Mixed-bit Activation Quantization for Collaborative Parameter Efficient Fine-tuning",
+      "authors": [
+        "Yurun Song",
+        "Zhuoyi Yang",
+        "Ian G. Harris",
+        "Sangeetha Abdu Jyothi"
+      ],
+      "year": 2025,
+      "source_id": "2510.05468",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2510.05468",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:30Z",
+      "themes": [
+        "cl_adapters",
+        "wave1_i21_i16"
+      ],
+      "abstract_snippet": "Large Language Models (LLMs) are scaling rapidly, creating significant challenges for collaborative server client distributed training, particularly in terms of communication efficiency and computational overheads. To address these challenges, we implement Parameter-efficient Split Learning, which effectively balances efficiency and performance for collaborative training on low-resource devices. T"
+    },
+    {
+      "title": "NEST: Tackling Dataset-Level Distribution Shifts via Regime-Oriented Mixture-of-Experts",
+      "authors": [
+        "Lanhao Li",
+        "Bingshu Xie",
+        "Lijun Sun",
+        "Xin Xue",
+        "Haoyi Zhou",
+        "Jianxin Li"
+      ],
+      "year": 2026,
+      "source_id": "2607.06607",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2607.06607",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:31Z",
+      "themes": [
+        "routing_ood",
+        "wave1_i18"
+      ],
+      "abstract_snippet": "Accurate long-term forecasting in complex systems is frequently compromised by dataset-level distribution shifts, where diverse underlying behavioral modes and evolving system states drive the dynamic multivariate time-series. While existing methods predominantly focus on local temporal shifts, they fail to explicitly model the global structural challenge where datasets are composites of distinct "
+    },
+    {
+      "title": "Cross-Attentive Bayesian Low-Rank Adaptation for Multimodal Uncertainty Estimation",
+      "authors": [
+        "Habibeh Naderi",
+        "Behrouz Haji Soleimani",
+        "Stan Matwin"
+      ],
+      "year": 2026,
+      "source_id": "2604.16657",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2604.16657",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:33Z",
+      "themes": [
+        "cl_adapters",
+        "wave1_i21_i16"
+      ],
+      "abstract_snippet": "Parameter-efficient fine-tuning (PEFT) enables efficient adaptation of frozen language models, but most PEFT methods remain deterministic or unimodal, limiting their reliability in low-resource audio-text settings where uncertainty depends on both linguistic evidence and acoustic conditions. We introduce SPECTRA (Stochastic Posterior Estimation with Cross-modal Token-level Rank Adaptation), a mult"
+    },
+    {
+      "title": "Scalable Prompt Routing via Fine-Grained Latent Task Discovery",
+      "authors": [
+        "Yunyi Zhang",
+        "Soji Adeshina",
+        "Sheng Guan",
+        "Ashwin Ganesh",
+        "Zhen Han",
+        "Vassilis N. Ioannidis",
+        "Huzefa Rangwala",
+        "George Karypis"
+      ],
+      "year": 2026,
+      "source_id": "2603.19415",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2603.19415",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:34Z",
+      "themes": [
+        "routing_ood",
+        "wave1_i18"
+      ],
+      "abstract_snippet": "Prompt routing dynamically selects the most appropriate large language model from a pool of candidates for each query, optimizing performance while managing costs. As model pools scale to include dozens of frontier models with narrow performance gaps, existing approaches face significant challenges: manually defined task taxonomies cannot capture fine-grained capability distinctions, while monolit"
+    },
+    {
+      "title": "NG-LoRA: Closed-Form Natural-Gradient Low-Rank Adaptation for Large Language Models",
+      "authors": [
+        "Yan Wen",
+        "Zhaolu Kang",
+        "Siheng Wang",
+        "Shenghao Fu",
+        "Guang Yang",
+        "Chenhao Wei",
+        "Lingyu Jiang",
+        "Zhengtao Yao"
+      ],
+      "year": 2026,
+      "source_id": "2612.31559",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2612.31559",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:36Z",
+      "themes": [
+        "cl_adapters",
+        "wave1_i21_i16"
+      ],
+      "abstract_snippet": "Low-rank adaptation (LoRA) and its variants have become the dominant paradigm for parameter-efficient fine-tuning (PEFT) of large language models. Existing data-aware initialization methods typically rely on a single signal--the pretrained weights, activation covariance, or gradient--when choosing the starting point for adapter optimization. We introduce NG-LoRA, which obtains the adapter factors "
+    },
+    {
+      "title": "Geometric Routing Enables Causal Expert Control in Mixture of Experts",
+      "authors": [
+        "Ivan Ternovtsii",
+        "Yurii Bilak"
+      ],
+      "year": 2026,
+      "source_id": "2604.14434",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2604.14434",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:38Z",
+      "themes": [
+        "routing_ood",
+        "wave1_i18"
+      ],
+      "abstract_snippet": "Sparse Mixture-of-Experts (MoE) models scale parameters while fixing active computation per token, but the specialization of individual experts remains opaque. In a companion paper we showed that routing topology is quality-neutral: five structurally different configurations converge to statistically equivalent language modeling quality. Here we show that expert identity is nonetheless causally me"
+    },
+    {
+      "title": "M-PFT: Angular Margin for Calibrated Prompt-Tuning of Fine-Tuned Vision-Language Models",
+      "authors": [
+        "Shihab Aaqil Ahamed",
+        "Mohamed Ansaff",
+        "Nang Khin Myat Lay Phyu",
+        "Udaya Sampath K. Perera Miriya Thanthrige",
+        "Chamira U. S. Edussooriya",
+        "Ranga Rodrigo",
+        "Muhammad Haris Khan"
+      ],
+      "year": 2026,
+      "source_id": "2610.39861",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2610.39861",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:39Z",
+      "themes": [
+        "cl_adapters",
+        "wave1_i21_i16"
+      ],
+      "abstract_snippet": "Prompt-tuning has emerged as a parameter-efficient technique for adapting large-scale vision-language models (VLMs) to downstream tasks while keeping the pre-trained weights frozen. However, prompt-tuned VLMs often suffer from a base-to-novel dual miscalibration problem, where models typically show underconfidence on base classes and overconfidence on novel classes. Current VLM calibration approac"
+    },
+    {
+      "title": "Spend Experts Where You Are Unsure: Confidence-Adaptive Routing for Mixture-of-Experts LoRA",
+      "authors": [
+        "Tom Saliencro",
+        "Rohan Desai",
+        "Priya Nair",
+        "Maya Lindqvist",
+        "Daniel Whitmore"
+      ],
+      "year": 2026,
+      "source_id": "2607.26052",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2607.26052",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:40Z",
+      "themes": [
+        "routing_ood",
+        "wave1_i18"
+      ],
+      "abstract_snippet": "Mixture-of-Experts (MoE) variants of Low-Rank Adaptation (LoRA) route every token to a fixed number of experts $k$. Tokens differ in how uncertain the model is about them, so a single k over-spends on easy tokens and under-serves hard ones. We observe that the router's output distribution is already a per-token uncertainty signal: peaked mass indicates confidence, while a flat distribution indicat"
+    },
+    {
+      "title": "A Systematic Comparison of Multilingual Interpretability Methods Reveals Anisotropy-Driven Failures",
+      "authors": [
+        "Oskar Holmström",
+        "Marcel Bollmann",
+        "Marco Kuhlmann"
+      ],
+      "year": 2026,
+      "source_id": "2609.04819",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2609.04819",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:42Z",
+      "themes": [
+        "byte_lm",
+        "wave1_i21_i16"
+      ],
+      "abstract_snippet": "Multilingual language models develop shared cross-lingual representations, and various interpretability methods claim to quantify this sharing. These methods have been developed largely in isolation, and when they disagree, it is unclear whether the disagreement reflects a property of the model or an artifact of the measurement. We compare four sharing metrics (CKA, ANC, GMM dominance per token, a"
+    },
+    {
+      "title": "SpikeMoE: Brain-Inspired Competitive Routing for Flexible Spiking Mixture-of-Experts",
+      "authors": [
+        "Xiaoli Liu",
+        "Yujie Liang",
+        "Jialin Li",
+        "Chenxiao Dou",
+        "Malu Zhang"
+      ],
+      "year": 2026,
+      "source_id": "2610.01418",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2610.01418",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:45Z",
+      "themes": [
+        "routing_ood",
+        "wave1_i18"
+      ],
+      "abstract_snippet": "Spiking Neural Networks (SNNs) enable event-driven computation through biologically inspired dynamics at the neuronal scale, while Mixture-of-Experts (MoE) perform conditional computation through expert selection at the model scale. Integrating their strengths offers potential for flexible neural architectures. A key challenge, however, lies in designing an expert selection mechanism based on spik"
+    },
+    {
+      "title": "Adaptive SLM-Based Guardrails via Hybrid Loss LoRA Fine-tuning for Adversarial Robustness",
+      "authors": [
+        "Tran Sinh Phuong Pham"
+      ],
+      "year": 2026,
+      "source_id": "2612.12682",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2612.12682",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:45Z",
+      "themes": [
+        "cl_adapters",
+        "wave1_i21_i16"
+      ],
+      "abstract_snippet": "This work presents a lightweight adaptive guardrail framework that combines supervised contrastive learning with cross-entropy loss through a novel hybrid objective, enabling rapid adaptation to new threats while maintaining computational efficiency. The proposed approach leverages a small language model as a frozen feature extractor using an optimal intermediate layer, then applies Low-Rank Adapt"
+    },
+    {
+      "title": "Separation and Collaboration: Two-Level Routing Grouped Mixture-of-Experts for Multi-Domain Continual Learning",
+      "authors": [
+        "Jialu Zhou",
+        "Dianxi Shi",
+        "Shaowu Yang",
+        "Xinyu Wei",
+        "Mingyue Yang",
+        "Leqian Li",
+        "Mengzhu Wang",
+        "Chunping Qiu"
+      ],
+      "year": 2025,
+      "source_id": "2508.07738",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2508.07738",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:47Z",
+      "themes": [
+        "routing_ood",
+        "cl_adapters",
+        "wave1_i18"
+      ],
+      "abstract_snippet": "Multi-Domain Continual Learning (MDCL) acquires knowledge from sequential tasks with shifting class sets and distribution. Despite the Parameter-Efficient Fine-Tuning (PEFT) methods can adapt for this dual heterogeneity, they still suffer from catastrophic forgetting and forward forgetting. To address these challenges, we propose a Two-Level Routing Grouped Mixture-of-Experts (TRGE) method. Firstl"
+    },
+    {
+      "title": "All Circuits Lead to Rome: Rethinking Functional Anisotropy in Circuit and Sheaf Discovery for LLMs",
+      "authors": [
+        "Xi Chen",
+        "Mingyu Jin",
+        "Jingcheng Niu",
+        "Yutong Yin",
+        "Jinman Zhao",
+        "Bangwei Guo",
+        "Dimitris N. Metaxas",
+        "Zhaoran Wang",
+        "Yutao Yue",
+        "Gerald Penn"
+      ],
+      "year": 2026,
+      "source_id": "2605.12671",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2605.12671",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:48Z",
+      "themes": [
+        "byte_lm",
+        "wave1_i21_i16"
+      ],
+      "abstract_snippet": "In this paper, we present empirical and theoretical evidence against a central but largely implicit assumption in circuit and sheaf discovery (CSD), which we term the Functional Anisotropy Hypothesis: the idea that functions in large language models (LLMs) are localised to a unique or near-unique internal mechanism. We show that a single LLM task can instead be supported by multiple, structurally "
+    },
+    {
+      "title": "AdapterMoE: A Two-Stage Hard-Routing Mixture-of-Experts Architecture for Multi-Crop Disease Recognition with Calibrated Rejection and Incremental Learning",
+      "authors": [
+        "Pin-Hsun Huang",
+        "Shaou-Gang Miaou"
+      ],
+      "year": 2026,
+      "source_id": "2608.08808",
+      "api_source": "arxiv",
+      "url": "https://arxiv.org/abs/2608.08808",
+      "http_status": 200,
+      "checked_at_utc": "2026-12-29T23:32:50Z",
+      "themes": [
+        "routing_ood",
+        "wave1_i18"
+      ],
+      "abstract_snippet": "Timely crop-disease identification is critical to food security. Multi-crop recognition suits Mixture-of-Experts (MoE), but conventional soft-routing MoE learns crop assignment freely end-to-end, letting a few experts dominate (expert collapse) with no semantic correspondence to crops, and facing high retraining costs, unstable rejection of non-target inputs, and a saturated accuracy ceiling. We s"
     }
   ]
 }
