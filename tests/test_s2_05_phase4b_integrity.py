@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -131,6 +132,30 @@ def test_custom_base_checkpoint_sha_flags_exposed():
     opts = {opt for action in parser._actions for opt in action.option_strings}
     assert "--base-checkpoint-sha256" in opts
     assert "--allow-unverified-base" in opts
+    args = parser.parse_args(
+        [
+            "--base-checkpoint", "custom.npz",
+            "--base-checkpoint-sha256", "a" * 64,
+            "--allow-unverified-base",
+        ]
+    )
+    cfg = p4b.config_from_args(args, parser)
+    assert cfg.base_checkpoint_sha256 == "a" * 64
+    assert cfg.allow_unverified_base is True
+
+
+def test_custom_base_checkpoint_rejects_malformed_sha(tmp_path: Path):
+    ckpt = tmp_path / "custom_base.safetensors"
+    ckpt.write_bytes(b"fake-checkpoint-bytes")
+    cfg = p4b.Phase4bConfig(
+        arm="B0",
+        seed=13,
+        base_checkpoint=str(ckpt),
+        base_checkpoint_sha256="not-a-64-hex-sha",
+        run_dir=str(tmp_path),
+    )
+    with pytest.raises(p4b.Phase4bError, match="64-hex"):
+        p4b._resolve_base_path(cfg)
 
 
 def test_custom_base_checkpoint_no_self_attestation_in_source():
@@ -229,6 +254,72 @@ def test_build_model_custom_file_accepts_explicit_sha_and_opt_in(tmp_path: Path,
     _, _, info_opt = p4b.build_model(cfg_opt, device="cpu", base_path=str(ckpt))
     assert calls[-1] == (None, False)
     assert info_opt["base"]["sha_verified"] is False
+
+
+def test_build_model_custom_file_mismatched_sha_raises(tmp_path: Path, monkeypatch):
+    """A wrong caller sha must fail loud; build_model must never self-attest."""
+    ckpt = tmp_path / "custom_base.safetensors"
+    ckpt.write_bytes(b"fake-checkpoint-bytes")
+    actual_sha = hashlib.sha256(ckpt.read_bytes()).hexdigest()
+    captured = {}
+    fake_model = SimpleNamespace(
+        to=lambda *a, **kw: None,
+        train=lambda *a, **kw: None,
+        parameters=lambda: [],
+        named_parameters=lambda: [],
+    )
+    fake_stack = SimpleNamespace(
+        router=SimpleNamespace(
+            config=SimpleNamespace(warmup_steps=0), num_parameters=lambda: 0
+        ),
+        expert_parameter_count=lambda: 0,
+        active_expert_parameter_count=lambda: 0,
+        num_parameters=lambda: 0,
+    )
+
+    def verifying_load(model, path, *, expected_sha256=None, verify_sha=True):
+        captured["expected_sha256"] = expected_sha256
+        captured["verify_sha"] = verify_sha
+        digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        if verify_sha and expected_sha256 is not None and digest != expected_sha256:
+            raise p4b.hub.HubCorruptionError(
+                f"base checkpoint sha256 {digest[:12]} != pinned {expected_sha256[:12]}"
+            )
+        return {
+            "path": str(path),
+            "base_sha256": digest,
+            "step": 0,
+            "stream_pos": 0,
+            "param_count": 1,
+            "base_optimizer_entries_ignored": 0,
+        }
+
+    def no_self_attest(path, *a, **kw):
+        raise AssertionError("build_model must not hash the file to self-attest")
+
+    monkeypatch.setattr(p4b.pretrain, "torch", SimpleNamespace())
+    monkeypatch.setattr(p4b.cl_train, "build_model", lambda *a, **kw: fake_model)
+    monkeypatch.setattr(p4b.moe_arms, "build_arm_stack", lambda *a, **kw: fake_stack)
+    monkeypatch.setattr(p4b.cl_train, "load_base_weights", verifying_load)
+    monkeypatch.setattr(p4b.hub, "sha256_file", no_self_attest)
+
+    bad_cfg = p4b.Phase4bConfig(
+        arm="B0", seed=13, base_checkpoint=str(ckpt),
+        base_checkpoint_sha256="0" * 64, run_dir=str(tmp_path),
+    )
+    with pytest.raises(p4b.hub.HubCorruptionError):
+        p4b.build_model(bad_cfg, device="cpu", base_path=str(ckpt))
+    assert captured["expected_sha256"] == "0" * 64
+    assert captured["verify_sha"] is True
+
+    good_cfg = p4b.Phase4bConfig(
+        arm="B0", seed=13, base_checkpoint=str(ckpt),
+        base_checkpoint_sha256=actual_sha.upper(), run_dir=str(tmp_path),
+    )
+    _, _, info = p4b.build_model(good_cfg, device="cpu", base_path=str(ckpt))
+    assert captured["expected_sha256"] == actual_sha
+    assert captured["verify_sha"] is True
+    assert info["base"]["sha_verified"] is True
 
 
 # ---------------------------------------------------------------------------
