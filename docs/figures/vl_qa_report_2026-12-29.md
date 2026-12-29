@@ -1,0 +1,37 @@
+# Visual QA Report — S5 Figures & Technical Report PDF (2026-12-29)
+
+- **Branch:** `wip/swarm-s5-visuals-paper`
+- **Inspected revisions:**
+  - Round 1 (baseline): `751ca78` (figures) / `868296e` (PDF)
+  - Round 2 (post-fix, final): **`dfcf3be9b93d5679ece8fd0980662c1104b8350e`**
+- **Inspection method:**
+  - `opencode/nemotron-3.5-super-vl-free` in both `archlinux` and `mac_m4` OpenCode runtimes either lacked image-input support (`archlinux`, fell back to PIL pixel/layout audit) or hit the OpenCode free usage limit (`mac_m4`).
+  - Final pixel-level multimodal inspection of all figures and all 5 rendered PDF pages was therefore performed directly via Antigravity (`gemini-helium`) native multimodal `read_file` on the PNGs and PDF page images.
+- **Overall final verdict:** **PASS** (all 5 figures verified clean or honestly marked unavailable; all 5 PDF pages PASS with 0 layout/clipping defects).
+
+## Round 1 → Round 2 Defects Found & Fixed
+
+| Artifact | Round 1 Verdict | Defect Found (Visual + Scientific) | Fix Applied in `dfcf3be` | Round 2 Verdict |
+|---|---|---|---|---|
+| `fig1_bpb_curves.png` | `MINOR_FIX` | Legend on far right became tiny at PDF `\textwidth`; `FW_RET` error bars extended past axis frame (`1.34–1.44`). | Moved legend below panels (`ncol=3`, larger font); expanded `FW_RET` ylim to `1.32–1.46` so all error bars fit cleanly. | **`PASS`** |
+| `fig2_routing_accuracy.png` | **`FAIL`** | **All 6 heatmap panels were completely blank/white** (JSON key mismatch: renderer queried `T1`/`FW_RET` instead of `T1_eval`/`fw_retain_eval`). Subtitle overlapped suptitle. | Fixed schema lookup + added non-empty assertion; hatched `n/a` rows for the 3 joint oracle arms; separated suptitle/subtitle vertically. Each panel now shows **24 populated slot cells across 6/9 arms**. | **`PASS`** |
+| `fig3_e49_byte_clique.png` | `PASS` | Intentional no-data card (`UNAVAILABLE_EXPLICIT`); no E49/byte-embedding artifact found in inspected HF inventory. | Retained as-is (no fabricated numbers). | **`PASS`** |
+| `fig4_lora_dw_cosine.png` | `PASS` | Clear matching-slot heatmap; cross-slot entries intentionally masked. PDF numbering shifted (`Figure 3`) because `fig3` was omitted. | Cross-labeled source PNG filename in PDF caption (`source: fig4_lora_dw_cosine.png`). | **`PASS`** |
+| `fig5_runtime_and_opt_speedup.png` | `PASS` | Clean horizontal stacked bars; legacy runs omit `eval_elapsed_s` (shown as gray unallocated residual). | Cross-labeled source PNG filename in PDF caption (`source: fig5_runtime_and_opt_speedup.png`). | **`PASS`** |
+| `tmt3_phase35_5_report.pdf` (5 pp.) | `MINOR_FIX` | Sparse trailing Page 5; missing source filename cross-labels; 0 verified external citations. | Stacked `fig4` + `fig5` cleanly on Page 4; added 3 verified citations from `origin/wip/swarm-s4-papers:docs/research/verified_papers.json`; recompiled via `tectonic 0.17.0` (0 warnings, 0 errors; 64/64 grounding checks PASS). | **`PASS`** |
+
+## Per-Page Final PDF Inspection (`dfcf3be`, 5 pages, 1.30 MB)
+
+- **Page 1 (`PASS`):** Title, abstract, Sections 1 & 2, balanced margins, crisp typography, zero overflow.
+- **Page 2 (`PASS`):** Table 1 + `fig1_bpb_curves.png` — readable bottom legend, zero error-bar clipping on `FW_RET`, clean axis labels.
+- **Page 3 (`PASS`):** `fig2_routing_accuracy.png` — all 6 heatmaps populated with crisp counts, hatched `n/a` rows for joint arms, zero title overlap; Sections 3.2 & 4 prose cleanly formatted.
+- **Page 4 (`PASS`):** `fig4_lora_dw_cosine.png` and `fig5_runtime_and_opt_speedup.png` stacked cleanly with readable captions and source PNG cross-labels.
+- **Page 5 (`PASS`):** Runtime summary, Section 5 Limitations & Missing Evidence, Section 6 Verified References (3 verified arXiv citations: `2507.19887`, `2504.14727`, `2509.00679`).
+
+## Key Scientific Observations Visible in Plots
+
+1. **T1 routing split in reserve arms (`fig2`):** `CL_rsv_s0`, `CL_rsv_s2`, and `CL_rsv_het_r32_s0` route `T1` slices `2 → slot 0, 1 → slot 3` (whereas `CL_frozen_s0/s1` and `CL_rsv_rev_s0` route `3/3 → slot 0`).
+2. **Prose-to-T3 routing effect (`fig2`):** Across every continual-learning arm, `probes_eval` (`6/6`) routes to whichever slot owns `T3` (`slot 3` in forward arms, `slot 0` in reverse arm `CL_rsv_rev_s0`), while `FW_RET` (`3/3`) and `SYNTH` (`256/256`) stay on `slot 1`.
+3. **High matching-slot LoRA `ΔW` similarity (`fig4`):** Frozen-s0 vs Reserve-s0 matching-slot cosines are `0.99`, `0.86`, `0.87`, `0.97` (slots `0–3`); Frozen-s0 vs Arm 4 `r32` are `0.80`, `0.86`, `0.87`, `0.97`; Reserve-s0 vs Arm 4 are `0.81`, `1.00`, `1.00`, `1.00`.
+4. **Runtime schema gap & Arm 4 speed (`fig5`):** Arm 4 (`2622.1 s`) is ~10–13% faster than P5-O1 reserve runs (`2913.6–3021.8 s`) and is the only archived run JSON that records `eval_elapsed_s` separately (`training` + `evaluation (recorded)` + `unallocated elapsed / overhead`).
+5. **Explicitly missing evidence:** `prefix_len 64→1024` sweep matrices, E49 byte-embedding artifact (`fig3`), and `#44–#47` CPU benchmark deltas (pending S1) remain honestly unplotted and documented.
