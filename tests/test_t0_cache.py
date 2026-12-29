@@ -27,7 +27,7 @@ def benchmark(root, *, centered=True):
     for i, path in enumerate([cl / f"t{k}.txt" for k in (1, 2, 3)] +
                              [cl / "fw_retain_eval.txt", ev / "probe_a.txt", shift / "probe_s.txt"]):
         blob = "".join(f"d{i}r{j:05d}x " for j in range(13000)).encode()[:128000]
-        path.write_bytes((path.read_bytes() + b"\n\n" if i < 3 else b"") + blob)
+        path.write_bytes(blob)
     args = p35.build_parser().parse_args([
         "--mode", "cl_eval", "--cl-arm", "B2_PROTO",
         "--data-dir", str(_make_fake_upcycle_dir(root)), "--cl-data-dir", str(cl),
