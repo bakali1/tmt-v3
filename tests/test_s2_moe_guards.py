@@ -152,14 +152,16 @@ def test_sanitize_slot_state_validates_dimensions_and_expert_bounds():
 
 @requires_torch
 def test_apply_adapter_package_does_not_mutate_host_on_invalid_slot_state(tmp_path):
+    from dataclasses import replace
+
     model = pretrain.ArmModel(_tiny_cfg())
     stack = arms.build_arm_stack(model, "B2_PROTO", seed=0)
     pkg_path = tmp_path / "pkg.npz"
     package.save_adapter_package(
         pkg_path,
         stack=stack,
-        base_checkpoint={"sha256": "0" * 64},
-        lora_config={},
+        base_checkpoint={"tag": "base", "sha256": "0" * 64},
+        lora_config={"rank": 16, "alpha": 32.0},
     )
     pkg = package.load_adapter_package(pkg_path)
     # Snapshot host state before applying malformed slot_state
@@ -169,20 +171,13 @@ def test_apply_adapter_package_does_not_mutate_host_on_invalid_slot_state(tmp_pa
     }
     before_assignment = list(stack.slots.assignment)
     before_slot_of = list(stack.slots.slot_of)
-    bad_pkg = package.AdapterPackage(
-        experts=pkg.experts,
-        router=pkg.router,
-        metadata=pkg.metadata,
-        active_mask=pkg.active_mask,
-        proto=pkg.proto,
+    bad_pkg = replace(
+        pkg,
         slot_state={
             "slots": stack.slots.slots,
             "assignment": list(stack.slots.assignment),
             "slot_of": [0],  # undersized!
         },
-        router_config=pkg.router_config,
-        core_version_hash=pkg.core_version_hash,
-        tag=pkg.tag,
     )
     flushed = []
     orig_flush = stack.slots.flush
