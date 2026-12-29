@@ -1,0 +1,20 @@
+TMT Phase 3.5-5 report verification
+===================================
+
+Number grounding: PASS, 64/64 checks passed, tolerance 1e-3.
+Command: /tmp/tmt3_swarm_wt/.venv/bin/python tools/verify_report_numbers.py
+
+PDF compilation: PASS, tectonic exit status 0.
+Command: /tmp/tmt3_swarm_wt/bin/tectonic -p -r 2 -o docs/paper docs/paper/tmt3_phase35_5_report.tex
+Output: 5 pages; 1,199,500 bytes. Final compilation emitted no warnings or errors.
+
+Page renders: 150 DPI, 1275 x 1650 pixels each.
+/tmp/tmt3_swarm_wt/s5-paper-pages/page_01.png
+/tmp/tmt3_swarm_wt/s5-paper-pages/page_02.png
+/tmp/tmt3_swarm_wt/s5-paper-pages/page_03.png
+/tmp/tmt3_swarm_wt/s5-paper-pages/page_04.png
+/tmp/tmt3_swarm_wt/s5-paper-pages/page_05.png
+
+Secret scan: PASS using a temporary Bash 3.2-compatible copy of tools/check_secrets.sh.
+The repository script was not modified. Stock macOS Bash 3.2 rejects its `${f,,}` syntax;
+the temporary copy uses `tr` for lowercase conversion and scans the staged tracked files.
