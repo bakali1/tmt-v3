@@ -161,6 +161,53 @@ def test_corrupt_reopen_allows_only_one_reupload_never_third(tmp_path: Path):
     assert q2.entries()[0].state == sync.FAILED
 
 
+def test_crash_window_5_after_second_upload_mismatch_never_uploads_third(tmp_path: Path):
+    import hashlib
+
+    ckpt = tmp_path / "ckpt5.npz"
+    payload = b"checkpoint-bytes-5"
+    ckpt.write_bytes(payload)
+    sha = hashlib.sha256(payload).hexdigest()
+    q_path = tmp_path / "sync_queue_5.ndjson"
+
+    class _Remote:
+        def __init__(self):
+            self.uploads = 0
+
+        def upload(self, manifest, source):
+            self.uploads += 1
+
+        def verify(self, manifest):
+            # Upload #1 and #2 mismatch; #3 would succeed if ever called.
+            return self.uploads >= 3
+
+    remote = _Remote()
+    manifest = sync.hub.Manifest(
+        tag="t0", sha256=sha, size_bytes=len(payload)
+    )
+    q1 = sync.SyncQueue(q_path, policy=sync.SyncPolicy.pretraining())
+    q1.enqueue(manifest, path=str(ckpt), promoted=True)
+
+    # Simulate KeyboardInterrupt right after upload #2 mismatches, before _append(FAILED).
+    orig_record_failure = q1._record_failure
+
+    def _interrupt_before_failed(s, exc, *, clock):
+        raise KeyboardInterrupt("crash before FAILED append")
+
+    q1._record_failure = _interrupt_before_failed
+    with pytest.raises(KeyboardInterrupt):
+        q1.drain(remote, budget_s=10.0, hub_dir=None)
+    assert remote.uploads == 2
+    q1._record_failure = orig_record_failure
+
+    # Reopen and drain: MUST transition straight to terminal FAILED with 0 new uploads!
+    q2 = sync.SyncQueue(q_path, policy=sync.SyncPolicy.pretraining())
+    report = q2.drain(remote, budget_s=10.0, hub_dir=None)
+    assert remote.uploads == 2
+    assert report.synced == []
+    assert q2.entries()[0].state == sync.FAILED
+
+
 # ---------------------------------------------------------------------------
 # #70 (W2-03): corpus._write_sample rejects path traversal & symlink escape
 # ---------------------------------------------------------------------------

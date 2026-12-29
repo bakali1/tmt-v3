@@ -347,16 +347,32 @@ class SyncQueue:
             # out a deadline that means nothing outside the old process.
             if entry.next_attempt_at is not None:
                 entry = replace(entry, next_attempt_at=None)
-            # An UPLOADING or CORRUPT record means the process died mid-upload
-            # (or between persisting CORRUPT and the single re-upload attempt):
-            # replay as PENDING while preserving ``attempts`` and enforcing
-            # that a recovered CORRUPT entry gets at most ONE re-upload.
-            if entry.state == CORRUPT or (
-                entry.state == UPLOADING
-                and entry.last_error == "remote bytes do not match the manifest sha256"
-            ):
+            # An UPLOADING or CORRUPT record means the process died mid-upload:
+            # - CORRUPT: crashed before the single allowed re-upload -> PENDING
+            #   in _reupload_only (so exactly one re-upload remains).
+            # - UPLOADING with the re-upload-in-progress marker (or attempts >= 2
+            #   after a corruption mismatch): upload #2 already started/ran ->
+            #   fail terminally so a 3rd upload can never happen.
+            if entry.state == CORRUPT:
                 self._reupload_only.add(entry.sha256)
                 entry = replace(entry, state=PENDING)
+            elif entry.state == UPLOADING and entry.last_error in (
+                "remote bytes mismatch; re-upload in progress",
+                "remote bytes do not match the manifest sha256",
+            ):
+                if entry.last_error == "remote bytes mismatch; re-upload in progress":
+                    self._reupload_only.discard(entry.sha256)
+                    entry = replace(
+                        entry,
+                        state=FAILED,
+                        last_error=(
+                            "HubCorruptionError: remote bytes mismatch persisted "
+                            "across re-upload"
+                        ),
+                    )
+                else:
+                    self._reupload_only.add(entry.sha256)
+                    entry = replace(entry, state=PENDING)
             elif entry.state == UPLOADING:
                 entry = replace(entry, state=PENDING)
             elif entry.state in (SYNCED, FAILED):
@@ -635,7 +651,16 @@ class SyncQueue:
         manifest = entry.to_manifest()
         try:
             source = self._source(entry, hub_dir)
-            self._begin_upload(entry.sha256)
+            if entry.sha256 in self._reupload_only:
+                self._append(
+                    replace(
+                        self._entries[entry.sha256],
+                        state=UPLOADING,
+                        last_error="remote bytes mismatch; re-upload in progress",
+                    )
+                )
+            else:
+                self._begin_upload(entry.sha256)
             remote.upload(manifest, source)
             if remote.verify(manifest):
                 self._reupload_only.discard(entry.sha256)
@@ -665,7 +690,14 @@ class SyncQueue:
                     last_error="remote bytes do not match the manifest sha256",
                 )
             )
-            self._begin_upload(entry.sha256)
+            self._append(
+                replace(
+                    self._entries[entry.sha256],
+                    state=UPLOADING,
+                    attempts=entry.attempts + 2,
+                    last_error="remote bytes mismatch; re-upload in progress",
+                )
+            )
             remote.upload(manifest, source)
             if remote.verify(manifest):
                 current = self._entries[entry.sha256]
