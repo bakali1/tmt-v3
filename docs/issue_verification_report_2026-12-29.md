@@ -106,5 +106,27 @@ Re-verified updated PR heads after `D1-S2` completed `S2-08` & `S2-09`:
 | `#59` | `#66` (`6a0b5b2b`) | `FIX_INCOMPLETE` | `FIX_VERIFIED` | `gpt-6.3-astra` (medium) / `archlinux` | Extracted `--eval-only` caller & validator (`run_phase4b_moe.py:1477-1504,1806-1821`): 9/9 invalid packages (missing/None/empty/whitespace/wrong tag; missing/empty/whitespace/mismatched core hash) rejected before `apply_adapter_package`; only matching package applied, with live hash forwarded in every case. |
 
 ### Minimal Follow-Up for Remaining 2 `FIX_INCOMPLETE` Items
-- **`#37` (`PR #62`):** Include sequence length in `_check_early_exit_parity` cache key (`src/tmt3/moe/experts.py:1299-1304`) or document fixed-seq-len assumption.
-- **`#54` (`PR #66`):** In `tools/run_phase4b_moe.py:898-933`, classify local files resolved from alias strings as local checkpoints requiring digest/opt-in (not as built-in remote aliases).
+- **`#37` (`PR #62`):** Include sequence length in `_check_early_exit_parity` cache key (`src/tmt3/moe/experts.py:1299-1304`) or document fixed-seq-len assumption. *(Resolved in `V1-R3` at `e803f4a2`.)*
+- **`#54` (`PR #66`):** In `tools/run_phase4b_moe.py:898-933`, classify local files resolved from alias strings as local checkpoints requiring digest/opt-in (not as built-in remote aliases). *(Resolved in `V1-R3` at `d263f91d`.)*
+
+## Round-3 Final Re-Verification (`V1-R3`)
+
+Re-verified updated PR heads after `S2-10`:
+- PR `#62` (`origin/wip/fix-37-38-39-40-moe-guards` @ `e803f4a26171f8aeb0de3f3cb05d68a6aaa98e4d`, prior R2 `820d8dcd`)
+- PR `#66` (`origin/wip/fix-59-54-55-slop` @ `d263f91dc9de2e5a6a2d6d879b3d4f0c87ca5162`, prior R2 `6a0b5b2b`)
+
+### Final Tally After `V1-R3` (All 18 Open Issues)
+- **Issue Verdicts (18):** `16 CONFIRMED_REAL`, `1 PARTIAL` (`#36`), `1 ALREADY_FIXED` (`#29`), `0 FALSE_POSITIVE`
+- **PR Fix Verdicts (18):** **`17 FIX_VERIFIED`** (incl. `#36` pending `RIMA-03` MX150 GPU smoke, `#48` within documented 128-byte threshold), **`0 FIX_INCOMPLETE`**, **`1 NO_PR`** (`#29`)
+
+### `V1-R3` Verdict Table
+
+| Issue | PR (SHA) | Prior R2 Verdict | R3 Verdict | Verifier Model/Host | Evidence (exact command/result) |
+|---|---|---|---|---|---|
+| `#37` | `#62` (`e803f4a2`) | `FIX_INCOMPLETE` | **`FIX_VERIFIED`** | `gpt-6.3-astra` (med) / `archlinux` + `gpt-6-luna` (med) / `Mac M4` | `experts.py:1299-1310` includes full input shape in cache key. Negative control substituting R2 `experts.py` failed `assert 1 == 2`; R3 passed. Minor non-blocking type annotation at `experts.py:717` still describes a 2-tuple key. Mac M4 suite (`test_s2_moe_guards.py` + `test_mixed_rank_dispatch.py`): exit `0`, **`26 passed`**. |
+| `#39` | `#62` (`e803f4a2`) | `FIX_VERIFIED` (test gap) | **`FIX_VERIFIED`** | `gpt-6.3-astra` (med) / `archlinux` + `gpt-6-luna` (med) / `Mac M4` | `tests/test_s2_moe_guards.py:118-137` now parameterizes all 6 combinations `rslot in [None, 0, 1] x update in [False, True]` on empty active mask (`7 passed, 6 deselected` with `#37` seq_len test). Mac M4 suite: exit `0`, **`26 passed`**. |
+| `#54` | `#66` (`d263f91d`) | `FIX_INCOMPLETE` | **`FIX_VERIFIED`** | `gpt-6.3-astra` (med) / `archlinux` + `gpt-6-luna` (med) / `Mac M4` | `run_phase4b_moe.py:860-864,897-929`: all 16 local-file variants (both aliases, whitespace-padded names, symlinks, normal & tiny modes) rejected without explicit SHA or opt-in; explicit SHA & opt-in work; genuine remote aliases keep existing pinned behavior (`:871-877,908-909`). Mac M4 suite (`test_s2_05_phase4b_integrity.py` + `test_phase4b_moe.py`): exit `0`, **`82 passed`**. |
+
+### `V1-R3` Cleanup Verification
+- Both temporary Mac M4 worktrees (`/tmp/tmt3_swarm_wt/v1-r3-pr62`, `/tmp/tmt3_swarm_wt/v1-r3-pr66`) were removed cleanly.
+- All `V1-R3` hub locks (`v1-r3-astra`, `v1-r3-mac-luna`) were released cleanly.
