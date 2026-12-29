@@ -94,3 +94,25 @@
   - Disk: `/` `457G` total / `261G` used / **`173G` avail (`61%`)**; `/tmp` `5.8G` total / `1.5G` used / **`4.4G` avail (`25%`)**.
   - Final GPU: `NVIDIA GeForce MX150, 4027 MiB, 4096 MiB, 29°C`.
 - **No CUDA bugs discovered across all `9/9` `PENDING_RIMA.md` entries.**
+
+---
+
+## 7-PR Stacked MX150 `sm_61` Integration Verification (`S1-RIMA-STACK`)
+
+- **Base:** `origin/main` @ `3ff68a86ffc682acd41fef19f2c1dc71016c7e23`
+- **Local stacked merge HEAD (not pushed; worktree removed):** `9256fe1c067062cf16fdb1f23cc33191ae9ab75b`
+- **Merge order & outcomes:**
+  1. PR `#64` (`adc680c0`) — clean
+  2. PR `#62` (`d8b8e8b0`) — clean
+  3. PR `#63` (`6cd2c8a2`) — clean
+  4. PR `#61` (`6b88d192`) — clean
+  5. PR `#65` (`e69af8a1`) — clean
+  6. PR `#66` (`0f55efc9`) — expected 1-hunk conflict in `tools/run_phase4b_moe.py`; resolved by preserving `#61`'s `try/finally` around `stack.restore_unselected(optimizer)` and placing `#66`'s `completed_step_indices.append(int(local_step))` immediately after `finally:`
+  7. PR `#67` (`2ca9838f`) — clean
+- **Stacked pytest (all 11 suites with `--tb=short`):**
+  - Suites: `test_fix_36_triton_hook_guards.py`, `test_fix_34_swiglu_hook_guard.py`, `test_s2_p0_p1_p2_guards.py`, `test_s2_moe_guards.py`, `test_s2_04_eval_bench.py`, `test_s2_05_phase4b_integrity.py`, `test_phase5_package_contract.py`, `test_mixed_rank_dispatch.py`, `test_t0_cache.py`, `test_eval_v2plus.py`, `test_mutation_hardening.py`
+  - Result: **`145 passed in 429.67s (0:07:09)`** (`432 s` wall time, peak GPU VRAM **`92 MiB`**, **0 failures, 0 tracebacks**)
+- **Benchmark (`tools/bench_mixed_rank_dispatch.py`):**
+  - `--help` confirms CPU-only fixture (no `--device` flag); default CPU run passed — rank `0` mean **`0.1583 s/step`**, rank `2` mean **`0.1570 s/step`**.
+- **Secrets check on stacked tree:** `check_secrets: OK (no secrets, corpora, or checkpoint blobs tracked)` (exit **`0`**).
+- **Cleanup:** `/tmp/tmt3_swarm_wt/rima-stack7` removed and pruned; GPU returned to **`4027 MiB / 4096 MiB` free**; root checkout untouched on `wip/phase4b-v2`.
