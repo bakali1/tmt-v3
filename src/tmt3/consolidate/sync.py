@@ -324,6 +324,7 @@ class SyncQueue:
         self.backoff_max_s = float(backoff_max_s)
         self._lock = threading.RLock()
         self._entries: dict[str, SyncEntry] = {}
+        self._reupload_only: set[str] = set()
         self._latest_seq: int | None = None
         self._load()
 
@@ -348,9 +349,18 @@ class SyncQueue:
                 entry = replace(entry, next_attempt_at=None)
             # An UPLOADING or CORRUPT record means the process died mid-upload
             # (or between persisting CORRUPT and the single re-upload attempt):
-            # replay as PENDING while preserving ``attempts``.
-            if entry.state in (UPLOADING, CORRUPT):
+            # replay as PENDING while preserving ``attempts`` and enforcing
+            # that a recovered CORRUPT entry gets at most ONE re-upload.
+            if entry.state == CORRUPT or (
+                entry.state == UPLOADING
+                and entry.last_error == "remote bytes do not match the manifest sha256"
+            ):
+                self._reupload_only.add(entry.sha256)
                 entry = replace(entry, state=PENDING)
+            elif entry.state == UPLOADING:
+                entry = replace(entry, state=PENDING)
+            elif entry.state in (SYNCED, FAILED):
+                self._reupload_only.discard(entry.sha256)
             self._entries[entry.sha256] = entry
         # Reconcile the replayed decisions with the policy this queue is now
         # opened under (a no-op when nothing changes): a checkpoint held by a
@@ -628,6 +638,7 @@ class SyncQueue:
             self._begin_upload(entry.sha256)
             remote.upload(manifest, source)
             if remote.verify(manifest):
+                self._reupload_only.discard(entry.sha256)
                 self._append(
                     replace(
                         self._entries[entry.sha256],
@@ -638,6 +649,13 @@ class SyncQueue:
                     )
                 )
                 return SYNCED
+            # If we already crashed after persisting CORRUPT, this attempt IS
+            # the single allowed re-upload: fail immediately (no 3rd upload).
+            if entry.sha256 in self._reupload_only:
+                self._reupload_only.discard(entry.sha256)
+                raise hub.HubCorruptionError(
+                    f"{manifest.tag}: remote bytes still mismatch after one re-upload"
+                )
             # Remote hash mismatch: CORRUPT, one re-upload, then stop.
             self._append(
                 replace(

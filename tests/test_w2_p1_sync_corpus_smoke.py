@@ -112,6 +112,55 @@ def test_sync_queue_recovers_corrupt_entry_on_reload(tmp_path: Path):
     assert pending[0].attempts == 1
 
 
+def test_corrupt_reopen_allows_only_one_reupload_never_third(tmp_path: Path):
+    ckpt = tmp_path / "ckpt.npz"
+    payload = b"checkpoint-bytes"
+    ckpt.write_bytes(payload)
+    import hashlib
+    sha = hashlib.sha256(payload).hexdigest()
+    q_path = tmp_path / "sync_queue.ndjson"
+
+    class _FailThenSucceedOnThird:
+        def __init__(self):
+            self.uploads = 0
+
+        def upload(self, manifest, source):
+            self.uploads += 1
+
+        def verify(self, manifest):
+            # Upload #1 mismatches, upload #2 mismatches, upload #3 would succeed.
+            return self.uploads >= 3
+
+    remote = _FailThenSucceedOnThird()
+    # Seed queue with persisted CORRUPT state (crash immediately after upload #1
+    # mismatched and CORRUPT was fsynced, before the 2nd upload began).
+    remote.uploads = 1
+    corrupt_entry = sync.SyncEntry(
+        seq=1,
+        manifest={
+            "tag": "t0",
+            "kind": "checkpoint",
+            "step": 1,
+            "sha256": sha,
+            "size_bytes": len(payload),
+        },
+        state=sync.CORRUPT,
+        path=str(ckpt),
+        promoted=True,
+        attempts=1,
+        last_error="remote bytes do not match the manifest sha256",
+    )
+    q_path.write_text(json.dumps(corrupt_entry.to_dict()) + "\n", encoding="utf-8")
+
+    # Reopen and drain: upload #2 mismatches -> MUST fail terminally (NO upload #3!).
+    q2 = sync.SyncQueue(q_path, policy=sync.SyncPolicy.pretraining())
+    report = q2.drain(remote, budget_s=10.0, hub_dir=None)
+    assert remote.uploads == 2
+    assert report.synced == []
+    assert report.failed == [sha]
+    assert q2.entries()[0].state == sync.FAILED
+
+
 # ---------------------------------------------------------------------------
 # #70 (W2-03): corpus._write_sample rejects path traversal & symlink escape
 # ---------------------------------------------------------------------------
@@ -182,4 +231,23 @@ def test_smoke_main_does_not_swallow_keyboard_interrupt(tmp_path: Path, monkeypa
     monkeypatch.setattr(smoke, "run_smoke", _ki)
     with pytest.raises(KeyboardInterrupt):
         smoke.main(["--out-dir", str(out)])
+    assert sentinel.exists()
+
+
+def test_smoke_main_preserves_dir_created_concurrently_before_mkdir(tmp_path: Path, monkeypatch):
+    out = tmp_path / "race_dir"
+    sentinel = out / "concurrent.txt"
+    orig_mkdir = Path.mkdir
+
+    def _racy_mkdir(self, mode=0o777, parents=False, exist_ok=False):
+        if self == out and not self.exists():
+            orig_mkdir(self, mode=mode, parents=parents, exist_ok=False)
+            sentinel.write_text("concurrent", encoding="utf-8")
+            raise FileExistsError(f"already exists: {self}")
+        return orig_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", _racy_mkdir)
+    monkeypatch.setattr(smoke, "run_smoke", lambda _args: (_ for _ in ()).throw(smoke.SmokeSkip("skip")))
+    rc = smoke.main(["--out-dir", str(out)])
+    assert rc == 2
     assert sentinel.exists()

@@ -392,8 +392,13 @@ def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     out_dir = Path(args.out_dir)
-    existed_before = out_dir.exists()
+    created_out_dir = False
     try:
+        try:
+            out_dir.mkdir(parents=True, exist_ok=False)
+            created_out_dir = True
+        except FileExistsError:
+            created_out_dir = False
         summary = run_smoke(args)
     except SmokeSkip as exc:
         summary = {"tool": "smoke_phase3_resume_hub", "mode": args.mode,
@@ -402,7 +407,7 @@ def main(argv=None) -> int:
         summary = {"tool": "smoke_phase3_resume_hub", "mode": args.mode,
                    "status": "error", "message": f"{type(exc).__name__}: {exc}"}
     finally:
-        if not args.keep_local and not existed_before and out_dir.exists():
+        if not args.keep_local and created_out_dir and out_dir.exists():
             shutil.rmtree(out_dir, ignore_errors=True)
     print(json.dumps(summary, sort_keys=True, default=float))
     print(format_human(summary))
