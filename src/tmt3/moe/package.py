@@ -860,9 +860,9 @@ def verify_adamw_moment_parity(
                     f"{exp_arr.shape} != {act_arr.shape}"
                 )
             if atol == 0.0 and rtol == 0.0:
-                ok = np.array_equal(exp_arr, act_arr)
+                ok = np.array_equal(exp_arr, act_arr, equal_nan=True)
             else:
-                ok = np.allclose(exp_arr, act_arr, atol=atol, rtol=rtol)
+                ok = np.allclose(exp_arr, act_arr, atol=atol, rtol=rtol, equal_nan=True)
             if not ok:
                 raise PackageCorruptionError(
                     f"AdamW value mismatch for {key!r}.{field_name}"

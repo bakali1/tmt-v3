@@ -197,3 +197,25 @@ def test_k8_pilot_dry_run_preflight():
     assert het["ok"] is False
     assert het["total_adapter_params"] == 9_400_320
     assert het["checks"]["budget"] is False
+
+
+def test_adamw_moment_parity_nan_handling():
+    base = {
+        ("uid-0", "blocks.6.qkv_q_A"): {
+            "exp_avg": np.array([[np.nan, 2.0]], dtype=np.float32),
+            "exp_avg_sq": np.array([[0.1, np.inf]], dtype=np.float32),
+            "step": np.array(1, dtype=np.int64),
+        }
+    }
+    exported, _ = export_expert_adamw_moments(base)
+    assert verify_adamw_moment_parity(exported, exported) is True
+    assert verify_adamw_moment_parity(exported, exported, atol=1e-6, rtol=1e-6) is True
+
+    moved_nan = {
+        ("uid-0", "blocks.6.qkv_q_A"): {
+            **exported[("uid-0", "blocks.6.qkv_q_A")],
+            "exp_avg": np.array([[2.0, np.nan]], dtype=np.float32),
+        }
+    }
+    with pytest.raises(PackageCorruptionError, match="value mismatch"):
+        verify_adamw_moment_parity(exported, moved_nan)
