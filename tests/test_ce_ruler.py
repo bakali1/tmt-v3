@@ -73,6 +73,41 @@ def test_known_distribution_exact_ce():
     assert r.n_bytes == 3 * SLICE
 
 
+def test_frozen_ngram_score_memo_is_exact_and_bounded(monkeypatch):
+    import tmt3.eval.ce_ruler as ruler
+
+    ruler._clear_ngram_cache()
+    calls = []
+    original = ruler.order8_nll
+
+    def counted(data, *, train=None):
+        calls.append((data, train))
+        return original(data, train=train)
+
+    monkeypatch.setattr(ruler, "order8_nll", counted)
+    train = b"training bytes" * 9
+    heldout = b"heldout slice" * 13
+    expected = original(heldout, train=train)
+    first = ruler._cached_ngram_nll(heldout, train)
+    second = ruler._cached_ngram_nll(bytes(heldout), bytes(train))
+
+    assert first == expected == second
+    assert calls == [(heldout, train)]
+    assert ruler._NGRAM_CACHE_BYTES == len(heldout) + len(train)
+    ruler._clear_ngram_cache()
+    assert ruler._NGRAM_CACHE_BYTES == 0
+    assert not ruler._NGRAM_CACHE
+
+    monkeypatch.setattr(ruler, "_NGRAM_CACHE_LIMIT_BYTES", 16)
+    ruler._cached_ngram_nll(b"data1", b"train")
+    ruler._cached_ngram_nll(b"data2", b"train")
+    assert ruler._NGRAM_CACHE_BYTES <= ruler._NGRAM_CACHE_LIMIT_BYTES
+    assert len(ruler._NGRAM_CACHE) == 1
+    ruler._cached_ngram_nll(b"data1", b"train")
+    assert len(calls) == 4  # evicted inputs are recomputed exactly
+    ruler._clear_ngram_cache()
+
+
 def test_v3_ruler_is_opt_in_and_enforces_disjoint_minimum():
     from tmt3.eval.ce_ruler import (
         PHASE5_RULER_VERSION,
