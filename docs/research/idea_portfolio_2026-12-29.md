@@ -159,4 +159,33 @@ Trained `45` AdamW steps (`lr=5e-3`) on clean `L=128` sequences across 4 domains
 3. `neural_i18_prefix_ood.py`: encoder trains only on `L=128`; `L=256..1024` are out-of-distribution sinusoidal length extrapolations.
 4. `neural_i18_prefix_ood.py`: seed `2` exhibits higher collapse at `L=128/256` (`dead_expert_fraction` up to `0.5`, `load_ratio` up to `3.78`).
 
+---
+
+## 9. `S4-05` Real PyTorch Neural Sims (`I-08` & `I-07`) & Independent Audit
+
+Both `I-08` and `I-07` were upgraded to **real PyTorch `nn.Module` + `AdamW` simulations** executed on **Mac M4** (`Python 3.12.16`, `PyTorch 2.16.0`, CPU, `0.00 CU`, commits `9c19ebc` + `04a9662`), then **independently audited** by `opencode/nemotron-3.5-super-vl-free` on `archlinux` (**`PASS`**, with an explicit `WARN` on `I-07` oracle `task_id` asymmetry). Full execution-ready pre-reg plan (real verified CLI flags only, `34.00 CU` inside `205.61 CU` budget): [`docs/research/prereg_top5_2026-12-29.md`](prereg_top5_2026-12-29.md).
+
+### 9.1 `I-08`: Frozen 3-Layer Backbone + `K=8` Bimodal LoRA Rank Allocation (`1.572 s`, seeds `0, 1, 2`)
+
+Exact total LoRA param parity across all 3 seeds: `uniform_lora_params == energy_lora_params == 6,144` (`base_params = 49,152`, **`active_param_pct = 12.50% <= 15.0%`** ADR-0027 cap). Energy allocation derives strictly from a 10-step gradient-SVD probe on the **training** split (`true_ranks = [24,24,24,24,2,2,2,2]` never peeked).
+
+| Arm | `active_param_pct` | Allocated Ranks (`seed 0 / 1 / 2`) | Mean MSE (mean ± std) | Worst MSE (mean ± std) |
+|---|---:|---|---:|---:|
+| `uniform` | `12.50%` | `[3,3,3,3,3,3,3,3]` | `0.021795 ± 0.000803` | `0.024670 ± 0.000152` |
+| `energy_proportional` | `12.50%` | `[4,4,4,4,2,2,2,2]` / `[4,4,5,3,2,2,2,2]` / `[4,5,4,3,2,2,2,2]` | **`0.021618 ± 0.000836`** (`-0.000177 ± 0.000083`) | **`0.024498 ± 0.000292`** (`-0.000172 ± 0.000140`) |
+
+### 9.2 `I-07`: MLP Encoder + `ExpertBank` Prototype Router Under 10× Skew (`1.480 s`, seeds `0, 1, 2`)
+
+| Arm | `load_ratio` | `dead_frac` | `replay_collisions` | `t1_final_acc` | `t1_bwt` | `mean_final_acc` | `rare_final_acc` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `fixed` | `2.699 ± 0.071` | `0.000` | `0.0016` | `0.490 ± 0.085` | `-0.174 ± 0.162` | `0.581 ± 0.014` | `0.437 ± 0.012` |
+| `cosine_unlocked` | `3.686 ± 1.033` | `0.048` | `0.0310` | `0.607 ± 0.033` | `+0.047 ± 0.261` | `0.594 ± 0.014` | `0.475 ± 0.034` |
+| `cosine_locked` *(upper bound\*)* | **`2.178 ± 0.070`** | **`0.000`** | **`0.0000`** | **`0.760 ± 0.065`** | **`-0.076 ± 0.016`** | **`0.656 ± 0.017`** | **`0.497 ± 0.025`** |
+
+### 9.3 Revised Verdicts & Audit Caveat (`s4-05-audit-nemo`)
+
+- **`I-08`: `SURVIVED` (Clean Pass)** — Exact param parity (`6,144 == 6,144`, `12.50% <= 15%`), zero leakage, beats uniform on all 3 seeds on both mean and worst-task MSE.
+- **`I-07`: `TIGHTENED` (Upper Bound Only\*)** — **\*Material Audit Warning:** in `neural_i07_proto_lock.py`, `cosine_locked` looked up `locked_slots[task_id]` at both train and eval time, bypassing cosine similarity routing used by `fixed` and `cosine_unlocked`. Treat the `cosine_locked` gain (`+0.074` mean acc, `0.000` collisions) as an **upper bound**; Wave-1 pre-reg **must** evaluate slot locking with **similarity-only inference routing** (no oracle `task_id`).
+
+
 
