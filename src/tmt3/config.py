@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -292,7 +293,10 @@ def _as_int(value: Any, path: str, *, minimum: int | None = None) -> int:
 def _as_number(value: Any, path: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         _fail(path, f"expected a number, got {type(value).__name__}")
-    return float(value)
+    out = float(value)
+    if not math.isfinite(out):
+        _fail(path, f"expected a finite number, got {value}")
+    return out
 
 
 def _as_list(value: Any, path: str, *, allow_empty: bool = False) -> list[Any]:

@@ -2533,13 +2533,15 @@ def _apply_freeze_step_guard(
     stack.protect_unselected(
         optimizer, selected=selected_union, locked=frozen_slots or None
     )
-    torch.nn.utils.clip_grad_norm_(all_params, float(grad_clip))
-    if scaler is not None:
-        scaler.step(optimizer)
-        scaler.update()
-    else:
-        optimizer.step()
-    stack.restore_unselected(optimizer)
+    try:
+        torch.nn.utils.clip_grad_norm_(all_params, float(grad_clip))
+        if scaler is not None:
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            optimizer.step()
+    finally:
+        stack.restore_unselected(optimizer)
     return True, zeroed
 
 
@@ -2706,53 +2708,54 @@ def run_upcycle_or_cpt(args) -> dict[str, Any]:
         finite = True
         unscaled = False
 
-        for micro in range(int(args.grad_accum)):
-            lo = micro * int(args.batch_size)
-            hi = lo + int(args.batch_size)
-            dropped = False
-            if stack is not None:
-                if float(args.adapter_dropout) > 0.0 and rng_drop.random() < float(args.adapter_dropout):
-                    stack.set_routed_keep(0.0)
-                    dropped = True
-                    dropout_microbatches += 1
+        try:
+            for micro in range(int(args.grad_accum)):
+                lo = micro * int(args.batch_size)
+                hi = lo + int(args.batch_size)
+                dropped = False
+                if stack is not None:
+                    if float(args.adapter_dropout) > 0.0 and rng_drop.random() < float(args.adapter_dropout):
+                        stack.set_routed_keep(0.0)
+                        dropped = True
+                        dropout_microbatches += 1
+                    else:
+                        stack.set_routed_keep(1.0)
+                total_microbatches += 1
+
+                loss = _forward_loss(
+                    forward_model, inputs[lo:hi], targets[lo:hi], device, use_amp
+                )
+                aux = stack.pop_aux_loss() if stack is not None else None
+                if not bool(torch.isfinite(loss).item()):
+                    finite = False
+                    break
+                total_loss = loss if aux is None else (loss + aux.to(loss.dtype))
+                if scaler is not None:
+                    scaler.scale(total_loss).backward()
                 else:
-                    stack.set_routed_keep(1.0)
-            total_microbatches += 1
+                    total_loss.backward()
+                step_loss += float(loss.detach().cpu().item())
+                if aux is not None:
+                    step_aux += float(aux.detach().cpu().item())
 
-            loss = _forward_loss(
-                forward_model, inputs[lo:hi], targets[lo:hi], device, use_amp
-            )
-            aux = stack.pop_aux_loss() if stack is not None else None
-            if not bool(torch.isfinite(loss).item()):
-                finite = False
-                break
-            total_loss = loss if aux is None else (loss + aux.to(loss.dtype))
-            if scaler is not None:
-                scaler.scale(total_loss).backward()
-            else:
-                total_loss.backward()
-            step_loss += float(loss.detach().cpu().item())
-            if aux is not None:
-                step_aux += float(aux.detach().cpu().item())
-
-            for c in choices[lo:hi]:
-                source_counts[stream.names[int(c)]] += 1
+                for c in choices[lo:hi]:
+                    source_counts[stream.names[int(c)]] += 1
+                if stack is not None:
+                    routing = stack.last_router_output()
+                    if routing is not None:
+                        top = routing.top_idx[:, 0].detach().cpu().tolist()
+                        for idx_in_micro, e in enumerate(top):
+                            ei = int(e)
+                            if 0 <= ei < int(args.k_pre):
+                                step_counts[ei] += 1
+                                routing_counts[ei] += 1
+                                src_name = stream.names[int(choices[lo + idx_in_micro])]
+                                source_routing[src_name][ei] += 1
+                            if not dropped:
+                                selected_union.add(ei)
+        finally:
             if stack is not None:
-                routing = stack.last_router_output()
-                if routing is not None:
-                    top = routing.top_idx[:, 0].detach().cpu().tolist()
-                    for idx_in_micro, e in enumerate(top):
-                        ei = int(e)
-                        if 0 <= ei < int(args.k_pre):
-                            step_counts[ei] += 1
-                            routing_counts[ei] += 1
-                            src_name = stream.names[int(choices[lo + idx_in_micro])]
-                            source_routing[src_name][ei] += 1
-                        if not dropped:
-                            selected_union.add(ei)
-
-        if stack is not None:
-            stack.set_routed_keep(1.0)
+                stack.set_routed_keep(1.0)
 
         if finite and scaler is not None:
             scaler.unscale_(optimizer)
@@ -2770,14 +2773,17 @@ def run_upcycle_or_cpt(args) -> dict[str, Any]:
 
         if stack is not None:
             stack.protect_unselected(optimizer, selected=selected_union)
-        torch.nn.utils.clip_grad_norm_(all_params, float(args.grad_clip))
-        if scaler is not None:
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            optimizer.step()
+        try:
+            torch.nn.utils.clip_grad_norm_(all_params, float(args.grad_clip))
+            if scaler is not None:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
+        finally:
+            if stack is not None:
+                stack.restore_unselected(optimizer)
         if stack is not None:
-            stack.restore_unselected(optimizer)
             stack.router.update_balance_bias(step_counts)
 
         losses.append(step_loss / float(args.grad_accum))
@@ -3677,13 +3683,15 @@ def run_cl_eval(args) -> dict[str, Any]:
                 stack.protect_unselected(
                     optimizer, selected=selected_union, locked=frozen_slots or None
                 )
-                torch.nn.utils.clip_grad_norm_(all_params, float(args.grad_clip))
-                if scaler is not None:
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    optimizer.step()
-                stack.restore_unselected(optimizer)
+                try:
+                    torch.nn.utils.clip_grad_norm_(all_params, float(args.grad_clip))
+                    if scaler is not None:
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        optimizer.step()
+                finally:
+                    stack.restore_unselected(optimizer)
             losses.append(step_loss / float(args.grad_accum))
             tokens_stage += int(args.batch_size) * int(args.grad_accum) * seq_len
             global_step += 1
