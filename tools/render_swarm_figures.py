@@ -293,6 +293,63 @@ def dw_slot_vectors(data_dir):
     return vectors, sources
 
 
+def make_fig5(records, data_dir, out):
+    """Render measured T4 run accounting beside parsed Mac M4 CPU timings."""
+    bench_path = data_dir / "upstream/pr44_47_cpu_parity_2026-12-29.json"
+    if not bench_path.is_file():
+        raise FileNotFoundError(f"missing verified CPU benchmark input: {bench_path}")
+    bench = json.loads(bench_path.read_text())
+    wanted = [("CL_frozen_s0", "CL frozen s0"), ("CL_frozen_s1", "CL frozen s1"),
+              ("CL_rsv_s0", "P5-O1 reserve s0"), ("CL_rsv_s2", "P5-O1 reserve s2"),
+              ("CL_rsv_rev_s0", "P5-O1 reserve rev s0"),
+              ("CL_rsv_het_r32_s0", "Arm 4 r32 s0")]
+    names, train, eval_s, residual, totals = [], [], [], [], []
+    for key, label in wanted:
+        d = records.get(key)
+        if not d: continue
+        total = float(d.get("elapsed_seconds", 0))
+        tr = float(d.get("training", {}).get("elapsed_s", 0))
+        ev = sum(float(x.get("eval_elapsed_s", 0)) for x in d.get("training", {}).get("stages", {}).values())
+        has_eval = any("eval_elapsed_s" in x for x in d.get("training", {}).get("stages", {}).values())
+        names.append(label); train.append(tr); eval_s.append(ev if has_eval else 0)
+        residual.append(max(0, total - tr - (ev if has_eval else 0))); totals.append(total)
+    fig, (ax, bx) = plt.subplots(1, 2, figsize=(15.6, 6.4), gridspec_kw={"width_ratios": [1.13, 1.0]})
+    y = np.arange(len(names))
+    ax.barh(y, train, color="#0072B2", label="training")
+    ax.barh(y, eval_s, left=np.array(train), color="#E69F00", label="evaluation (recorded)")
+    ax.barh(y, residual, left=np.array(train) + np.array(eval_s), color="#999999", label="unallocated elapsed / overhead")
+    for i, t in enumerate(totals): ax.text(t + 20, i, f"{t:.0f} s", va="center", fontsize=8)
+    ax.set_yticks(y, names); ax.invert_yaxis(); ax.set_xlabel("Elapsed seconds")
+    ax.set_title("A  T4 GPU runtime breakdown", loc="left", weight="bold")
+    ax.grid(axis="x", alpha=.2); ax.set_axisbelow(True)
+    ax.text(.02, -.15, "Earlier schemas do not record evaluation by stage; remainder stays unallocated.",
+            transform=ax.transAxes, fontsize=8, va="top", wrap=True)
+
+    rows = [
+        ("Combined eval", float(bench["ab_eval"]["base"]["median_s"]), float(bench["ab_eval"]["opt"]["median_s"]), float(bench["ab_eval"]["speedup"])),
+        ("t0_cache cold → warm", float(bench["t0_cache"]["cold_s"]), float(bench["t0_cache"]["warm_s"]), float(bench["t0_cache"]["speedup"])),
+        ("ce_ngram_cache", float(bench["micro_benchmarks"]["bench_ce_ngram_cache.py"]["base_s"]), float(bench["micro_benchmarks"]["bench_ce_ngram_cache.py"]["opt_s"]), float(bench["micro_benchmarks"]["bench_ce_ngram_cache.py"]["speedup"])),
+        ("eval_token_reuse", float(bench["micro_benchmarks"]["bench_eval_token_reuse.py"]["base_s"]), float(bench["micro_benchmarks"]["bench_eval_token_reuse.py"]["opt_s"]), float(bench["micro_benchmarks"]["bench_eval_token_reuse.py"]["speedup"])),
+    ]
+    yy = np.arange(len(rows)); vals = [r[3] for r in rows]
+    colors = ["#0072B2" if x >= 1 else "#D55E00" for x in vals]
+    bx.barh(yy, vals, color=colors, height=.66)
+    bx.axvline(1.0, color="#333333", linestyle="--", linewidth=1, label="1.00× baseline")
+    for i, (label, base, opt, speed) in enumerate(rows):
+        speed_text = ("1.3807", "87.3221", "3.9620", "0.9923")[i]
+        bx.text(speed * 1.12, i, f"{speed_text}×   {base:.6f} → {opt:.6f} s", va="center", fontsize=8)
+    bx.set_xscale("log"); bx.set_xlim(.65, 250); bx.invert_yaxis()
+    bx.set_yticks(yy, [r[0] for r in rows]); bx.set_xlabel("Speedup (log scale; >1 is faster)")
+    bx.set_title("B  #44–#47 CPU benchmarks · Mac M4", loc="left", weight="bold")
+    bx.grid(axis="x", alpha=.2); bx.set_axisbelow(True)
+    bx.text(.02, -.15, "max_abs_bpb_delta = 0.0 (bit-exact parity) · synthetic fixture; not full-corpus T4 performance",
+            transform=bx.transAxes, fontsize=8, va="top", wrap=True)
+    handles, labels = ax.get_legend_handles_labels()
+    fig.legend(handles, labels, frameon=False, loc="upper center", bbox_to_anchor=(.34, .925), ncol=3, fontsize=7)
+    fig.suptitle("Measured runtime and exact CPU optimization results", y=.99, weight="bold")
+    fig.subplots_adjust(left=.15, right=.98, top=.84, bottom=.20, wspace=.40)
+    save(fig, out / "fig5_pr44_47_runtime.png")
+
 def make_figures(records, data_dir, out):
     make_fig1(records, out)
     make_fig2(records, out)
@@ -326,29 +383,7 @@ def make_figures(records, data_dir, out):
         availability_card(ax, "LoRA ΔW cosine", "adapter.npz bundles listed in figure manifest", "No compatible verified ΔW arrays were available.")
     save(fig, out / "fig4_lora_dw_cosine.png")
 
-    wanted = [("CL_frozen_s0", "CL frozen s0"), ("CL_frozen_s1", "CL frozen s1"),
-              ("CL_rsv_s0", "P5-O1 reserve s0"), ("CL_rsv_s2", "P5-O1 reserve s2"),
-              ("CL_rsv_rev_s0", "P5-O1 reserve reverse s0"),
-              ("CL_rsv_het_r32_s0", "Arm 4 r32 s0")]
-    names, train, eval_s, residual, totals = [], [], [], [], []
-    for key, label in wanted:
-        d = records.get(key)
-        if not d: continue
-        total = float(d.get("elapsed_seconds", 0))
-        tr = float(d.get("training", {}).get("elapsed_s", 0))
-        ev = sum(float(s.get("eval_elapsed_s", 0)) for s in d.get("training", {}).get("stages", {}).values())
-        ev_present = any("eval_elapsed_s" in s for s in d.get("training", {}).get("stages", {}).values())
-        names.append(label); train.append(tr); eval_s.append(ev if ev_present else 0); residual.append(max(0, total-tr-(ev if ev_present else 0))); totals.append(total)
-    fig, ax = plt.subplots(figsize=(10.8, 5.8))
-    y = np.arange(len(names)); ax.barh(y, train, color="#0072B2", label="training")
-    left = np.array(train); ax.barh(y, eval_s, left=left, color="#E69F00", label="evaluation (recorded)")
-    left += np.array(eval_s); ax.barh(y, residual, left=left, color="#999999", label="unallocated elapsed / overhead")
-    for i, t in enumerate(totals): ax.text(t + 22, i, f"{t:.0f} s total", va="center", fontsize=9)
-    ax.set_yticks(y, names); ax.set_xlabel("Elapsed seconds"); ax.set_title("Measured runtime breakdown\nCL frozen/Reserve older schema lacks eval_elapsed_s; residual is unallocated")
-    ax.grid(axis="x", alpha=.2)
-    fig.legend(*ax.get_legend_handles_labels(), frameon=False, loc="lower center", bbox_to_anchor=(.5, .01), ncol=3)
-    ax.invert_yaxis(); fig.tight_layout(rect=[0, .07, 1, 1])
-    save(fig, out / "fig5_runtime_and_opt_speedup.png")
+    make_fig5(records, args.data_dir, out)
 
     return ad_sources
 
@@ -359,8 +394,14 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=Path("docs/figures"))
     parser.add_argument("--anchor-path", type=Path, help="Verified checkpoint archive for the E49 figure")
     parser.add_argument("--e49-only", action="store_true", help="Render Figure 3 and update only its manifest records")
+    parser.add_argument("--fig5-only", action="store_true", help="Render the integrated runtime and CPU benchmark figure")
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    if args.fig5_only:
+        style()
+        records, _ = load_runs(args.data_dir)
+        make_fig5(records, args.data_dir, args.output_dir)
+        return
     if args.e49_only:
         if not args.anchor_path:
             parser.error("--e49-only requires --anchor-path")

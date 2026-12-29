@@ -209,6 +209,11 @@
         "p95": 0.8977559910468366,
         "max": 0.9999661748363432
       }
+    },
+    {
+      "path": "/tmp/tmt3_swarm_wt/s5-data/upstream/pr44_47_cpu_parity_2026-12-29.json",
+      "origin": "origin/wip/swarm-s1-backlog:docs/benchmarks/pr44_47_cpu_parity_2026-12-29.json",
+      "sha256": "ff1ec897a7fe0de64811dd058affc1ac1ebf803f1734130f1fd3baee32dbc9ae"
     }
   ],
   "figures": [
@@ -253,20 +258,20 @@
       "status": "VERIFIED_PARTIAL"
     },
     {
-      "path": "docs/figures/fig5_runtime_and_opt_speedup.png",
+      "path": "docs/figures/fig5_pr44_47_runtime.png",
       "dimensions_px": [
-        2595,
-        1419
+        3822,
+        1512
       ],
-      "size_bytes": 106567,
-      "sha256": "1e864dba3d710db6aecb6030933e12b6c52bb5c92b53804e8e4ac65431425ebe",
-      "status": "VERIFIED_PARTIAL"
+      "size_bytes": 190159,
+      "sha256": "ebbdb7d74aaae8a84fe2c79366864a5a14a1677674933732786276b7ca8ebd06",
+      "status": "VERIFIED_FULL"
     }
   ],
   "availability_notes": {
     "fig2_routing_accuracy.png": "HF files expose final unpinned_per_query slot counts; prefix_len 64\u21921024 per-prefix matrices were absent.",
     "fig4_lora_dw_cosine.png": "Cosines are materialized from adapter LoRA factors; only matching slots/shapes are compared.",
-    "fig5_runtime_and_opt_speedup.png": "CPU #44\u2013#47 benchmark JSONs were absent on inspected S1 branch; no unverified deltas plotted. Legacy ADR/P5 runs omit eval_elapsed_s, shown as unallocated residual."
+    "fig5_pr44_47_runtime.png": "T4 run accounting comes from verified archived run JSONs; older reserve schemas lack per-stage evaluation timing, so elapsed remainder remains unallocated. CPU timings are exact S1-05 measurements on a small synthetic Apple M4 fixture."
   },
   "hf_inventory_search": {
     "repo": "bakali1/p4b-verify-scratch",
@@ -373,5 +378,32 @@
       "p95": 0.8977559910468366,
       "max": 0.9999661748363432
     }
+  },
+  "cpu_benchmarks": {
+    "source_path": "origin/wip/swarm-s1-backlog:docs/benchmarks/pr44_47_cpu_parity_2026-12-29.json",
+    "source_sha256": "ff1ec897a7fe0de64811dd058affc1ac1ebf803f1734130f1fd3baee32dbc9ae",
+    "base_commit": "7e2deb4",
+    "optimized_commit": "90d1e1b9",
+    "ab_eval_median_s": {
+      "baseline": 8.180194417000166,
+      "optimized": 5.9245019590016454,
+      "speedup": 1.380739591886072
+    },
+    "t0_cache_s": {
+      "cold": 6.048625957992044,
+      "warm": 0.06926795800973196,
+      "speedup": 87.32213467505754
+    },
+    "ce_ngram_cache": {
+      "baseline_s": 2.561775,
+      "optimized_s": 0.646581,
+      "speedup": 3.962
+    },
+    "eval_token_reuse": {
+      "baseline_s": 0.04329,
+      "optimized_s": 0.043624,
+      "speedup": 0.9923
+    },
+    "max_abs_bpb_delta": 0.0
   }
 }

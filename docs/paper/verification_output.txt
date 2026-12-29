@@ -1,1 +1,1 @@
-PASS: 64/64 numerical checks passed (tolerance 0.001)
+PASS: 103/103 checks passed; citations=15 by source={'arXiv': 4, 'ACL Anthology': 4, 'OpenAlex': 3, 'Semantic Scholar': 4}
