@@ -346,9 +346,10 @@ class SyncQueue:
             # out a deadline that means nothing outside the old process.
             if entry.next_attempt_at is not None:
                 entry = replace(entry, next_attempt_at=None)
-            # An UPLOADING record means the process died mid-upload: the
-            # content-addressed upload is safely retried.
-            if entry.state == UPLOADING:
+            # An UPLOADING or CORRUPT record means the process died mid-upload
+            # (or between persisting CORRUPT and the single re-upload attempt):
+            # replay as PENDING while preserving ``attempts``.
+            if entry.state in (UPLOADING, CORRUPT):
                 entry = replace(entry, state=PENDING)
             self._entries[entry.sha256] = entry
         # Reconcile the replayed decisions with the policy this queue is now

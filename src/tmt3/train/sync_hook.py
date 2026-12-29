@@ -80,12 +80,26 @@ class SyncHook:
         stored in :attr:`last_report` - the queue and the local hub stay
         intact either way.
         """
-        self._drainer.stop(timeout=budget_s)
+        joined = self._drainer.stop(timeout=budget_s)
+        self._drainer.check()
+        if self.stop_on_failure and not joined:
+            raise RuntimeError(
+                f"checkpoint sync drainer did not stop within {budget_s}s"
+            )
         self.last_report = self.queue.drain(
             self.remote, budget_s=budget_s, hub_dir=self.hub_dir
         )
         if self.stop_on_failure and self.last_report.failed:
             self.queue.raise_if_failed()
+        if (
+            self.stop_on_failure
+            and self.remote is not None
+            and self.last_report.pending
+        ):
+            digests = ", ".join(s[:12] for s in self.last_report.pending)
+            raise sync.SyncFailedError(
+                f"checkpoint sync left pending uploads at exit: {digests}"
+            )
         return self.last_report
 
 

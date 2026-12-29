@@ -1,0 +1,185 @@
+"""Pure-Python regression tests for Wave-2 P1 fixes (#68-#71 / W2-01..W2-04)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for _entry in (REPO_ROOT / "src", REPO_ROOT / "tools"):
+    if str(_entry) not in sys.path:
+        sys.path.insert(0, str(_entry))
+
+import smoke_phase3_resume_hub as smoke  # noqa: E402
+from tmt3.consolidate import sync  # noqa: E402
+from tmt3.data import corpus  # noqa: E402
+from tmt3.train import sync_hook  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# #68 (W2-01): drain_at_exit checks stop(), check(), and pending remote exit
+# ---------------------------------------------------------------------------
+def test_drain_at_exit_propagates_background_exception():
+    class _Drainer:
+        def stop(self, timeout=None):
+            return True
+
+        def check(self):
+            raise RuntimeError("background boom")
+
+    hook = sync_hook.SyncHook(
+        queue=SimpleNamespace(),
+        remote=None,
+        hub_dir=None,
+        stop_on_failure=True,
+    )
+    hook._drainer = _Drainer()
+    with pytest.raises(RuntimeError, match="background boom"):
+        hook.drain_at_exit(budget_s=1.0)
+
+
+def test_drain_at_exit_raises_on_failed_join_and_pending_remote():
+    class _UnjoinedDrainer:
+        def stop(self, timeout=None):
+            return False
+
+        def check(self):
+            return None
+
+    hook = sync_hook.SyncHook(
+        queue=SimpleNamespace(),
+        remote=object(),
+        hub_dir=None,
+        stop_on_failure=True,
+    )
+    hook._drainer = _UnjoinedDrainer()
+    with pytest.raises(RuntimeError, match="did not stop"):
+        hook.drain_at_exit(budget_s=0.1)
+
+    class _JoinedDrainer:
+        def stop(self, timeout=None):
+            return True
+
+        def check(self):
+            return None
+
+    class _Queue:
+        def drain(self, remote, budget_s, hub_dir):
+            return sync.DrainReport(
+                pending=["a" * 64],
+                stopped_budget=True,
+            )
+
+        def raise_if_failed(self):
+            raise AssertionError("should not call raise_if_failed with empty failed")
+
+    hook2 = sync_hook.SyncHook(
+        queue=_Queue(),
+        remote=object(),
+        hub_dir=None,
+        stop_on_failure=True,
+    )
+    hook2._drainer = _JoinedDrainer()
+    with pytest.raises(sync.SyncFailedError, match="pending uploads"):
+        hook2.drain_at_exit(budget_s=0.0)
+
+
+# ---------------------------------------------------------------------------
+# #69 (W2-02): SyncQueue recovers persisted CORRUPT entry on reload
+# ---------------------------------------------------------------------------
+def test_sync_queue_recovers_corrupt_entry_on_reload(tmp_path: Path):
+    q_path = tmp_path / "sync_queue.ndjson"
+    sha = "a" * 64
+    entry = sync.SyncEntry(
+        seq=1,
+        manifest={"tag": "t0", "kind": "checkpoint", "step": 1, "sha256": sha, "size_bytes": 10},
+        state=sync.CORRUPT,
+        path=str(tmp_path / "ckpt.npz"),
+        promoted=True,
+        attempts=1,
+        last_error="remote bytes do not match the manifest sha256",
+    )
+    q_path.write_text(json.dumps(entry.to_dict()) + "\n", encoding="utf-8")
+    reopened = sync.SyncQueue(q_path, policy=sync.SyncPolicy.pretraining())
+    pending = reopened.pending()
+    assert len(pending) == 1
+    assert pending[0].sha256 == sha
+    assert pending[0].state == sync.PENDING
+    assert pending[0].attempts == 1
+
+
+# ---------------------------------------------------------------------------
+# #70 (W2-03): corpus._write_sample rejects path traversal & symlink escape
+# ---------------------------------------------------------------------------
+def test_write_sample_rejects_traversal_and_preserves_victim(tmp_path: Path):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("do-not-delete", encoding="utf-8")
+    out = tmp_path / "sample"
+    out.mkdir()
+    (out / corpus.MANIFEST_NAME).write_text(
+        json.dumps({"files": {"../victim.txt": "0" * 64}}), encoding="utf-8"
+    )
+    manifest = corpus.SampleManifest(name="test")
+    with pytest.raises(ValueError, match="escapes out_dir"):
+        corpus._write_sample(out, {}, manifest)
+    assert victim.exists() and victim.read_text(encoding="utf-8") == "do-not-delete"
+
+
+def test_write_sample_rejects_absolute_path_and_symlink(tmp_path: Path):
+    victim = tmp_path / "victim2.txt"
+    victim.write_text("keep", encoding="utf-8")
+    out = tmp_path / "sample2"
+    out.mkdir()
+    manifest = corpus.SampleManifest(name="test")
+    (out / corpus.MANIFEST_NAME).write_text(
+        json.dumps({"files": {str(victim): "0" * 64}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="escapes out_dir"):
+        corpus._write_sample(out, {}, manifest)
+    assert victim.exists()
+
+    link = out / "link.txt"
+    link.symlink_to(victim)
+    (out / corpus.MANIFEST_NAME).write_text(
+        json.dumps({"files": {"link.txt": "0" * 64}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="symlink"):
+        corpus._write_sample(out, {}, manifest)
+    assert victim.exists()
+
+
+# ---------------------------------------------------------------------------
+# #71 (W2-04): smoke_phase3_resume_hub preserves pre-existing out_dir & KI
+# ---------------------------------------------------------------------------
+def test_smoke_main_preserves_preexisting_out_dir_on_skip(tmp_path: Path, monkeypatch):
+    out = tmp_path / "existing"
+    out.mkdir()
+    sentinel = out / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+
+    def _skip(_args):
+        raise smoke.SmokeSkip("no gpu")
+
+    monkeypatch.setattr(smoke, "run_smoke", _skip)
+    rc = smoke.main(["--out-dir", str(out)])
+    assert rc == 2
+    assert sentinel.exists()
+
+
+def test_smoke_main_does_not_swallow_keyboard_interrupt(tmp_path: Path, monkeypatch):
+    out = tmp_path / "existing_ki"
+    out.mkdir()
+    sentinel = out / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+
+    def _ki(_args):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(smoke, "run_smoke", _ki)
+    with pytest.raises(KeyboardInterrupt):
+        smoke.main(["--out-dir", str(out)])
+    assert sentinel.exists()
