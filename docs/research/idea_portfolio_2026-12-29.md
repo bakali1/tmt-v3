@@ -246,6 +246,26 @@ While `I-08` showed a tiny MSE gain (`-0.000177`) in `S4-05`, under realistic ne
 
 **Cross-Model Audit (`s4-08-audit-deepseek`, `opencode/deepseek-v4.1-flash-free`, `PASS` with minor `WARN`):** Confirmed real `nn.Module` + `AdamW` + `F.cross_entropy`, exact `6,144 == 6,144` parity (`7.218% <= 15%`), `backbone_max_drift == 0.0`, zero leakage, exact 6-decimal raw↔summary match, and `check_secrets: OK` (exit `0`, zero blobs). Two nuance flags recorded: (1) with `n=3`, paired `t = 3.55` (`df=2`, two-sided `p ≈ 0.071`) — unanimous 3/3 negative direction but underpowered; (2) high-entropy tasks were not *globally* starved (mean rank `4.42` vs `3.58` low-ent) — per-task normalization of the 15-step zero-init-`B` SVD probe caused **unstable rank allocation across seeds** (e.g., task 2 got ranks `1 / 3 / 8`), intermittently starving high-entropy tasks (`+3.3226` BPB on seed 0 task 2 at rank 1).
 
+---
+
+## 13. `S4-09` (`I-08v2`): Entropy-Floored Rank Allocation Test (`r_min=4`, `budget=48`)
+
+Tested whether raising the floor to `r_min=4` and replacing the noisy 15-step SVD probe with training-split-only initial byte-CE loss rescues `I-08` (**Mac M4**, `Python 3.12.16`, `PyTorch 2.16.0`, `16.558 s`, commits `0082d37` + `4d7de73`; budget raised `32 → 48` so slack above `8 × 4 = 32` is non-zero; exact parity **`9,216 == 9,216 == 9,216`**, **`10.8271% <= 15.0%`**, `backbone_max_drift == 0.0`).
+
+| Arm | Mean BPB ± Std | Mean Δ vs `uniform` | Worst BPB ± Std | Worst Δ vs `uniform` |
+|---|---:|---:|---:|---:|
+| **`uniform` (`r=6` all 8)** | **`4.2196 ± 0.2104`** | `0.0000` | `7.9186 ± 0.3091` | `0.0000` |
+| `energy_proportional` (`15`-step SVD, `r_min=1`) | `4.3244 ± 0.2723` | **`+0.1048 ± 0.0639`** | `7.7461 ± 0.2922` | `-0.1725 ± 0.1090` |
+| **`ce_entropy_floored` (`r_min=4`, init CE)** | **`4.2196 ± 0.2350`** | **`-0.000051 ± 0.034854`** | `7.8529 ± 0.3731` | `-0.0657 ± 0.0929` |
+
+Per-seed `ce_entropy_floored` deltas vs `uniform`: seed `0` **`-0.0050`** (`[6,6,6,7,4,7,6,6]`), seed `1` **`-0.0400`** (`[7,8,8,7,5,4,5,4]`), seed `2` **`+0.0449`** (`[6,6,6,7,4,6,8,5]`).
+
+**Definitive Verdict: No benefit from allocation; `UNIFORM` rank retained by parsimony — `I-08` & `I-08v2` stay `KILLED` for Wave 1 (`18.00 CU` / `205.61 CU` unchanged, `187.61 CU` headroom).**  
+The `r_min=4` floor eliminated the catastrophic regression from low-rank starvation (damping cross-seed rank range from `3.5` → `1.75`), but `ce_entropy_floored` tied `uniform` within noise (`-0.000051 ± 0.034854` BPB, `|t| ≈ 0.002`; `2/3` tiny wins vs `1/3` loss), while `uniform` beat `energy_proportional` 3/3 (`+0.1048 ± 0.0639` BPB). No empirical justification to add allocator complexity or spend `12.00 CU`.
+
+**Cross-Model Audit (`s4-09-audit-deepseek`, `opencode/deepseek-v4.1-flash-free`, `PASS`):** Verified zero eval leakage across all 24 `(seed, task)` pairs, exact `9,216 == 9,216 == 9,216` parity (`10.8271% <= 15.0%`), `backbone_max_drift == 0.0`, exact raw↔summary match, reproducible `ce_floored_ranks` from `init_train_ce` (Pearson `-0.108` vs `energy_ranks`), and `check_secrets: OK` (exit `0`, zero blobs).
+
+
 
 
 
