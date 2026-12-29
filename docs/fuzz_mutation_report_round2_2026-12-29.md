@@ -33,3 +33,22 @@ All six post-hardening survivors are in `src/tmt3/cl/data.py`:
 The Round 2 hardening tests pass on clean source. **0 real `src/` bugs found.**
 `git diff -- src/` was empty after both mutation runs; the runner mutates only
 copies under `/tmp`.
+
+## Mac M4 serving fuzz verification
+
+Command: `PY=/tmp/tmt3_swarm_wt/.venv/bin/python; $PY -m pytest -v tests/test_fuzz_core_serving.py tests/test_mutation_hardening_r2.py`
+
+| Test file | Passed | Failed | Result |
+| --- | ---: | ---: | --- |
+| `tests/test_fuzz_core_serving.py` | 45 | 0 | PASS |
+| `tests/test_mutation_hardening_r2.py` | 4 | 0 | PASS |
+| **Total** | **49** | **0** | **PASS (0.95s)** |
+
+Test-only fixes: use `st.just(16)` for the fixed Hypothesis argument; pass a
+malformed centroid through `ExpertPackage.from_dict` because `_package()` takes
+no keyword arguments; and exercise `backoff_delay` on `SyncQueue`, which owns
+the backoff settings and method. **0 real `src/` bugs found.**
+
+Review verdict: local review found no tautological assertions, missing bounds,
+or problematic mocks; an independent cross-model review was not performed in
+this worker environment.

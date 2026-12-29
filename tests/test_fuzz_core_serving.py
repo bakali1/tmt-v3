@@ -392,7 +392,7 @@ def test_tmt0_half_life_helpers(d_model):
 
 
 @settings(max_examples=25, deadline=None)
-@given(seq_len=seq_len_st, d_model=16)
+@given(seq_len=seq_len_st, d_model=st.just(16))
 def test_tmt0_block_trace_contract(seq_len, d_model):
     block = _mk_tmt0_block(d_model)
     x = torch.randn(1, seq_len, d_model)
@@ -633,8 +633,10 @@ def test_life_log_and_expert_package_roundtrip_and_errors():
         expert_package.ExpertPackage.from_dict(data)
     with pytest.raises(expert_package.ExpertPackageError):
         expert_package.ExpertPackage.from_json("{oops")
+    data = package.to_dict()
+    data["router_centroid"] = [0.0] * 383
     with pytest.raises(expert_package.PackageValidationError):
-        _package(router_centroid=[0.0] * 383).to_json()
+        expert_package.ExpertPackage.from_dict(data)
 
 
 # ---------------------------------------------------------------------------
@@ -687,7 +689,7 @@ def test_sync_policy_select(retain, no_regression, is_final):
 @settings(max_examples=25, deadline=None)
 @given(attempts=st.integers(min_value=0, max_value=6))
 def test_sync_backoff_delay(attempts):
-    policy = sync.SyncPolicy()
+    policy = sync.SyncQueue("unused-sync-backoff.jsonl")
     exponent = max(attempts - 1, 0)
     expected = min(policy.backoff_base_s * (2 ** exponent), policy.backoff_max_s)
     assert policy.backoff_delay(attempts) == expected
