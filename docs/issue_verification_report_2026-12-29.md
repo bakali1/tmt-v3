@@ -80,5 +80,31 @@
 - **`#51` (PR `#61`):** Downstream min-bound check already rejected `-Inf` for `ruler.cl.pass_se_multiplier` on `90d1e1b9`; the shared `_as_number` defect was real and PR `#61` rejects all three non-finite values centrally.
 
 ## Cleanup Verification
-- All temporary Mac M4 worktrees (`/tmp/tmt3_swarm_wt/v1-base`, `v1-pr61`, `v1-pr62`, `v1-pr64`) and temp git repos were removed via `git worktree remove --force` / `rm -rf`.
-- All `V1` hub locks (`v1-b1-p0p1-astra`, `v1-b2a-p2-astra`, `v1-b2b-p2-astra`, `v1-b3-mac-luna`, `v1-b4-p3-29-luna`, `v1-b4-p3-36-luna`) were released cleanly.
+- All temporary Mac M4 worktrees (`/tmp/tmt3_swarm_wt/v1-base`, `v1-pr61`, `v1-pr62`, `v1-pr64`, `v1-r2-pr62`) and temp git repos were removed via `git worktree remove --force` / `rm -rf`.
+- All `V1` hub locks (`v1-b1-p0p1-astra`, `v1-b2a-p2-astra`, `v1-b2b-p2-astra`, `v1-b3-mac-luna`, `v1-b4-p3-29-luna`, `v1-b4-p3-36-luna`, `v1-r2-p1-astra`, `v1-r2-p2-astra`, `v1-r2-mac-luna`) were released cleanly.
+
+## Round-2 Re-Verification (`V1-R2`)
+
+Re-verified updated PR heads after `D1-S2` completed `S2-08` & `S2-09`:
+- PR `#65` (`origin/wip/fix-48-50-53-bench` @ `79f0015da9c2fc390d50a2813ac09ffd92faa722`, prior R1 `a84d584c`)
+- PR `#66` (`origin/wip/fix-59-54-55-slop` @ `6a0b5b2b5f538bed78956d0b99e641fef4829947`, prior R1 `e24d5f0e`)
+- PR `#62` (`origin/wip/fix-37-38-39-40-moe-guards` @ `820d8dcd9698d3a45948149bfc6bc6f0da21e0fa`, prior R1 `8680386e`)
+
+### Updated Tally After `V1-R2`
+- **Issue Verdicts (18):** `16 CONFIRMED_REAL`, `1 PARTIAL` (`#36`), `1 ALREADY_FIXED` (`#29`), `0 FALSE_POSITIVE`
+- **PR Fix Verdicts (18):** `15 FIX_VERIFIED` (incl. `#36` pending `RIMA-03` MX150 smoke, `#48` within documented 128-byte threshold, `#39` with minor test-param note), `2 FIX_INCOMPLETE` (`#37`, `#54`), `1 NO_PR` (`#29`)
+
+### `V1-R2` Verdict Table
+
+| Issue | PR (new SHA) | Prior R1 Verdict | R2 Verdict | Verifier Model/Host | Evidence (exact command/result) |
+|---|---|---|---|---|---|
+| `#37` | `#62` (`820d8dcd`) | `FIX_INCOMPLETE` | `FIX_INCOMPLETE` | `gpt-6.3-astra` (low) / `archlinux` + `gpt-6-luna` (medium) / `Mac M4` | Full-batch parity now implemented (`experts.py:1372`) & 2nd-row divergence tested (`tests/test_s2_moe_guards.py:70-94`, Mac M4 `RuntimeError` on shape `(2, 32)`, suite `10 passed`). Remaining gap: cache key (`experts.py:1299-1304`) still excludes sequence length, so changed seq-lens do not trigger revalidation. |
+| `#39` | `#62` (`820d8dcd`) | `FIX_VERIFIED` (test gap) | `FIX_VERIFIED` (test gap) | `gpt-6.3-astra` (low) / `archlinux` + `gpt-6-luna` (medium) / `Mac M4` | Production fix raises `ValueError` in `4/4` `(rslot in {None,1}) x (update in {False,True})` combos on Mac M4. Minor test gap remains: `tests/test_s2_moe_guards.py:98-99,108-117` parameterizes `{None, 0} x {False, True}` instead of `{None, 1} x {False, True}`. |
+| `#40` | `#62` (`820d8dcd`) | `FIX_INCOMPLETE` | `FIX_VERIFIED` | `gpt-6.3-astra` (low) / `archlinux` + `gpt-6-luna` (medium) / `Mac M4` | Both `[0,-1]` (`n_experts=4`) and `[0,-1,-1]` (`n_experts=2`) raise `PackageError` before flushing or mutating host state (`0` flush calls, `package.py:172-180,630-648`). Mac M4 `pytest -q tests/test_s2_moe_guards.py` -> `10 passed`. |
+| `#48` | `#65` (`79f0015d`) | `FIX_VERIFIED` (interior gap) | `FIX_VERIFIED` (within 128B threshold) | `gpt-6.3-astra` (medium) / `archlinux` | Extracted `_overlap_guard` (`ce_ruler.py:94,607-686,706-717`): 500-byte interior-only overlap with distinct prefixes/suffixes now raises `OverlapError`; containment & 20000/20001 rejected; disjoint allowed. Note: 5/6 overlapping bytes pass due to documented 128-byte minimum partial-overlap threshold. |
+| `#54` | `#66` (`6a0b5b2b`) | `FIX_INCOMPLETE` | `FIX_INCOMPLETE` | `gpt-6.3-astra` (medium) / `archlinux` | R1 self-attestation removed; ordinary custom paths & symlinks require explicit SHA or opt-in in both modes (`run_phase4b_moe.py:829-850,860-865,898-933`). Remaining edge-case bypass: in tiny mode, a local file literally named like a built-in alias (e.g. `phase3-window-final-step061035`) loads with `expected_sha256=None, verify_sha=False` because the resolver prefers local files while the model builder classifies by alias string. |
+| `#59` | `#66` (`6a0b5b2b`) | `FIX_INCOMPLETE` | `FIX_VERIFIED` | `gpt-6.3-astra` (medium) / `archlinux` | Extracted `--eval-only` caller & validator (`run_phase4b_moe.py:1477-1504,1806-1821`): 9/9 invalid packages (missing/None/empty/whitespace/wrong tag; missing/empty/whitespace/mismatched core hash) rejected before `apply_adapter_package`; only matching package applied, with live hash forwarded in every case. |
+
+### Minimal Follow-Up for Remaining 2 `FIX_INCOMPLETE` Items
+- **`#37` (`PR #62`):** Include sequence length in `_check_early_exit_parity` cache key (`src/tmt3/moe/experts.py:1299-1304`) or document fixed-seq-len assumption.
+- **`#54` (`PR #66`):** In `tools/run_phase4b_moe.py:898-933`, classify local files resolved from alias strings as local checkpoints requiring digest/opt-in (not as built-in remote aliases).
