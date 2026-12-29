@@ -90,12 +90,17 @@ def test_resolve_base_path_local_file_allowed(tmp_path: Path):
 # #55: actual_source_counts excludes overflow-skipped steps
 # ---------------------------------------------------------------------------
 def test_actual_source_counts_excludes_skipped_steps():
-    # batch_size=2, 3 steps: step 0 -> [0, 1], step 1 -> [2, 2] (skipped), step 2 -> [0, 0]
-    stream = SimpleNamespace(batch_size=2, choices=[0, 1, 2, 2, 0, 0])
+    # batch_size=2, grad_accum=2 -> 4 slots/step, 3 steps:
+    # step 0 -> [0, 1, 0, 1], step 1 -> [2, 2, 2, 2] (skipped), step 2 -> [0, 0, 1, 0]
+    stream = SimpleNamespace(
+        batch_size=2,
+        grad_accum=2,
+        choices=[0, 1, 0, 1, 2, 2, 2, 2, 0, 0, 1, 0],
+    )
     counts = p4b.actual_source_counts(stream, [0, 2])
     expected = {name: 0 for name in cl_data.SOURCE_ORDER}
-    expected[cl_data.SOURCE_ORDER[0]] = 3
-    expected[cl_data.SOURCE_ORDER[1]] = 1
+    expected[cl_data.SOURCE_ORDER[0]] = 5
+    expected[cl_data.SOURCE_ORDER[1]] = 3
     assert counts == expected
 
 

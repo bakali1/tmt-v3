@@ -1403,10 +1403,10 @@ def _train_stage_moe(
 def actual_source_counts(stream, step_indices: Sequence[int]) -> dict[str, int]:
     """Count stream sources over only the completed (non-skipped) step indices."""
     counts = {name: 0 for name in cl_data.SOURCE_ORDER}
-    batch = int(stream.batch_size)
+    slots_per_step = int(stream.batch_size) * int(getattr(stream, "grad_accum", 1))
     for step_idx in step_indices:
-        lo = int(step_idx) * batch
-        hi = lo + batch
+        lo = int(step_idx) * slots_per_step
+        hi = lo + slots_per_step
         for choice in stream.choices[lo:hi]:
             counts[cl_data.SOURCE_ORDER[int(choice)]] += 1
     return counts
