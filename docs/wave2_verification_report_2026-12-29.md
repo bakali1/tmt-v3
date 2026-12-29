@@ -55,3 +55,26 @@ Global remaining budget at verification time: **`8/20` issues** (`12/20` reserve
 ## Cleanup Verification
 - Temporary Mac M4 worktree `/tmp/tmt3_swarm_wt/v1-w2-base` and all `/tmp` scratch dirs on `archlinux` were removed cleanly.
 - All `V1-W2` hub locks (`v1-w2-p1-astra`, `v1-w2-p2-astra`, `v1-w2-mac-luna`) were released cleanly.
+
+## Draft PR `#74` Verification (`V1-PR74` @ `66a0de61`)
+
+**Scope:** PR `#74` (`origin/wip/fix-w2-p1-sync-corpus-smoke` @ `66a0de616438dccc0db8cff69c641c864982cda8`, `5 files changed, +231/-9`, zero `*.jsonl`, `git diff --check` clean) vs baseline `origin/main` (`3ff68a86`).  
+**Verifiers:** `codex/gpt-6.3-astra` (medium, `archlinux`) completed adversarial verification + `54/54` targeted tests passed. `Mac M4` `codex/gpt-6-luna` failed immediately due to **Codex usage limit** (`try again at Jan 28th, 2027 1:12 PM`); lock released cleanly, and 8-PR stack + pairwise mergeability checks were run on `archlinux`.
+
+### `V1-PR74` Verdict Table (`2 FIX_VERIFIED`, `2 FIX_INCOMPLETE`)
+
+| Issue | ID | File | Verdict | Adversarial Repro Result (`3ff68a86` vs `66a0de61`) | Edge Cases / Notes |
+|---|---|---|---|---|---|
+| `#68` | `W2-01` | `src/tmt3/train/sync_hook.py` | **`FIX_VERIFIED`** | Baseline silently returned on failed join, background exception, and pending remote uploads. PR raises in all 3 cases. | Offline pending and clean exits succeed; non-strict pending remains allowed. |
+| `#69` | `W2-02` | `src/tmt3/consolidate/sync.py` | **`FIX_INCOMPLETE`** | Baseline stranded `CORRUPT`. PR recovers `PENDING` with attempts preserved, **but** persistent mismatch performs **3 uploads instead of 2**. | A remote accepting only the 3rd upload incorrectly reaches `SYNCED` (replay resets the one-reupload allowance). |
+| `#70` | `W2-03` | `src/tmt3/data/corpus.py` | **`FIX_VERIFIED`** | Baseline deleted external victims via traversal, absolute paths, and directory symlinks. PR rejects all tested escapes and preserves victims. | Leaf symlinks and escaped writes rejected; normal in-dir deletion still succeeds. |
+| `#71` | `W2-04` | `tools/smoke_phase3_resume_hub.py` | **`FIX_INCOMPLETE`** | PR preserves pre-existing dirs on skip, invalid split, and `KeyboardInterrupt` (propagates `BaseException`). **However**, both revisions delete a directory independently created during the CUDA availability check. | `--keep-local` and invocation-created cleanup work; initial existence check does not establish directory ownership. |
+
+### Pairwise & 8-PR Stack Mergeability (`archlinux` git check, cleaned up)
+- **Pairwise `#74` vs `#61–#67`:** **`7/7 CLEAN`** (`#61, #62, #63, #64, #65, #66, #67` all merge cleanly with `66a0de61`).
+- **Sequential 8-PR stack (`#64 -> #62 -> #63 -> #61 -> #65 -> #66 -> #67 -> #74` on `3ff68a86`):** `#64`, `#62`, `#63`, `#61`, `#65` merged `CLEAN`; **`#66` (`0f55efc9`) hit a pre-existing conflict in `tools/run_phase4b_moe.py`** (unrelated to `#74`).
+- **Device Note:** `Mac M4` pytest + Bash 3.2 `check_secrets.sh` could not be executed via `gpt-6-luna` due to Codex usage limit (pending alternate non-Codex runner if needed).
+
+### `V1-PR74` Cleanup Verification
+- Temporary stack worktree `/tmp/tmt3_swarm_wt/v1-stack8-arch` and all `/tmp/v1_pr74_*` scratch dirs removed cleanly.
+- Hub locks `v1-pr74-astra` and `v1-pr74-mac-luna` released cleanly; zero `V1` locks active.
