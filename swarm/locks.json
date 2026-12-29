@@ -1,0 +1,47 @@
+{
+  "schema_version": 2,
+  "updated_utc": "2026-12-29T16:27:58Z",
+  "global_limits": {
+    "max_depth2_total": 15,
+    "max_helium_low": 6,
+    "max_luna_mac_m4": 3,
+    "max_draft_prs": 10,
+    "max_new_issues": 20
+  },
+  "hosts": {
+    "mac_m4": {
+      "offline": false,
+      "max_total": 8,
+      "max_heavy": 3,
+      "max_python_rss_gb": 16
+    },
+    "archlinux": {
+      "offline": false,
+      "max_total": 4,
+      "max_heavy": 1
+    },
+    "agroaudit": {
+      "offline": false,
+      "max_total": 3,
+      "max_heavy": 0,
+      "throttle_avail_gi": 1.0,
+      "throttle_psi": 0.5,
+      "throttled_max_total": 2
+    },
+    "rima": {
+      "offline": true,
+      "max_total": 4,
+      "max_heavy": 2,
+      "max_cuda": 1
+    }
+  },
+  "cuda_locks": {
+    "rima_mx150": "/tmp/rima_mx150.lock"
+  },
+  "active_workers": {},
+  "file_locks": {},
+  "budgets": {
+    "draft_prs_reserved": [],
+    "issues_reserved": []
+  }
+}

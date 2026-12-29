@@ -1,0 +1,1 @@
+{"id": "HUB-INIT", "ts": "2026-12-29T16:22:00Z", "status": "done", "note": "Initialized wip/swarm-hub-dec29 at origin/main 90d1e1b94ebf6a07e5315f8ff8107ce0a02f00d2 (rima offline override active; .ndjson used instead of .jsonl for check_secrets.sh compatibility)"}

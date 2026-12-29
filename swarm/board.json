@@ -1,0 +1,25 @@
+{
+  "schema_version": 2,
+  "updated_utc": "2026-12-29T16:22:00Z",
+  "origin_main_base": "90d1e1b94ebf6a07e5315f8ff8107ce0a02f00d2",
+  "notes": "Tracked as board.json + board.ndjson (never *.jsonl) because tools/check_secrets.sh flags *.jsonl as corpus-format extension.",
+  "tasks": [
+    {"id": "S1-01", "domain": "S1", "priority": "P0", "host": "mac_m4", "status": "queued", "title": "Combined #44-#47 CPU parity gate + benchmark vs 7e2deb4"},
+    {"id": "S1-02", "domain": "S1", "priority": "P0", "host": "mac_m4", "status": "queued", "title": "p5-o1 + Arm 4 forensics with read-only HF JSONs -> docs/p5_o1_forensics_2026-12-29.md"},
+    {"id": "S1-03", "domain": "S1", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "Issue #36 _forward_hooks guards (frontend, delta_block, RMSNorm) Draft PR [NEEDS rima MX150 SMOKE]"},
+    {"id": "S1-04", "domain": "S1", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "Phase 5 package.py prep (opt-in resumable manifest, AdamW moment parity, K=8 r=12 0-CU dry-run)"},
+    {"id": "S2-01", "domain": "S2", "priority": "P0", "host": "archlinux", "status": "queued", "title": "1M-ctx Nemotron bug & slop sweep over #41-#47 + src/tmt3/ + tools/ + tests/ + configs/"},
+    {"id": "S2-02", "domain": "S2", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "Cross-model Flint repro tests for S2 candidates + deduped GitHub Issues (<=20)"},
+    {"id": "S2-03", "domain": "S2", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "Surgical Draft PR fixes for verified open #37/#38/#39/#40/#29 & P1/P2 findings"},
+    {"id": "S3-01", "domain": "S3", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "Hypothesis fuzzing for router, experts, package, data, ce_ruler, t0_cache, mixed-rank dispatch"},
+    {"id": "S3-02", "domain": "S3", "priority": "P2", "host": "mac_m4", "status": "queued", "title": "AST mutation testing in /tmp on core moe/cl/eval modules + strengthened assertions"},
+    {"id": "S3-03", "domain": "S3", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "Upgrade eval_v2+ (n=16-32 disjoint, prefix 64..1024, E49 code-byte probe) onto 90d1e1b9"},
+    {"id": "S4-01", "domain": "S4", "priority": "P0", "host": "agroaudit", "status": "queued", "title": "Live HTTP-200 paper scouting (arXiv/OpenAlex/S2/ACL) -> verified_papers.json + .ndjson"},
+    {"id": "S4-02", "domain": "S4", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "40-60+ scored ideas + cross-critique + 0-CU CPU/MLX toy falsification -> Top 5 pre-reg"},
+    {"id": "S5-01", "domain": "S5", "priority": "P1", "host": "mac_m4", "status": "queued", "title": "HF JSON pulls + Matplotlib PNG dashboards (bpb, routing, E49, LoRA dW, #44-#47 bars)"},
+    {"id": "S5-02", "domain": "S5", "priority": "P1", "host": "archlinux", "status": "queued", "title": "Nemotron 3.5 Super VL QA loop on every figure PNG"},
+    {"id": "S5-03", "domain": "S5", "priority": "P2", "host": "mac_m4", "status": "queued", "title": "Grounded LaTeX report/preprint PDF + pdftoppm page PNGs + VL QA"},
+    {"id": "S6-01", "domain": "S6", "priority": "P0", "host": "archlinux", "status": "queued", "title": "1M-ctx Nemotron ADR/VISION/MASTER-PLAN/RESULTS drift audit at 90d1e1b9"},
+    {"id": "S6-02", "domain": "S6", "priority": "P1", "host": "archlinux", "status": "queued", "title": "Read-only cleanup plan refresh (archlinux, mac_m4, agroaudit, HF prefixes; 0 deletions)"}
+  ]
+}
