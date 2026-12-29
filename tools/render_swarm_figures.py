@@ -221,7 +221,10 @@ def make_figures(records, data_dir, out):
         availability_card(ax, "LoRA ΔW cosine", "adapter.npz bundles listed in figure manifest", "No compatible verified ΔW arrays were available.")
     save(fig, out / "fig4_lora_dw_cosine.png")
 
-    wanted = [("CL_frozen_s0", "CL frozen s0"), ("CL_rsv_s0", "P5-O1 reserve s0"), ("CL_rsv_het_r32_s0", "Arm 4 r32 s0")]
+    wanted = [("CL_frozen_s0", "CL frozen s0"), ("CL_frozen_s1", "CL frozen s1"),
+              ("CL_rsv_s0", "P5-O1 reserve s0"), ("CL_rsv_s2", "P5-O1 reserve s2"),
+              ("CL_rsv_rev_s0", "P5-O1 reserve reverse s0"),
+              ("CL_rsv_het_r32_s0", "Arm 4 r32 s0")]
     names, train, eval_s, residual, totals = [], [], [], [], []
     for key, label in wanted:
         d = records.get(key)
