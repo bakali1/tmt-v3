@@ -460,19 +460,33 @@ class Phase3Config:
                 "--resume-from (local path) and --resume-from-hub are mutually "
                 "exclusive: pick one source"
             )
-        if not float(self.max_wall_hours) > 0:
+        if not (
+            math.isfinite(float(self.max_wall_hours))
+            and float(self.max_wall_hours) > 0
+        ):
             raise Phase3Error(
-                f"max_wall_hours must be > 0, got {self.max_wall_hours!r}"
+                f"max_wall_hours must be finite and > 0, got {self.max_wall_hours!r}"
             )
-        if float(self.abort_below_cu) < 0:
+        if not (
+            math.isfinite(float(self.abort_below_cu))
+            and float(self.abort_below_cu) >= 0
+        ):
             raise Phase3Error(
-                f"abort_below_cu must be >= 0, got {self.abort_below_cu!r}"
+                f"abort_below_cu must be finite and >= 0, got {self.abort_below_cu!r}"
             )
-        if not float(self.cu_per_hour) > 0:
-            raise Phase3Error(f"cu_per_hour must be > 0, got {self.cu_per_hour!r}")
-        if float(self.elapsed_hours_before) < 0:
+        if not (
+            math.isfinite(float(self.cu_per_hour)) and float(self.cu_per_hour) > 0
+        ):
             raise Phase3Error(
-                f"elapsed_hours_before must be >= 0, got {self.elapsed_hours_before!r}"
+                f"cu_per_hour must be finite and > 0, got {self.cu_per_hour!r}"
+            )
+        if not (
+            math.isfinite(float(self.elapsed_hours_before))
+            and float(self.elapsed_hours_before) >= 0
+        ):
+            raise Phase3Error(
+                f"elapsed_hours_before must be finite and >= 0, "
+                f"got {self.elapsed_hours_before!r}"
             )
 
 
@@ -2193,14 +2207,17 @@ def parse_colab_usage(text: str) -> dict:
                 break
         if result["balance_cu"] is not None or result["usage_rate_cu_per_hour"] is not None:
             return result
-    balance = re.search(rf"balance[^0-9\-]*{_NUMBER}", text, re.IGNORECASE)
-    rate = re.search(
-        rf"(?:usage\s*rate|rate)[^0-9\-]*{_NUMBER}", text, re.IGNORECASE
-    )
-    if balance:
-        result["balance_cu"] = float(balance.group(1))
-    if rate:
-        result["usage_rate_cu_per_hour"] = float(rate.group(1))
+    for line in text.splitlines():
+        if result["balance_cu"] is None:
+            balance = re.search(rf"balance[^0-9\-]*{_NUMBER}", line, re.IGNORECASE)
+            if balance:
+                result["balance_cu"] = float(balance.group(1))
+        if result["usage_rate_cu_per_hour"] is None:
+            rate = re.search(
+                rf"(?:usage\s*rate|rate)[^0-9\-]*{_NUMBER}", line, re.IGNORECASE
+            )
+            if rate:
+                result["usage_rate_cu_per_hour"] = float(rate.group(1))
     return result
 
 
