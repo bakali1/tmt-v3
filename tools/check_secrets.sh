@@ -37,7 +37,7 @@ secret_patterns=(
 )
 
 while IFS= read -r -d '' f; do
-  lower=${f,,}
+  lower=$(printf '%s' "$f" | tr '[:upper:]' '[:lower:]')
   case "$lower" in
     data/*)
       hit "$f" "tracked under data/ (corpora are gitignored)"
@@ -58,7 +58,10 @@ while IFS= read -r -d '' f; do
       continue
       ;;
   esac
-  [ -f "$f" ] || continue
+  if [ ! -f "$f" ]; then
+    echo "WARN $f  (tracked file missing from working tree)" >&2
+    continue
+  fi
   size=$(wc -c < "$f")
   if [ "$size" -gt 5242880 ]; then
     hit "$f" "tracked file larger than 5 MB (possible blob/corpus)"

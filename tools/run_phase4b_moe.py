@@ -1289,13 +1289,15 @@ def _train_stage_moe(
                 scaler.update()
             continue
         stack.protect_unselected(optimizer, selected=selected_union)
-        torch.nn.utils.clip_grad_norm_(params, grad_clip)
-        if scaler is not None:
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            optimizer.step()
-        stack.restore_unselected(optimizer)
+        try:
+            torch.nn.utils.clip_grad_norm_(params, grad_clip)
+            if scaler is not None:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
+        finally:
+            stack.restore_unselected(optimizer)
         losses.append(step_loss / float(grad_accum))
         aux_values.append(aux_total / float(grad_accum))
         tokens_this_stage += micro_batch * grad_accum * int(cfg.seq_len)
