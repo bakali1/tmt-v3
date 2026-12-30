@@ -248,6 +248,12 @@ def build_centroids_from_features(
             "n_windows_total": int(all_rows.shape[0]),
         }
 
+    if mode in ("topic_4", "topic_fw_coding_stories_math", "topic_fw_stories_code_chess"):
+        if int(k_pre) != 4:
+            raise ValueError(
+                f"topic mode {mode!r} requires k_pre == 4, got k_pre={int(k_pre)}"
+            )
+
     if mode == "routing_aligned":
         if pkg_path is None:
             raise ValueError("pkg_path is required for mode='routing_aligned'")
@@ -1002,6 +1008,84 @@ def _score_sweep_entry(entry: Mapping[str, Any]) -> tuple:
     )
 
 
+def _file_fingerprint_identity(path: Path) -> dict[str, Any]:
+    """Return a deterministic content/stat identity for cache fingerprinting."""
+    p = Path(path)
+    if not p.is_file():
+        return {"path": str(p), "resolved_path": str(p.resolve()), "exists": False}
+    stat = p.stat()
+    digest = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return {
+        "path": str(p),
+        "resolved_path": str(p.resolve()),
+        "exists": True,
+        "bytes": int(stat.st_size),
+        "mtime_ns": int(stat.st_mtime_ns),
+        "sha256": digest.hexdigest(),
+    }
+
+
+def _feature_cache_fingerprint(
+    *,
+    label: str,
+    ckpt_path: Path,
+    phase35_data_dir: Path,
+    cl_data_dir: Path,
+    layer: int,
+    n_windows_per_file: int,
+    pool_windows_per_source: int,
+    steps_per_task: int,
+    val_windows: int,
+    seq_len: int,
+    batch_size: int,
+    grad_accum: int,
+    val_frac: float,
+    seed: int,
+) -> str:
+    """Hash checkpoint, data files, and extraction config into a cache fingerprint."""
+    p35_dir = Path(phase35_data_dir)
+    cl_dir = Path(cl_data_dir)
+    cl_fnames = [cl_data.TASK_FILES[t] for t in TASK_NAMES] + [
+        "fw_replay.txt",
+        "synth_train.txt",
+    ]
+    payload = {
+        "label": str(label),
+        "checkpoint": _file_fingerprint_identity(Path(ckpt_path)),
+        "phase35_data_dir": {
+            "path": str(p35_dir),
+            "resolved_path": str(p35_dir.resolve()),
+            "files": {
+                fname: _file_fingerprint_identity(p35_dir / fname)
+                for fname in PHASE35_FILES
+            },
+        },
+        "cl_data_dir": {
+            "path": str(cl_dir),
+            "resolved_path": str(cl_dir.resolve()),
+            "files": {
+                fname: _file_fingerprint_identity(cl_dir / fname)
+                for fname in cl_fnames
+            },
+        },
+        "layer": int(layer),
+        "n_windows_per_file": int(n_windows_per_file),
+        "pool_windows_per_source": int(pool_windows_per_source),
+        "steps_per_task": int(steps_per_task),
+        "val_windows": int(val_windows),
+        "seq_len": int(seq_len),
+        "batch_size": int(batch_size),
+        "grad_accum": int(grad_accum),
+        "val_frac": repr(float(val_frac)),
+        "seed": int(seed),
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
 def evaluate_checkpoint(
     *,
     label: str,
@@ -1037,29 +1121,56 @@ def evaluate_checkpoint(
         )
 
     train_corpus = load_phase4a_train_only(cl_data_dir)
+    cache_fingerprint = _feature_cache_fingerprint(
+        label=label,
+        ckpt_path=ckpt_path,
+        phase35_data_dir=phase35_data_dir,
+        cl_data_dir=cl_data_dir,
+        layer=layer,
+        n_windows_per_file=n_windows_per_file,
+        pool_windows_per_source=pool_windows_per_source,
+        steps_per_task=steps_per_task,
+        val_windows=val_windows,
+        seq_len=seq_len,
+        batch_size=batch_size,
+        grad_accum=grad_accum,
+        val_frac=val_frac,
+        seed=seed,
+    )
+    cache_loaded = False
     if cache_file is not None and cache_file.is_file():
-        print(f"[calib:{label}] loading cached L{layer} features from {cache_file}", flush=True)
         with np.load(cache_file, allow_pickle=False) as z:
-            meta = json.loads(bytes(z["meta_json"].tobytes()).decode("utf-8"))
-            base_info = meta["base_info"]
-            p35_id = meta["p35_id"]
-            p35_feats = {t: z[f"p35.{t}"].copy() for t in meta["p35_keys"]}
-            val_feats = {k: z[f"val.{k}"].copy() for k in meta["val_keys"]}
-            stage_data = []
-            for s in meta["stages"]:
-                sn = s["stage_name"]
-                stage_data.append(
-                    {
-                        "stage_name": sn,
-                        "stage_index": int(s["stage_index"]),
-                        "feats": z[f"stage.{sn}.feats"].copy(),
-                        "sources": list(s["sources"]),
-                        "batch_size": int(s["batch_size"]),
-                        "unique_windows": int(s["unique_windows"]),
-                        "total_windows": int(s["total_windows"]),
-                    }
+            cached_meta = json.loads(bytes(z["meta_json"].tobytes()).decode("utf-8"))
+            cached_fingerprint = cached_meta.get("cache_fingerprint")
+            if cached_fingerprint != cache_fingerprint:
+                print(
+                    f"[calib:{label}] ignoring stale feature cache {cache_file} "
+                    f"(fingerprint {'missing' if cached_fingerprint is None else 'mismatch'})",
+                    flush=True,
                 )
-    else:
+            else:
+                print(f"[calib:{label}] loading cached L{layer} features from {cache_file}", flush=True)
+                meta = cached_meta
+                base_info = meta["base_info"]
+                p35_id = meta["p35_id"]
+                p35_feats = {t: z[f"p35.{t}"].copy() for t in meta["p35_keys"]}
+                val_feats = {k: z[f"val.{k}"].copy() for k in meta["val_keys"]}
+                stage_data = []
+                for s in meta["stages"]:
+                    sn = s["stage_name"]
+                    stage_data.append(
+                        {
+                            "stage_name": sn,
+                            "stage_index": int(s["stage_index"]),
+                            "feats": z[f"stage.{sn}.feats"].copy(),
+                            "sources": list(s["sources"]),
+                            "batch_size": int(s["batch_size"]),
+                            "unique_windows": int(s["unique_windows"]),
+                            "total_windows": int(s["total_windows"]),
+                        }
+                    )
+                cache_loaded = True
+    if not cache_loaded:
         device = torch.device(
             "cuda" if (device_name == "auto" and torch.cuda.is_available()) or device_name == "cuda" else "cpu"
         )
@@ -1113,6 +1224,7 @@ def evaluate_checkpoint(
                 "p35_keys": sorted(p35_feats.keys()),
                 "val_keys": sorted(val_feats.keys()),
                 "stages": stage_meta,
+                "cache_fingerprint": cache_fingerprint,
             }
             arrays["meta_json"] = np.frombuffer(
                 json.dumps(meta, sort_keys=True).encode("utf-8"), dtype=np.uint8

@@ -98,11 +98,23 @@ class Report:
     flagged: bool = False
 
 
+# Boundary marker inserted between files read from a directory.  It is longer
+# than both scan windows so no n-gram or line window can span two files.
+_FILE_BOUNDARY = b"\x00TMT3:FILE-BOUNDARY:\xff" * 4
+
+
 def _read_bytes(path: str | Path) -> bytes:
-    """Read a file, or every file under a directory (sorted for determinism)."""
+    """Read a file, or every file under a directory (sorted for determinism).
+
+    Directory files are separated by a fixed marker longer than the largest
+    scan window (``max(NGRAM_SIZE, MIN_LINE_BYTES)``) so windows never
+    fabricate matches across file boundaries.
+    """
     p = Path(path)
     if p.is_dir():
-        return b"".join(f.read_bytes() for f in sorted(p.rglob("*")) if f.is_file())
+        return _FILE_BOUNDARY.join(
+            f.read_bytes() for f in sorted(p.rglob("*")) if f.is_file()
+        )
     return p.read_bytes()
 
 

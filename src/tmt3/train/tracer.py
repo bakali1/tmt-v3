@@ -482,7 +482,16 @@ def split_slots(text: str, cap: int = MAX_PAYLOAD_TOKENS) -> list[str]:
             if current.strip():
                 chunks.append(current.strip())
                 current = ""
-            room = max(1, cap * 4)  # conservative bytes for one cap of tokens
+            # Find the largest char prefix that stays within the token cap; the
+            # old cap*4 byte heuristic could exceed cap for multi-byte text.
+            lo, hi = 1, len(piece) - 1
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if count_core_tokens(piece[:mid]) <= cap:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            room = lo
             chunks.append(piece[:room].strip())
             piece = piece[room:]
         candidate = current + piece
