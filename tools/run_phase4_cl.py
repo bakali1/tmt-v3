@@ -860,9 +860,42 @@ def _forward_loss(forward_model, inputs: np.ndarray, targets: np.ndarray,
 
 def _grads_finite(params: Sequence[Any]) -> bool:
     torch = pretrain.torch
+    grads_by_device: dict[Any, list[Any]] = {}
     for param in params:
         grad = getattr(param, "grad", None)
-        if grad is not None and not bool(torch.isfinite(grad).all().item()):
+        if grad is None or int(grad.numel()) == 0:
+            continue
+        if grad.is_sparse:
+            grad = grad.coalesce().values()
+            if int(grad.numel()) == 0:
+                continue
+        grads_by_device.setdefault(grad.device, []).append(grad)
+    if not grads_by_device:
+        return True
+    use_foreach = hasattr(torch, "_foreach_norm")
+    for dev_grads in grads_by_device.values():
+        if use_foreach:
+            by_dtype: dict[Any, list[Any]] = {}
+            for grad in dev_grads:
+                by_dtype.setdefault(grad.dtype, []).append(grad)
+            if len(by_dtype) == 1:
+                norms = torch._foreach_norm(dev_grads, ord=float("inf"))
+                finite = bool(torch.isfinite(torch.stack(norms)).all().item())
+            else:
+                flags = [
+                    torch.isfinite(
+                        torch.stack(torch._foreach_norm(gs, ord=float("inf")))
+                    ).all()
+                    for gs in by_dtype.values()
+                ]
+                finite = bool(torch.stack(flags).all().item())
+        else:
+            finite = bool(
+                torch.stack([torch.isfinite(g).all() for g in dev_grads])
+                .all()
+                .item()
+            )
+        if not finite:
             return False
     return True
 

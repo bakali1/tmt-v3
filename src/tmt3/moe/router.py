@@ -281,6 +281,7 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                 "proto_mean", torch.zeros(self.d_model, dtype=torch.float32)
             )
             self._proto_idx = None
+            self._last_proto_slots: list[int] = []
             self.proto_claim_log: list[dict[str, Any]] = []
             self._proto_streak = 0
             self._proto_pending: list[Any] = []
@@ -303,12 +304,14 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                 "cosine_bias", torch.zeros(self.config.n_experts, dtype=torch.float32)
             )
             self._proto_idx = None
+            self._last_proto_slots: list[int] = []
         else:
             self.proj = torch.nn.Linear(self.d_model, self.config.n_experts, bias=True)
             self.proj.weight.param_role = "router"
             self.proj.bias.param_role = "router"
             self.cosine_weight = None
             self._proto_idx = None
+            self._last_proto_slots: list[int] = []
         self.register_buffer(
             "active_mask",
             torch.ones(self.config.n_experts, dtype=torch.bool),
@@ -433,13 +436,82 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
         """
         torch = _torch()
         with torch.no_grad():
+            orig_device = keys.device
+            bsz = int(keys.shape[0])
+            if bsz == 0:
+                idx = torch.empty((0, 1), dtype=torch.long, device=orig_device)
+                self._proto_idx = idx
+                self._last_proto_slots = []
+                return idx
+
             keys = self._normalize(keys.detach())
             thresh = float(self.config.sim_threshold)
             beta = float(self.config.ema_beta)
             margin = float(self.config.probation_margin)
             block = max(1, int(self.config.claim_block))
             mode = str(self.config.claim_block_mode)
+
+            if not update:
+                # Batched read-only routing: zero per-doc .item() syncs.
+                sims = keys @ self.proto_centroids.T
+                neg_inf = torch.finfo(sims.dtype).min
+                active_mask = self.active_mask
+                filled = self.proto_filled
+                avail = filled & active_mask
+                prob_pos = self.proto_probation > 0
+                prob_mask = avail & prob_pos
+                free_mask = active_mask & ~filled
+                free_first = free_mask.to(torch.int8).argmax()
+                active_first = active_mask.to(torch.int8).argmax()
+                fallback_slot = torch.where(free_mask.any(), free_first, active_first)
+                best_sims = sims.masked_fill(~avail[None, :], neg_inf)
+                best_slots = torch.argmax(best_sims, dim=-1)
+                chosen = torch.where(
+                    avail.any(), best_slots, fallback_slot.expand(bsz)
+                )
+                prob_sims = sims.masked_fill(~prob_mask[None, :], neg_inf)
+                prob_max = prob_sims.max(dim=-1).values
+                prob_slots = torch.argmax(prob_sims, dim=-1)
+                use_prob = prob_pos.any() & (prob_max >= margin)
+                chosen = torch.where(use_prob, prob_slots, chosen)
+                idx = chosen.reshape(-1, 1)
+                self._proto_idx = idx.detach()
+                self._last_proto_slots = idx.detach().reshape(-1).tolist()
+                return idx
+
+            # Training path (update=True): move keys and tiny (K, D) bank
+            # tensors to CPU once so the sequential claim/EMA loop performs
+            # zero per-doc GPU .item() syncs, then copy_ modified buffers back
+            # in place so every buffer data_ptr is preserved.
+            keys_cpu = keys.to("cpu")
+            centroids = self.proto_centroids.detach().to("cpu").clone()
+            counts = self.proto_counts.detach().to("cpu").clone()
+            filled = self.proto_filled.detach().to("cpu").clone()
+            locked = self.proto_locked.detach().to("cpu").clone()
+            probation = self.proto_probation.detach().to("cpu").clone()
+            active_mask = self.active_mask.detach().to("cpu")
+            centroids_dirty = False
+            counts_dirty = False
+            filled_dirty = False
+            locked_dirty = False
+            probation_dirty = False
+            new_claims: list[dict[str, Any]] = []
             out: list[int] = []
+
+            limit = int(self.config.lock_after_updates)
+            centroid_update = self.config.centroid_update
+            ema_mode = self.config.ema_mode
+            rslot = (
+                int(self.config.reserve_replay_slot)
+                if self.config.reserve_replay_slot is not None
+                else None
+            )
+            replay_src_set = {str(s) for s in self.config.replay_sources}
+            task_mask = active_mask
+            if rslot is not None:
+                task_mask = active_mask.clone()
+                task_mask[rslot] = False
+            neg_inf = torch.finfo(centroids.dtype).min
 
             def doc_source(index: int) -> Any:
                 if source is None:
@@ -448,51 +520,93 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                     return str(source[index]) if index < len(source) else None
                 return str(source)
 
-            rslot = (
-                int(self.config.reserve_replay_slot)
-                if self.config.reserve_replay_slot is not None
-                else None
-            )
-            replay_src_set = {str(s) for s in self.config.replay_sources}
-            task_mask = self.active_mask
-            if rslot is not None and update:
-                task_mask = self.active_mask.clone()
-                task_mask[rslot] = False
+            def maybe_lock_cpu(slot: int) -> None:
+                nonlocal locked_dirty
+                if rslot is not None and int(slot) == rslot:
+                    return
+                if limit > 0 and not bool(locked[slot].item()):
+                    if int(counts[slot].item()) >= limit:
+                        locked[slot] = True
+                        locked_dirty = True
 
-            for b in range(int(keys.shape[0])):
-                x = keys[b]
+            def update_slot_cpu(slot: int, x_vec) -> None:
+                nonlocal centroids_dirty, counts_dirty
+                if bool(locked[slot].item()) or centroid_update == "frozen":
+                    counts[slot] += 1
+                    counts_dirty = True
+                    return
+                if centroid_update == "running_mean":
+                    count = max(1, int(counts[slot].item()))
+                    blended = (float(count) * centroids[slot] + x_vec) / float(
+                        count + 1
+                    )
+                elif ema_mode == "standard":
+                    blended = beta * centroids[slot] + (1.0 - beta) * x_vec
+                else:  # legacy Phase 4b new-weight EMA
+                    blended = (1.0 - beta) * centroids[slot] + beta * x_vec
+                centroids[slot].copy_(
+                    torch.nn.functional.normalize(blended, dim=-1)
+                )
+                centroids_dirty = True
+                counts[slot] += 1
+                counts_dirty = True
+                maybe_lock_cpu(slot)
+
+            def claim_slot_cpu(
+                slot: int,
+                seed_vec,
+                *,
+                block_size: int = 1,
+                src_val: Any = None,
+            ) -> None:
+                nonlocal centroids_dirty, counts_dirty, filled_dirty, locked_dirty
+                centroids[slot].copy_(seed_vec)
+                counts[slot] = int(block_size)
+                filled[slot] = True
+                locked[slot] = False
+                centroids_dirty = True
+                counts_dirty = True
+                filled_dirty = True
+                locked_dirty = True
+                new_claims.append(
+                    {
+                        "slot": int(slot),
+                        "stage": None if stage is None else str(stage),
+                        "step": None if step is None else int(step),
+                        "source": None if src_val is None else str(src_val),
+                        "block_size": int(block_size),
+                    }
+                )
+                maybe_lock_cpu(slot)
+
+            for b in range(bsz):
+                x = keys_cpu[b]
                 src = doc_source(b)
                 if (
                     rslot is not None
-                    and update
                     and src is not None
                     and src in replay_src_set
-                    and bool(self.active_mask[rslot].item())
+                    and bool(active_mask[rslot].item())
                 ):
                     out.append(rslot)
-                    if not bool(self.proto_filled[rslot].item()):
-                        self._claim_slot(
-                            rslot, x, stage=stage, step=step, source=src
-                        )
+                    if not bool(filled[rslot].item()):
+                        claim_slot_cpu(rslot, x, src_val=src)
                     else:
-                        self._update_slot(rslot, x, beta)
+                        update_slot_cpu(rslot, x)
                     continue
-                sims = self.proto_centroids @ x
-                avail = self.proto_filled & (task_mask if update else self.active_mask)
-                neg_inf = torch.finfo(sims.dtype).min
-                free_mask = (task_mask if update else self.active_mask) & ~self.proto_filled
+                sims = centroids @ x
+                avail = filled & task_mask
+                free_mask = task_mask & ~filled
                 free_idx = free_mask.nonzero()
                 free = int(free_idx[0].item()) if int(free_idx.numel()) else None
                 # probation window: force docs close to a freshly seeded slot
-                prob_sims = sims.masked_fill(~(avail & (self.proto_probation > 0)), neg_inf)
-                if bool((self.proto_probation > 0).any()) and float(prob_sims.max()) >= margin:
+                prob_sims = sims.masked_fill(~(avail & (probation > 0)), neg_inf)
+                if bool((probation > 0).any()) and float(prob_sims.max()) >= margin:
                     slot = int(torch.argmax(prob_sims).item())
                     out.append(slot)
-                    if update:
-                        self._update_slot(slot, x, beta)
-                        self.proto_probation[slot] = torch.clamp_min(
-                            self.proto_probation[slot] - 1, 0
-                        )
+                    update_slot_cpu(slot, x)
+                    probation[slot] = torch.clamp_min(probation[slot] - 1, 0)
+                    probation_dirty = True
                     continue
                 if not bool(avail.any()):
                     if free is not None:
@@ -507,19 +621,11 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                         else:
                             slot = int(alt[0].item())
                     out.append(slot)
-                    if update and free is not None:
-                        self._claim_slot(
-                            free, x, stage=stage, step=step,
-                            source=src,
-                        )
+                    if free is not None:
+                        claim_slot_cpu(free, x, src_val=src)
                     continue
                 best = sims.masked_fill(~avail, neg_inf)
                 best_slot = int(torch.argmax(best).item())
-                if not update:
-                    # Read-only routing (eval): nearest filled slot, never
-                    # claims or updates the bank.
-                    out.append(best_slot)
-                    continue
                 best_sim = float(best.max().item())
                 below = bool(best_sim < thresh)
                 if free is not None and block > 1 and mode == "mean":
@@ -527,44 +633,51 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                     if len(self._proto_recent) > block:
                         self._proto_recent.pop(0)
                     if len(self._proto_recent) == block:
-                        block_mean = torch.stack(self._proto_recent, dim=0).mean(dim=0)
+                        block_mean = torch.stack(
+                            [t.detach().to("cpu") for t in self._proto_recent], dim=0
+                        ).mean(dim=0)
                         block_mean = torch.nn.functional.normalize(block_mean, dim=-1)
-                        block_sims = self.proto_centroids @ block_mean
+                        block_sims = centroids @ block_mean
                         best_block = block_sims.masked_fill(~avail, neg_inf)
                         if float(best_block.max().item()) < thresh:
-                            self._claim_slot(
-                                free, block_mean.detach(), block_size=block,
-                                stage=stage, step=step, source=src,
+                            claim_slot_cpu(
+                                free,
+                                block_mean.detach(),
+                                block_size=block,
+                                src_val=src,
                             )
                             self._proto_recent.clear()
                             out.append(free)
                             continue
-                    self._update_slot(best_slot, x, beta)
+                    update_slot_cpu(best_slot, x)
                     out.append(best_slot)
                     continue
                 if free is not None and below:
                     if block <= 1:
                         out.append(free)
-                        self._claim_slot(
-                            free, x, stage=stage, step=step, source=src
-                        )
+                        claim_slot_cpu(free, x, src_val=src)
                         continue
                     self._proto_pending.append(x.detach().clone())
                     if len(self._proto_pending) > block:
                         self._proto_pending.pop(0)
                     self._proto_streak += 1
                     if self._proto_streak >= block:
-                        seed = torch.stack(self._proto_pending[-block:], dim=0).mean(dim=0)
+                        seed = torch.stack(
+                            [
+                                t.detach().to("cpu")
+                                for t in self._proto_pending[-block:]
+                            ],
+                            dim=0,
+                        ).mean(dim=0)
                         seed = torch.nn.functional.normalize(seed, dim=-1)
-                        self._claim_slot(
-                            free, seed.detach(), block_size=block,
-                            stage=stage, step=step, source=src,
+                        claim_slot_cpu(
+                            free, seed.detach(), block_size=block, src_val=src
                         )
                         self._proto_streak = 0
                         self._proto_pending.clear()
                         out.append(free)
                         continue
-                    self._update_slot(best_slot, x, beta)
+                    update_slot_cpu(best_slot, x)
                     out.append(best_slot)
                     continue
                 if not below:
@@ -572,9 +685,23 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                     self._proto_pending.clear()
                     self._proto_recent.clear()
                 out.append(best_slot)
-                self._update_slot(best_slot, x, beta)
-        idx = torch.tensor(out, dtype=torch.long, device=keys.device).reshape(-1, 1)
+                update_slot_cpu(best_slot, x)
+
+            if centroids_dirty:
+                self.proto_centroids.copy_(centroids)
+            if counts_dirty:
+                self.proto_counts.copy_(counts)
+            if filled_dirty:
+                self.proto_filled.copy_(filled)
+            if locked_dirty:
+                self.proto_locked.copy_(locked)
+            if probation_dirty:
+                self.proto_probation.copy_(probation)
+            if new_claims:
+                self.proto_claim_log.extend(new_claims)
+        idx = torch.tensor(out, dtype=torch.long, device=orig_device).reshape(-1, 1)
         self._proto_idx = idx.detach()
+        self._last_proto_slots = list(out)
         return idx
 
     def seed_centroid(
