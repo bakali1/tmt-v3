@@ -61,6 +61,7 @@ from __future__ import annotations
 import hashlib
 import math
 import operator
+import sys
 import zipfile
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -373,6 +374,8 @@ def import_ngram_cache(
 
     train = None if train_bytes is None else _as_bytes(train_bytes)
     expected_train_sha, expected_train_len = _train_identity(train)
+    if expected_train_len > sys.maxsize:
+        return 0
     expected_r = float(R)
     validated: list[tuple[tuple[str, int, str, int, int, float], float]] = []
     seen_idents: set[tuple[str, int]] = set()
@@ -398,7 +401,7 @@ def import_ngram_cache(
             if strict:
                 return 0
             continue
-        if not _is_exact_int(s_len) or s_len < 2:
+        if not _is_exact_int(s_len) or not (2 <= s_len <= sys.maxsize):
             if strict:
                 return 0
             continue
@@ -412,7 +415,7 @@ def import_ngram_cache(
                 if strict:
                     return 0
                 continue
-        if not _is_exact_int(t_len) or t_len != expected_train_len:
+        if not _is_exact_int(t_len) or t_len != expected_train_len or t_len > sys.maxsize:
             if strict:
                 return 0
             continue

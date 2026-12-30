@@ -173,13 +173,101 @@ def _recorded_ngram_bpb_by_domain(point):
     return recorded
 
 
-def _ngram_entries_match_point(entries, domain_slices, point, *, expected_sha, expected_len):
-    if not isinstance(entries, list) or not entries:
-        return False
-    recorded = _recorded_ngram_bpb_by_domain(point)
-    if not recorded:
-        return False
-    if not isinstance(domain_slices, Mapping) or not domain_slices:
+def _recorded_ngram_bpb_by_set_domain(point):
+    recorded: dict[tuple[str, str], float] = {}
+    if not isinstance(point, Mapping):
+        return recorded
+    for set_name in (
+        "T1_eval",
+        "T2_eval",
+        "T3_eval",
+        "fw_retain_eval",
+        "probes_eval",
+        "probes_eval_shift",
+    ):
+        val = point.get(set_name)
+        if not isinstance(val, Mapping):
+            continue
+        nb = val.get("ngram_baseline_bpb")
+        if isinstance(nb, Mapping):
+            for dom, bpb in nb.items():
+                fval = _safe_finite_float(bpb)
+                if fval is not None:
+                    recorded[(set_name, str(dom))] = fval
+        elif set_name.endswith("_eval"):
+            fval = _safe_finite_float(nb)
+            if fval is not None:
+                recorded[(set_name, set_name[:-5])] = fval
+    return recorded
+
+
+def _expected_set_slices(
+    cfg,
+    corpus,
+    load_probes,
+    *,
+    slice_mode,
+    ruler_version,
+    n_slices,
+):
+    if cfg is None or corpus is None or load_probes is None:
+        return None
+    from tmt3.cl import eval as cl_eval
+
+    try:
+        r_ver, count = ce_ruler.validate_ruler_config(n_slices, ruler_version)
+        mode = ce_ruler._validate_slice_mode(slice_mode)
+        if (
+            r_ver == ce_ruler.PHASE5_RULER_VERSION
+            and mode != ce_ruler.SLICE_MODE_DISJOINT
+        ):
+            return {}
+        set_blobs: list[tuple[str, Mapping[str, bytes]]] = []
+        for set_name, path_val in (
+            ("probes_eval", cfg.eval_dir_path),
+            ("probes_eval_shift", cfg.eval_shift_dir_path),
+        ):
+            path = Path(path_val)
+            if not path.exists():
+                continue
+            blobs = load_probes(path, cfg.max_eval_bytes)
+            if blobs:
+                set_blobs.append((set_name, blobs))
+        for task in ("T1", "T2", "T3"):
+            set_blobs.append((f"{task}_eval", {task: corpus.task_eval_bytes(task)}))
+        set_blobs.append(("fw_retain_eval", {"fw_retain_eval": corpus.fw_retain_bytes}))
+
+        expected: dict[tuple[str, str], list[tuple[str, int]]] = {}
+        for set_name, blobs in set_blobs:
+            bounded = {
+                str(dom): cl_eval.bounded_blob(raw, cfg.max_eval_bytes)
+                for dom, raw in blobs.items()
+            }
+            for sl in ce_ruler._expand_slices(
+                bounded,
+                n_slices=count,
+                slice_bytes=ce_ruler.DEFAULT_SLICE_BYTES,
+                slice_mode=mode,
+            ):
+                data = bytes(sl.data)
+                expected.setdefault((set_name, str(sl.domain)), []).append(
+                    (_sha(data), len(data))
+                )
+        return expected
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return {}
+
+
+def _ngram_entries_match_point(
+    entries,
+    domain_slices,
+    point,
+    *,
+    expected_sha,
+    expected_len,
+    expected_set_slices=None,
+):
+    if not isinstance(entries, list) or not entries or expected_len > sys.maxsize:
         return False
 
     by_slice: dict[tuple[str, int], float] = {}
@@ -198,10 +286,11 @@ def _ngram_entries_match_point(entries, domain_slices, point, *, expected_sha, e
         if (
             not ce_ruler._is_sha256_hex(s_sha)
             or type(s_len) is not int
-            or s_len < 2
+            or not (2 <= s_len <= sys.maxsize)
             or t_sha != expected_sha
             or type(t_len) is not int
             or t_len != expected_len
+            or t_len > sys.maxsize
             or type(order) is not int
             or order != MAX_ORDER
             or r_val is None
@@ -217,7 +306,36 @@ def _ngram_entries_match_point(entries, domain_slices, point, *, expected_sha, e
         by_slice[ident] = nll
 
     log2 = math.log(2.0)
-    covered: set[tuple[str, int]] = set()
+    if expected_set_slices is not None:
+        if not isinstance(expected_set_slices, Mapping) or not expected_set_slices:
+            return False
+        recorded_by_set = _recorded_ngram_bpb_by_set_domain(point)
+        if set(recorded_by_set.keys()) != set(expected_set_slices.keys()):
+            return False
+        covered: set[tuple[str, int]] = set()
+        for key, refs in expected_set_slices.items():
+            target = recorded_by_set.get(key)
+            if target is None or not isinstance(refs, list) or not refs:
+                return False
+            nlls = []
+            for ident in refs:
+                nll = by_slice.get(ident)
+                if nll is None:
+                    return False
+                covered.add(ident)
+                nlls.append(nll)
+            mean_bpb = (sum(nlls) / len(nlls)) / log2
+            if abs(mean_bpb - target) > 1e-9:
+                return False
+        return covered == set(by_slice.keys())
+
+    recorded = _recorded_ngram_bpb_by_domain(point)
+    if not recorded:
+        return False
+    if not isinstance(domain_slices, Mapping) or not domain_slices:
+        return False
+
+    covered = set()
     for dom, groups in domain_slices.items():
         targets = recorded.get(str(dom))
         if not targets or not isinstance(groups, list) or not groups:
@@ -233,6 +351,7 @@ def _ngram_entries_match_point(entries, domain_slices, point, *, expected_sha, e
                     or len(ref) != 2
                     or not isinstance(ref[0], str)
                     or type(ref[1]) is not int
+                    or not (2 <= ref[1] <= sys.maxsize)
                 ):
                     return False
                 ident = (ref[0], ref[1])
@@ -273,7 +392,17 @@ def _snapshot(point, stack, *, ngram=None, code_hash_value=None):
     return snap
 
 
-def _restore(snapshot, stack, model, torch, device, *, ngram=None, code_hash_value=None):
+def _restore(
+    snapshot,
+    stack,
+    model,
+    torch,
+    device,
+    *,
+    ngram=None,
+    code_hash_value=None,
+    expected_set_slices=None,
+):
     point = snapshot["point"]
     keys = {(layer, bytes.fromhex(digest)): torch.from_numpy(
         np.frombuffer(bytes.fromhex(data), dtype=np.float32).copy())
@@ -296,8 +425,10 @@ def _restore(snapshot, stack, model, torch, device, *, ngram=None, code_hash_val
         entries = ngram_cache.get("entries")
         domain_slices = ngram_cache.get("domain_slices")
         contract_ok = (
-            ngram_cache.get("ngram_sha256") == expected_sha
+            expected_len <= sys.maxsize
+            and ngram_cache.get("ngram_sha256") == expected_sha
             and type(ngram_len) is int
+            and 0 <= ngram_len <= sys.maxsize
             and ngram_len == expected_len
             and type(order) is int
             and order == MAX_ORDER
@@ -313,6 +444,7 @@ def _restore(snapshot, stack, model, torch, device, *, ngram=None, code_hash_val
             point,
             expected_sha=expected_sha,
             expected_len=expected_len,
+            expected_set_slices=expected_set_slices,
         ):
             ce_ruler.import_ngram_cache(
                 entries,
@@ -347,6 +479,14 @@ def evaluate(compute, *, root, anchor_hash, slice_mode, prefix_len, **inputs):
         guard = fingerprint(**inputs)
         snapshot = read(path, key, guard)
         if snapshot is not None:
+            expected_set_slices = _expected_set_slices(
+                inputs.get("cfg"),
+                inputs.get("corpus"),
+                inputs.get("load_probes"),
+                slice_mode=slice_mode,
+                ruler_version=inputs.get("ruler_version", 2),
+                n_slices=inputs.get("n_slices", ce_ruler.DEFAULT_SLICES),
+            )
             return _restore(
                 snapshot,
                 stack,
@@ -355,6 +495,7 @@ def evaluate(compute, *, root, anchor_hash, slice_mode, prefix_len, **inputs):
                 inputs["device"],
                 ngram=inputs.get("ngram"),
                 code_hash_value=key.code_hash,
+                expected_set_slices=expected_set_slices,
             )
     except (OSError, ValueError, TypeError, KeyError, OverflowError, AttributeError, RuntimeError):
         ce_ruler._clear_ngram_cache()
