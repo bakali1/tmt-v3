@@ -475,9 +475,17 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                         fallback_slot = free
                     else:
                         alt = active_mask_cpu.nonzero()
-                        fallback_slot = (
-                            0 if int(alt.numel()) == 0 else int(alt[0].item())
-                        )
+                        if int(alt.numel()) == 0:
+                            rslot = (
+                                int(self.config.reserve_replay_slot)
+                                if self.config.reserve_replay_slot is not None
+                                else None
+                            )
+                            raise ValueError(
+                                "no active task slot available "
+                                f"(reserve_replay_slot={rslot}, update={update})"
+                            )
+                        fallback_slot = int(alt[0].item())
                 out_eval: list[int] = []
                 for b in range(bsz):
                     sims = centroids_cpu @ keys_cpu[b]
