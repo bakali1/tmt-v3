@@ -147,7 +147,7 @@ def _proto_summary(stack) -> dict[str, Any]:
 
 
 def _sanitize_slot_state(
-    slot_state: Mapping[str, Any] | None, expert_ids
+    slot_state: Mapping[str, Any] | None, expert_ids, *, n_experts: int | None = None
 ) -> dict[str, Any] | None:
     """Drop slot occupants whose expert weights are not in the package.
 
@@ -157,9 +157,41 @@ def _sanitize_slot_state(
     if slot_state is None:
         return None
     keep = {int(v) for v in expert_ids}
-    slots = int(slot_state.get("slots") or len(slot_state.get("assignment") or []))
+    raw_assignment = slot_state.get("assignment")
+    slots = int(
+        slot_state.get("slots")
+        if slot_state.get("slots") is not None
+        else len(raw_assignment or [])
+    )
+    if slots < 0:
+        raise PackageError(f"slot_state.slots must be >= 0, got {slots}")
+    if raw_assignment is not None and len(raw_assignment) != slots:
+        raise PackageError(
+            f"slot_state.assignment length {len(raw_assignment)} does not match slots {slots}"
+        )
+    raw_slot_of = slot_state.get("slot_of")
+    if (
+        raw_slot_of is not None
+        and n_experts is not None
+        and len(raw_slot_of) != int(n_experts)
+    ):
+        raise PackageError(
+            f"slot_state.slot_of length {len(raw_slot_of)} does not match n_experts {int(n_experts)}"
+        )
+    if n_experts is not None:
+        for occupant in raw_assignment or []:
+            if occupant is not None and int(occupant) >= int(n_experts):
+                raise PackageError(
+                    f"slot_state occupant {int(occupant)} is outside n_experts {int(n_experts)}"
+                )
+        for expert in keep:
+            if expert >= int(n_experts):
+                raise PackageError(
+                    f"expert id {expert} is outside n_experts {int(n_experts)}"
+                )
     assignment: list[int | None] = []
-    for occupant in list(slot_state.get("assignment") or [None] * slots):
+    occupants = raw_assignment if raw_assignment is not None else [None] * slots
+    for occupant in list(occupants):
         if occupant is None or int(occupant) not in keep:
             assignment.append(None)
         else:
@@ -340,7 +372,9 @@ def save_adapter_package(
     )
     slots = getattr(stack, "slots", None)
     slot_state = (
-        _sanitize_slot_state(slots.snapshot_mapping(), metadata)
+        _sanitize_slot_state(
+            slots.snapshot_mapping(), metadata, n_experts=stack.n_experts
+        )
         if slots is not None else None
     )
     extra: dict[str, Any] = dict(extra_state or {})
@@ -593,6 +627,15 @@ def apply_adapter_package(stack: ExpertStack, package: AdapterPackage) -> None:
             "cannot apply an adapter package without slot_state to a slot-mode stack"
         )
     if slots is not None and package.slot_state is not None:
+        cleaned = _sanitize_slot_state(
+            {
+                "slots": package.slot_state.get("slots", slots.slots),
+                "assignment": package.slot_state.get("assignment") or [],
+                "slot_of": package.slot_state.get("slot_of") or [],
+            },
+            package.experts,
+            n_experts=stack.n_experts,
+        )
         slots.flush()
         state_tensors = {
             expert: {
@@ -603,14 +646,6 @@ def apply_adapter_package(stack: ExpertStack, package: AdapterPackage) -> None:
         }
         for expert, state in state_tensors.items():
             slots.host[int(expert)] = state
-        cleaned = _sanitize_slot_state(
-            {
-                "slots": package.slot_state.get("slots", slots.slots),
-                "assignment": package.slot_state.get("assignment") or [],
-                "slot_of": package.slot_state.get("slot_of") or [],
-            },
-            state_tensors,
-        )
         assignment = cleaned["assignment"]
         for slot, occupant in enumerate(assignment):
             if occupant is not None:

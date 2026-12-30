@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
@@ -708,11 +709,14 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         self._last_selected: list[int] = [0]
         self._key_cache: dict[tuple[int, bytes], Any] = {}
         self._key_cache_max = int(self.config.key_cache_max)
-        self._key_cache_model_id: int | None = None
+        self._key_cache_model_ref = None
+        self._key_cache_model_fallback = None
         self._key_cache_stats: dict[str, int] = {
             "rows": 0, "hits": 0, "misses": 0, "unique_computed": 0,
         }
         self._early_exit_parity: dict[tuple[int, int], float] = {}
+        self._early_exit_parity_model_ref = None
+        self._early_exit_parity_model_fallback = None
 
     # -- parameter accounting ----------------------------------------------
     def expert_parameter_names(self) -> list[str]:
@@ -1207,6 +1211,10 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         of one eval set never needs a per-document label tensor.
         """
         self._label_policy = None if int(expert_id) < 0 else int(expert_id)
+        if self._label_policy is None:
+            # A free-routing eval must not inherit the last supervised batch's
+            # per-document labels when its batch geometry differs.
+            self._labels = None
         if self._label_policy is not None and not 0 <= self._label_policy < self.n_experts:
             raise IndexError(
                 f"expert {expert_id} outside [0, {self.n_experts})"
@@ -1274,7 +1282,21 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         return captured["hidden"].mean(dim=1).detach()
 
     def _check_early_exit_parity(self, model, ids, layer: int) -> float:
-        key = (id(model), int(layer))
+        """Check parity once per ``(model_instance, layer, shape)`` key."""
+        current = (
+            self._early_exit_parity_model_ref()
+            if self._early_exit_parity_model_ref is not None
+            else self._early_exit_parity_model_fallback
+        )
+        if current is not model:
+            self._early_exit_parity.clear()
+            try:
+                self._early_exit_parity_model_ref = weakref.ref(model)
+                self._early_exit_parity_model_fallback = None
+            except TypeError:
+                self._early_exit_parity_model_ref = None
+                self._early_exit_parity_model_fallback = model
+        key = (id(model), int(layer), tuple(int(d) for d in ids.shape))
         if key in self._early_exit_parity:
             return self._early_exit_parity[key]
         early = self._early_exit_keys(model, ids, layer)
@@ -1306,14 +1328,25 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         """
         torch = _torch()
         layer = int(self.config.proto_layer if layer is None else layer)
-        model_id = id(model)
-        if self._key_cache_model_id != model_id:
+        current = (
+            self._key_cache_model_ref()
+            if self._key_cache_model_ref is not None
+            else self._key_cache_model_fallback
+        )
+        if current is not model:
             self._key_cache.clear()
             self._early_exit_parity.clear()
+            try:
+                self._key_cache_model_ref = weakref.ref(model)
+                self._key_cache_model_fallback = None
+            except TypeError:
+                self._key_cache_model_ref = None
+                self._key_cache_model_fallback = model
+            self._early_exit_parity_model_ref = self._key_cache_model_ref
+            self._early_exit_parity_model_fallback = self._key_cache_model_fallback
             self._key_cache_stats = {
                 "rows": 0, "hits": 0, "misses": 0, "unique_computed": 0,
             }
-            self._key_cache_model_id = model_id
         was_training = bool(model.training)
         model.eval()
         previous_adapters = self._adapters_enabled
@@ -1336,7 +1369,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                     first_row.setdefault(digest, index)
                 fresh: dict[bytes, Any] = {}
                 if missing_unique:
-                    self._check_early_exit_parity(model, rows[:1], layer)
+                    self._check_early_exit_parity(model, rows, layer)
                     # One batched early-exit forward for this call's misses.
                     unique_rows = torch.stack(
                         [rows[first_row[digest]] for digest in missing_unique],

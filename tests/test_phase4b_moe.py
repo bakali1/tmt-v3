@@ -1415,10 +1415,10 @@ def test_extract_keys_early_exit_parity_and_cache_hit():
 
     keys = stack.extract_keys(model, ids, layer=1)
     assert tuple(keys.shape) == (4, 32)
-    parity = stack._early_exit_parity[(id(model), 1)]
+    parity = stack._early_exit_parity[(id(model), 1, tuple(int(d) for d in ids.shape))]
     assert parity <= 1e-6
     # The early-exit path really stopped before the full 2-layer stack.
-    assert stack._early_exit_parity[(id(model), 1)] == parity
+    assert stack._early_exit_parity[(id(model), 1, tuple(int(d) for d in ids.shape))] == parity
     stats = stack.key_cache_stats()
     assert stats == {"rows": 4, "hits": 0, "misses": 4, "unique_computed": 4}
 
