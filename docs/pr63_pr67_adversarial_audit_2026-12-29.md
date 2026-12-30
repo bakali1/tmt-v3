@@ -155,3 +155,26 @@
 
 - **Non-torch pytest:** **`120 passed, 1 skipped in 1.61s`** (`tests/test_phase5_package_contract.py tests/test_p5_o1_reserve_het.py`; skip is `test_p5_o1_reserve_het.py:165` needing PyTorch).
 - **Cleanup:** `v1-pr63-r3-astra` released; temporary archive removed cleanly.
+
+## Round-2 Re-Verification: Draft PR `#67` (`V1-PR67-R2` @ `87f7e864`) — **`NEEDS_FIX`**
+
+**Scope:** PR `#67` (`origin/wip/swarm-s3-fuzz-evals` @ `87f7e86410d0546bf9283cb922f33943d3ac3bb6`, delta vs R1 `2ca9838f`: `6 files, +408/-101`; `src/` diff vs `90d1e1b9`: **`0` bytes**).  
+**Verifier:** `codex/gpt-6.3-astra` (medium, `archlinux`).  
+**Merge-tree check (`git merge-tree --write-tree`):** **`CLEAN`** vs `origin/main` (`3ff68a86`).
+
+| Check | File:Line (`87f7e864`) | Prior R1 | R2 Verdict | Evidence |
+|---|---|---|---|---|
+| B1 | `tools/run_ast_mutants.py:124-154,447-455,473-546` | Blocking | **PASS** | Absolute, traversal, and escaping symlink paths rejected; exact bytes restored after `KeyboardInterrupt`, `SystemExit`, and `BaseException`. |
+| B2 | `tools/run_ast_mutants.py:104-121,157-172,788-796,850-852` | Blocking | **FAIL** | Workdir ancestry & ordinary output guards pass; caller-owned sentinel survives. **Hard-linked bypass:** external `report.json` hard-linked to `repo/src/m.py` passes `_validate_output_path`; `write_text()` truncates shared inode and overwrites Python source with JSON. |
+| B3 | `tools/run_ast_mutants.py:512-519` | Blocking | **PASS** | Injected exits `0–5` classified correctly; missing test produces `invalid=1`, `killed=0`. |
+| B4 | `tests/test_mutation_hardening.py:95-96`, `docs/fuzz_mutation_report_2026-12-29.md:20-30` | Blocking | **PASS** | Actual `ce_ruler:L235:C16:int_plus_one:15` killed with exit `1`; report arithmetic exact (`55/60 = 91.67%`, `0` survived, `5` timeouts, `0` invalid, `+16.67 pp` vs `75%`). |
+| NB1 | `tests/test_eval_v2plus.py:294-321` | Non-blocking | **PASS** | Seeds `0`, `1`, and `7` compared with distinct probe hashes. |
+| NB2 | `tools/build_eval_v2plus.py:483-484`, `tests/test_eval_v2plus.py:182-186` | Non-blocking | **PASS** | Empty training blob raises `ValueError`. |
+| NB3 | `tests/test_mutation_hardening.py:200-211` | Non-blocking | **PASS** | Included model and stack buffer changes invalidate fingerprints independently. |
+
+### Remaining Defects (`87f7e864`)
+- **Blocking — B2 hard-link bypass (`tools/run_ast_mutants.py:157-172,850-852`):** Use atomic replacement from a fresh sibling temp file (never truncating an existing inode via `write_text()`) and add a hard-link regression test.
+- **Non-blocking:** `docs/fuzz_mutation_report_2026-12-29.md:47` states 6 files produced 24 passes (3 focused = `24`, all 6 = `51`; 13 eval tests rather than 12). Uniquely allocated `run-*` dirs are retained.
+
+- **Exact pytest output:** focused **`24 passed in 2.50s`**; fuzz **`27 passed in 3.11s`**; combined 6-file **`51 passed in 14.08s`**.
+- **Cleanup:** `v1-pr67-r2-astra` released; scratch files removed cleanly.
