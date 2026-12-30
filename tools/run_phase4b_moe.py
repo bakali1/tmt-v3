@@ -1432,6 +1432,34 @@ def evaluate_stage_moe(
     ruler_version: int = 2,
     stage_eval_cache=None,
 ) -> dict[str, Any]:
+    was_training = bool(model.training)
+    model.eval()
+    try:
+        return _evaluate_stage_moe_impl(
+            cfg, corpus, model, stack, device,
+            all_train_bytes=all_train_bytes,
+            ngram_sample=ngram_sample,
+            n_slices=n_slices,
+            ruler_version=ruler_version,
+            stage_eval_cache=stage_eval_cache,
+        )
+    finally:
+        model.train(was_training)
+
+
+def _evaluate_stage_moe_impl(
+    cfg: Phase4bConfig,
+    corpus: cl_data.Phase4aCorpus,
+    model,
+    stack,
+    device,
+    *,
+    all_train_bytes: bytes | None = None,
+    ngram_sample: bytes | None = None,
+    n_slices: int = cl_eval.DEFAULT_N_SLICES,
+    ruler_version: int = 2,
+    stage_eval_cache=None,
+) -> dict[str, Any]:
     """Full primary (+ optional generation) eval at one stage.
 
     Identical to :func:`run_phase4_cl.evaluate_stage` except that a B0 oracle
@@ -1562,33 +1590,12 @@ def evaluate_stage_moe(
         ):
             if not Path(path).exists() or set_name not in probe_blobs:
                 continue
-            prev_idx = stack.router._proto_idx
-            try:
-                stack.router._proto_idx = fw_retain_idx
-                try:
-                    diagnostic = phase4a._eval_ce_for_set(
-                        adapter,
-                        probe_blobs[set_name],
-                        all_train_bytes=all_train_bytes,
-                        ngram_sample=ngram_sample,
-                        max_eval_bytes=cfg.max_eval_bytes,
-                        n_slices=n_slices,
-                        ruler_version=ruler_version,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    diagnostic = {
-                        "status": "FAILED",
-                        "reason": f"{type(exc).__name__}: {exc}",
-                    }
-            finally:
-                stack.router._proto_idx = prev_idx
-            diagnostic["path_name"] = Path(path).name
-            diagnostic["files"] = sorted(probe_blobs[set_name])
-            diagnostic["routed_expert"] = fw_retain_routed
-            diagnostic["routing_policy"] = "fw_retain_slot_diagnostic"
             if (
                 bool(getattr(stack.router, "is_proto", False))
                 and int(stack.config.top_k) == 1
+                and not bool(model.training)
+                and getattr(adapter, "retrieval", None) is None
+                and fw_retain_routed is not None
                 and fw_retain_routed == point[set_name].get("routed_expert")
                 and point[set_name].get("status") == "MEASURED"
             ):
@@ -1597,6 +1604,31 @@ def evaluate_stage_moe(
                 diagnostic["routing_policy"] = "fw_retain_slot_diagnostic"
                 if stage_eval_cache is not None:
                     stage_eval_cache.fw_probe_reuses += 1
+            else:
+                prev_idx = stack.router._proto_idx
+                try:
+                    stack.router._proto_idx = fw_retain_idx
+                    try:
+                        diagnostic = phase4a._eval_ce_for_set(
+                            adapter,
+                            probe_blobs[set_name],
+                            all_train_bytes=all_train_bytes,
+                            ngram_sample=ngram_sample,
+                            max_eval_bytes=cfg.max_eval_bytes,
+                            n_slices=n_slices,
+                            ruler_version=ruler_version,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        diagnostic = {
+                            "status": "FAILED",
+                            "reason": f"{type(exc).__name__}: {exc}",
+                        }
+                finally:
+                    stack.router._proto_idx = prev_idx
+                diagnostic["path_name"] = Path(path).name
+                diagnostic["files"] = sorted(probe_blobs[set_name])
+                diagnostic["routed_expert"] = fw_retain_routed
+                diagnostic["routing_policy"] = "fw_retain_slot_diagnostic"
             point[f"{set_name}_fw_slot"] = diagnostic
 
     # Route synth_fact_eval through its own proto slot *before* scoring (the

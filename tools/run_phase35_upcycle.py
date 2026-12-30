@@ -2030,6 +2030,8 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
                     )
                     if nll is None:
                         nll = float(ce_ruler._slice_ce(adapter, domain, slice_data))
+                        if not math.isfinite(nll):
+                            raise ValueError("non-finite unpinned slice CE")
                         if stage_eval_cache is not None:
                             stage_eval_cache.store_slice_ce(
                                 stack, model, adapter, slice_data, nll

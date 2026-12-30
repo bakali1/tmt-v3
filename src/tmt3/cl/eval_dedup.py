@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from typing import Any
 
 import numpy as np
@@ -42,9 +43,11 @@ class StageEvalCache:
 
     def get_slice_ce(self, stack, model, adapter, data: bytes) -> float | None:
         slot = self._active(stack, model, adapter)
-        if slot is None or len(data) < 2:
+        block = getattr(adapter, "block", None)
+        amp = getattr(adapter, "amp", None)
+        if slot is None or len(data) < 2 or block is None or amp is None:
             return None
-        key = self._slice_key(slot, data, adapter.block, adapter.amp)
+        key = self._slice_key(slot, data, block, amp)
         if key in self._slice_ce:
             self.slice_hits += 1
             return self._slice_ce[key]
@@ -53,16 +56,21 @@ class StageEvalCache:
 
     def store_slice_ce(self, stack, model, adapter, data: bytes, nll: float) -> None:
         slot = self._active(stack, model, adapter)
-        if slot is not None and len(data) >= 2:
-            self._slice_ce[self._slice_key(slot, data, adapter.block, adapter.amp)] = float(nll)
+        block = getattr(adapter, "block", None)
+        amp = getattr(adapter, "amp", None)
+        if (slot is not None and len(data) >= 2 and block is not None and amp is not None
+                and math.isfinite(float(nll))):
+            self._slice_ce[self._slice_key(slot, data, block, amp)] = float(nll)
 
     def get_span_ce(self, stack, model, adapter, prefix: bytes, span: bytes) -> float | None:
         slot = self._active(stack, model, adapter)
-        if slot is None:
+        block = getattr(adapter, "block", None)
+        amp = getattr(adapter, "amp", None)
+        if slot is None or block is None or amp is None:
             return None
         prefix, span = bytes(prefix), bytes(span)
         key = ("span_ce", slot, self._digest(prefix), len(prefix), self._digest(span), len(span),
-               int(adapter.block), bool(adapter.amp))
+               int(block), bool(amp))
         if key in self._span_ce:
             self.span_hits += 1
             return self._span_ce[key]
@@ -71,10 +79,12 @@ class StageEvalCache:
 
     def store_span_ce(self, stack, model, adapter, prefix: bytes, span: bytes, nll: float) -> None:
         slot = self._active(stack, model, adapter)
-        if slot is not None:
+        block = getattr(adapter, "block", None)
+        amp = getattr(adapter, "amp", None)
+        if slot is not None and block is not None and amp is not None and math.isfinite(float(nll)):
             prefix, span = bytes(prefix), bytes(span)
             key = ("span_ce", slot, self._digest(prefix), len(prefix), self._digest(span), len(span),
-                   int(adapter.block), bool(adapter.amp))
+                   int(block), bool(amp))
             self._span_ce[key] = float(nll)
 
 
@@ -90,13 +100,13 @@ class StageCECacheAdapter:
     def __getattr__(self, name: str):
         return getattr(self.base, name)
 
-    def logprobs(self, data: bytes, *, prefix=None, retrieval=None):
-        if prefix is None and retrieval is None:
-            lp = self.base.logprobs(data)
-        else:
-            lp = self.base.logprobs(data, prefix=prefix, retrieval=retrieval)
+    def logprobs(
+        self, data: bytes, *, query: str | bytes | None = None,
+        prefix: bytes | None = None,
+    ):
+        lp = self.base.logprobs(data, query=query, prefix=prefix)
         raw = bytes(data)
-        if (prefix is None and retrieval is None and len(raw) >= 2
+        if (prefix is None and getattr(self.base, "retrieval", None) is None and len(raw) >= 2
                 and StageEvalCache._active(self.stack, self.model, self.base) is not None):
             targets = np.frombuffer(raw, dtype=np.uint8)[1:]
             vals = lp[np.arange(1, len(raw)), targets]
