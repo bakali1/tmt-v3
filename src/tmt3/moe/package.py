@@ -683,6 +683,21 @@ DEFAULT_D_FF = 1280
 _ADAMW_REQUIRED_FIELDS = ("exp_avg", "exp_avg_sq", "step")
 _ADAMW_ALLOWED_FIELDS = ("exp_avg", "exp_avg_sq", "step", "max_exp_avg_sq")
 _SLOT_KEY_RE = re.compile(r"0|[1-9][0-9]*")
+_RESUMABLE_MANIFEST_FIELDS = frozenset(
+    {
+        "schema",
+        "n_experts",
+        "reserved_replay_slot",
+        "expert_uids",
+        "weights_sha256",
+        "router_sha256",
+        "step",
+        "stream_pos",
+        "optimizer_state_sha256",
+        "core_version_hash",
+        "resumable",
+    }
+)
 
 
 def _require_int(value: Any, name: str) -> int:
@@ -702,11 +717,19 @@ def _is_sha256_hex(value: Any) -> bool:
     )
 
 
+def _require_utf8_encodable(value: str, name: str) -> None:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise PackageError(f"{name} must be valid UTF-8 text") from exc
+
+
 def _validate_safe_relative_posix_path(key: Any, name: str) -> str:
     if isinstance(key, bool) or not isinstance(key, str):
         raise PackageError(f"{name} key must be a string, got {type(key).__name__}")
     if not key:
         raise PackageError(f"{name} key must be non-empty")
+    _require_utf8_encodable(key, f"{name} key")
     if "\x00" in key:
         raise PackageError(f"{name} key must not contain NUL bytes")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in key):
@@ -727,11 +750,16 @@ def _validate_safe_relative_posix_path(key: Any, name: str) -> str:
 
 def _normalize_slot_key(key: Any, name: str) -> int:
     if isinstance(key, str):
-        if not _SLOT_KEY_RE.fullmatch(key):
+        if len(key) > 100 or not _SLOT_KEY_RE.fullmatch(key):
             raise PackageError(
                 f"{name} slot key must be a canonical non-negative integer, got {key!r}"
             )
-        return int(key)
+        try:
+            return int(key)
+        except ValueError as exc:
+            raise PackageError(
+                f"{name} slot key must be a canonical non-negative integer, got {key!r}"
+            ) from exc
     return _require_int(key, f"{name} slot key")
 
 
@@ -740,6 +768,7 @@ def _validate_expert_uid(uid: Any, slot: int) -> str | int:
         raise PackageError(f"invalid expert UID {uid!r} for slot {slot}")
     if isinstance(uid, int):
         return uid
+    _require_utf8_encodable(uid, f"expert UID for slot {slot}")
     if not uid or not uid.strip():
         raise PackageError(f"empty/whitespace expert UID for slot {slot}")
     if uid != uid.strip():
@@ -749,22 +778,6 @@ def _validate_expert_uid(uid: Any, slot: int) -> str | int:
     if "/" in uid or "\\" in uid or ".." in uid or uid == ".":
         raise PackageError(f"expert UID for slot {slot} must not contain path traversal")
     return uid
-
-
-def _normalize_weight_key(key: Any) -> str:
-    if isinstance(key, (bool, np.bool_)):
-        raise PackageError("weights_sha256 key must not be bool")
-    if isinstance(key, int):
-        if key < 0:
-            raise PackageError("weights_sha256 integer key must be non-negative")
-        normalized = str(key)
-    elif isinstance(key, str):
-        normalized = key
-    else:
-        raise PackageError(
-            f"weights_sha256 key must be a string, got {type(key).__name__}"
-        )
-    return _validate_safe_relative_posix_path(normalized, "weights_sha256")
 
 
 def build_resumable_manifest(
@@ -800,6 +813,11 @@ def validate_resumable_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     """Validate an opt-in Phase 5 resumable manifest and return a canonical copy."""
     if not isinstance(manifest, Mapping):
         raise PackageError("resumable manifest must be a mapping")
+    unknown_fields = set(manifest) - _RESUMABLE_MANIFEST_FIELDS
+    if unknown_fields:
+        raise PackageError(
+            f"unknown resumable manifest fields: {sorted(map(repr, unknown_fields))}"
+        )
     if manifest.get("schema") != RESUMABLE_MANIFEST_SCHEMA:
         raise PackageError(
             f"unsupported resumable manifest schema {manifest.get('schema')!r}"
@@ -836,9 +854,10 @@ def validate_resumable_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
             raise PackageError(f"duplicate expert UID {uid!r}")
         seen_uids.add(safe_uid)
         normalized_uids[slot] = safe_uid
-    missing_slots = set(range(n_experts)) - set(normalized_uids)
-    if missing_slots:
-        raise PackageError(f"expert_uids missing slots: {sorted(missing_slots)}")
+    if len(normalized_uids) != n_experts:
+        raise PackageError(
+            "expert_uids missing slots: every logical expert slot must be present"
+        )
 
     if not _is_sha256_hex(manifest.get("router_sha256")):
         raise PackageError("router_sha256 must be a valid 64-hex digest")
@@ -846,20 +865,23 @@ def validate_resumable_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     weights_map = manifest.get("weights_sha256")
     if not isinstance(weights_map, Mapping) or not weights_map:
         raise PackageError("weights_sha256 must be a non-empty mapping")
-    if len(weights_map) < n_experts:
-        raise PackageError(
-            f"weights_sha256 must cover every expert ({len(weights_map)} < {n_experts})"
-        )
-    normalized_weights: dict[str, str] = {}
+    normalized_weights: dict[int, str] = {}
     for key, digest in weights_map.items():
-        normalized_key = _normalize_weight_key(key)
-        if normalized_key in normalized_weights:
-            raise PackageError(f"duplicate weights_sha256 key {normalized_key!r}")
+        slot = _normalize_slot_key(key, "weights_sha256")
+        if not 0 <= slot < n_experts:
+            raise PackageError(f"weights_sha256 slot {slot} out of range")
+        if slot in normalized_weights:
+            raise PackageError(f"duplicate weights_sha256 slot {slot}")
         if not _is_sha256_hex(digest):
             raise PackageError(
                 f"weights_sha256[{key!r}] must be a valid 64-hex digest"
             )
-        normalized_weights[normalized_key] = digest
+        normalized_weights[slot] = digest
+    if len(normalized_weights) != n_experts:
+        raise PackageError(
+            "weights_sha256 must cover every expert exactly once "
+            f"({len(normalized_weights)} != {n_experts})"
+        )
 
     core_hash = manifest.get("core_version_hash")
     if core_hash is not None and not _is_sha256_hex(core_hash):
@@ -879,7 +901,7 @@ def validate_resumable_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         "reserved_replay_slot": replay_slot,
         "expert_uids": {slot: normalized_uids[slot] for slot in sorted(normalized_uids)},
         "weights_sha256": {
-            key: normalized_weights[key] for key in sorted(normalized_weights)
+            slot: normalized_weights[slot] for slot in sorted(normalized_weights)
         },
         "router_sha256": manifest["router_sha256"],
         "step": step,

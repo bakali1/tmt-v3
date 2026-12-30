@@ -264,9 +264,9 @@ def test_resumable_manifest_json_roundtrip_and_canonical_slots():
     assert validate_resumable_manifest(rt) == m
     assert validate_resumable_manifest(json.loads(json.dumps(rt))) == m
     assert all(isinstance(k, int) for k in m["expert_uids"])
-    assert all(isinstance(k, str) for k in m["weights_sha256"])
+    assert all(isinstance(k, int) for k in m["weights_sha256"])
     assert sorted(m["expert_uids"]) == list(range(8))
-    assert sorted(m["weights_sha256"], key=int) == [str(i) for i in range(8)]
+    assert sorted(m["weights_sha256"]) == list(range(8))
 
 
 @pytest.mark.parametrize(
@@ -332,11 +332,88 @@ def test_resumable_manifest_weight_coverage_and_safe_paths():
         validate_resumable_manifest(base)
 
     base = _base_manifest_dict()
-    base["weights_sha256"] = {f"experts/{i}/weights": _SHA_A for i in range(8)}
+    base["weights_sha256"] = {str(i): _SHA_A for i in range(8)}
     normalized = validate_resumable_manifest(base)
-    assert normalized["weights_sha256"] == {
-        f"experts/{i}/weights": _SHA_A for i in range(8)
-    }
+    assert normalized["weights_sha256"] == {i: _SHA_A for i in range(8)}
+
+
+@pytest.mark.parametrize(
+    "weights",
+    [
+        {"0": _SHA_A, "2": _SHA_A},
+        {"0": _SHA_A, "01": _SHA_A},
+        {"0": _SHA_A, "1": _SHA_A, "2": _SHA_A},
+        {"experts/0/a": _SHA_A, "experts/0/b": _SHA_A},
+    ],
+)
+def test_resumable_manifest_weights_require_exact_slot_coverage(weights):
+    base = _base_manifest_dict()
+    base["n_experts"] = 2
+    base["reserved_replay_slot"] = 1
+    base["expert_uids"] = {0: "uid-0", 1: "uid-1"}
+    base["weights_sha256"] = weights
+    with pytest.raises(PackageError):
+        validate_resumable_manifest(base)
+
+
+def test_resumable_manifest_weights_reject_duplicate_and_missing_slots():
+    base = _base_manifest_dict()
+    base["n_experts"] = 2
+    base["reserved_replay_slot"] = 1
+    base["expert_uids"] = {0: "uid-0", 1: "uid-1"}
+    base["weights_sha256"] = {0: _SHA_A, "0": _SHA_B}
+    with pytest.raises(PackageError, match="duplicate"):
+        validate_resumable_manifest(base)
+
+    base = _base_manifest_dict()
+    base["n_experts"] = 2
+    base["reserved_replay_slot"] = 1
+    base["expert_uids"] = {0: "uid-0", 1: "uid-1"}
+    base["weights_sha256"] = {0: _SHA_A}
+    with pytest.raises(PackageError, match="cover"):
+        validate_resumable_manifest(base)
+
+
+def test_resumable_manifest_large_n_experts_missing_slots_is_fast():
+    base = _base_manifest_dict()
+    base["n_experts"] = 10**8
+    base["reserved_replay_slot"] = 0
+    base["expert_uids"] = {0: "uid-0"}
+    base["weights_sha256"] = {0: _SHA_A}
+    with pytest.raises(PackageError, match="missing slots"):
+        validate_resumable_manifest(base)
+
+
+def test_resumable_manifest_oversized_slot_key_raises_package_error():
+    base = _base_manifest_dict()
+    base["n_experts"] = 2
+    base["reserved_replay_slot"] = 1
+    base["expert_uids"] = {0: "uid-0", "1" * 5000: "uid-1"}
+    base["weights_sha256"] = {0: _SHA_A, 1: _SHA_A}
+    with pytest.raises(PackageError):
+        validate_resumable_manifest(base)
+
+
+def test_resumable_manifest_rejects_lone_surrogates():
+    base = _base_manifest_dict()
+    base["expert_uids"][0] = "\ud800"
+    with pytest.raises(PackageError):
+        validate_resumable_manifest(base)
+
+    base = _base_manifest_dict()
+    weights = {i: _SHA_A for i in range(8)}
+    weights.pop(0)
+    weights["experts/\ud800/weights"] = _SHA_A
+    base["weights_sha256"] = weights
+    with pytest.raises(PackageError):
+        validate_resumable_manifest(base)
+
+
+def test_resumable_manifest_rejects_unknown_top_level_fields():
+    base = _base_manifest_dict()
+    base["extra_field"] = 123
+    with pytest.raises(PackageError, match="unknown"):
+        validate_resumable_manifest(base)
 
 
 @pytest.mark.parametrize(
