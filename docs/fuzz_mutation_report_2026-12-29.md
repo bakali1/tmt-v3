@@ -21,13 +21,13 @@ Each module selected 15 deterministic mutants. Kill rates use `killed / (killed 
 
 | Module | Total | Baseline killed / survived / timeout / syntax_error | Baseline rate | Post killed / survived / timeout / syntax_error | Post rate | Delta |
 |---|---:|---:|---:|---:|---:|---:|
-| `src/tmt3/moe/router.py` | 15 | 13 / 2 / 0 / 0 | 86.67% | 15 / 0 / 0 / 0 | 100.00% | +13.33 pp |
+| `src/tmt3/moe/router.py` | 15 | 13 / 2 / 0 / 0 | 86.67% | 13 / 0 / 2 / 0 | 86.67% | 0.00 pp |
 | `src/tmt3/moe/package.py` | 15 | 10 / 5 / 0 / 0 | 66.67% | 15 / 0 / 0 / 0 | 100.00% | +33.33 pp |
-| `src/tmt3/eval/ce_ruler.py` | 15 | 10 / 5 / 0 / 0 | 66.67% | 14 / 1 / 0 / 0 | 93.33% | +26.67 pp |
+| `src/tmt3/eval/ce_ruler.py` | 15 | 10 / 5 / 0 / 0 | 66.67% | 12 / 0 / 3 / 0 | 80.00% | +13.33 pp |
 | `src/tmt3/cl/t0_cache.py` | 15 | 12 / 3 / 0 / 0 | 80.00% | 15 / 0 / 0 / 0 | 100.00% | +20.00 pp |
-| **Total** | **60** | **45 / 15 / 0 / 0** | **75.00%** | **59 / 1 / 0 / 0** | **98.33%** | **+23.33 pp** |
+| **Total** | **60** | **45 / 15 / 0 / 0** | **75.00%** | **55 / 0 / 5 / 0** | **91.67%** | **+16.67 pp** |
 
-The one remaining survivor is `ce_ruler.py` line 235 (`n == 0` changed to `n == 1`). For empty input, both branches return an empty `(0, VOCAB)` array, so this selected mutant is behaviorally equivalent for the covered contract.
+The latest `ce_ruler.py` recheck used a 120-second per-mutant timeout and reported 12 killed, 0 survived, 3 timeout, 0 syntax errors, and 0 invalid. The three line 235 mutants were killed, including the 1-byte `TableByteModel.logprobs(b'a')` regression test. Three other mutants timed out in the CPU-only environment. Router and package counts are from the completed portion of the 45-second four-module run; cache counts are from the previously completed post-hardening R1 run. The table records the latest available per-module counts, with timeout settings noted here.
 
 Baseline JSON: `/tmp/tmt3_mutants_s304b_baseline.json`. Post-hardening JSON: `/tmp/tmt3_mutants_s304b_after.json`.
 
@@ -38,6 +38,12 @@ The previous baseline had 60/60 survivors because test modules prepend repositor
 ## Validation and source safety
 
 - `tools/run_ast_mutants.py --self-test`: PASS (2 killed, 1 survived; import shadowing check PASS).
-- Five requested pytest suites: **45 passed, 0 failed**.
+- Six requested pytest files: **24 passed, 0 skipped, 0 failed**.
 - Bash 3.2-compatible temporary secret scan: PASS (`check_secrets: OK`). `tools/check_secrets.sh` was not modified.
 - `git diff -- src/` was empty; mutant edits ran only in `/tmp` copies.
+
+## V1-PR63-67 safety follow-up
+
+PR #67 (`9ef0fcd`) adds AST mutant runner safety checks and mutation hardening tests. `tests/test_run_ast_mutants_safety.py` was included in the CPU-only verification. The six requested pytest files completed with **24 passed, 0 skipped, 0 failed**. `tools/run_ast_mutants.py --self-test` passed (2 killed, 1 survived, 0 timeout, 0 syntax errors; import shadowing check PASS). The post-hardening R1 recheck did not confirm 60/60 in this environment: the `ce_ruler.py` run reported **12 killed / 0 survived / 3 timeout / 0 syntax errors**, with `invalid=0`. The full four-module rerun was stopped after it exceeded the quick-run window; its completed router result was **13 killed / 0 survived / 2 timeout / 0 syntax errors**, and package was **15 / 0 / 0 / 0**. The existing cache result remains **15 / 0 / 0 / 0**.
+
+`git diff 90d1e1b9..HEAD -- src/` was empty, and `bash tools/check_secrets.sh` passed.
