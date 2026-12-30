@@ -360,6 +360,41 @@ Added **24** new live HTTP-200 verified 2025/2026 papers (`I-21 + I-16`: `12`, `
   - *Latent Prototype Routing: Achieving Near-Perfect Load Balancing in Mixture-of-Experts* (2025) — https://arxiv.org/abs/2506.21328 — Prototype-based MoE routing directly aligned with `I-18` load-ratio and dead-expert gates.
   - *PMR: MoE Routing with Shared Prototypes and Congestion Pricing* (2026) — https://arxiv.org/abs/2611.19413 — Shared-prototype MoE routing with congestion pricing for balance under shift.
 
+---
+
+## 17. `S4-14` 5-Seed MX150 `cuda:0` Ablation & `I-18` Boundary Curve (`rima`)
+
+Executed on **`rima`** (`NVIDIA GeForce MX150`, `cuda:0`, `PyTorch 2.7.1+cu126`, peak VRAM **`214.67 MiB < 512 MiB`**, `4027 MiB` free afterward, `54.037 s`, commits `8aba480` + `7f33de4`, detached worktree removed cleanly). Independently cross-model reviewed (`gemini-helium` medium reviewing `codex/gpt-6-luna` — **`PASS`**, `0` NaN/Inf, exact `cuda:0` / VRAM / finiteness checks).
+
+### 17.1 Probe 1 — `I-21 + I-16` 5-Seed Ablation & Dose-Response (`fp32`, seeds `0..4`)
+
+| Prev. | Arm | Rare ΔCE | Worst E49 ΔCE | Common ΔCE | Paired Rare vs Base | Paired Worst vs Base | Final `cos_min` |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| `0.26%` | `baseline` | `+1.299 ± 0.255` | `+1.646 ± 0.329` | `-2.122` | — | — | `0.99933` |
+| `0.26%` | `i21_only` | `+1.342 ± 0.245` | `+1.640 ± 0.323` | `-2.122` | `+0.043 ± 0.065` | `-0.006 ± 0.143` | **`0.99974`** |
+| `0.26%` | `i16_only` | `+0.091 ± 0.492` | `+0.468 ± 0.545` | `-2.113` | `-1.208 ± 0.297` | `-1.178 ± 0.389` | `0.99912` |
+| `0.26%` | **`i21_plus_i16`** | **`+0.094 ± 0.498`** | **`+0.450 ± 0.567`** | `-2.113` | **`-1.205 ± 0.302`** | **`-1.196 ± 0.401`** | **`0.99958`** |
+| `0.50%` | `baseline` | `+1.031 ± 0.093` | `+1.214 ± 0.135` | `-2.125` | — | — | `0.99953` |
+| `0.50%` | `i21_only` | `+1.041 ± 0.096` | `+1.200 ± 0.125` | `-2.125` | `+0.010 ± 0.011` | `-0.013 ± 0.037` | **`0.99991`** |
+| `0.50%` | `i16_only` | `-0.068 ± 0.558` | `+0.125 ± 0.566` | `-2.114` | `-1.099 ± 0.509` | `-1.088 ± 0.484` | `0.99930` |
+| `0.50%` | **`i21_plus_i16`** | **`-0.062 ± 0.567`** | **`+0.122 ± 0.569`** | `-2.114` | **`-1.092 ± 0.518`** | **`-1.091 ± 0.487`** | **`0.99984`** |
+
+Paired common-byte trade-off vs baseline: `+0.0089` at `0.26%`, `+0.0106` at `0.50%`. **`I-21 + I-16` confirmed across 5/5 seeds** (~`4.0σ` rare ΔCE win at `0.26%`, tightest combined cone preservation `0.99958` / `0.99984`).
+
+### 17.2 Probe 2 — `I-18` 5-Seed `L` Boundary Curve (`MoERouter.proto_assign()`, `4/4` slots filled)
+
+| `L` | `filled` | `OOD acc` (mean ± std) | `load_ratio` | Speedup vs `L=1024` |
+|---:|---:|---:|---:|---:|
+| `128` | `4.0 ± 0.0` | `0.287 ± 0.031` | `3.817 ± 0.125` | `4.583×` |
+| `256` | `4.0 ± 0.0` | `0.523 ± 0.043` | `2.775 ± 0.162` | `3.632×` |
+| **`384`** | `4.0 ± 0.0` | **`0.654 ± 0.197`** | `1.967 ± 0.633` | **`2.747×`** |
+| `512` | `4.0 ± 0.0` | `0.637 ± 0.211` | `1.917 ± 0.650` | `2.269×` |
+| `768` | `4.0 ± 0.0` | `0.602 ± 0.234` | `1.850 ± 0.570` | `1.467×` |
+| `1024` | `4.0 ± 0.0` | `0.592 ± 0.228` | `1.717 ± 0.471` | `1.000×` |
+
+**Minimum viable `L` threshold for Step-0 trained-checkpoint gate:** **`L >= 384`** (peak at `L=384`: `0.654`, `2.747×` speedup; steep drop below `384`). Locked Wave-1 budget (**`18.00 CU` / `205.61 CU`**) and CLI flags unchanged.
+
+
 
 
 
