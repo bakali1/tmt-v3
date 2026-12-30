@@ -49,6 +49,10 @@ DEFAULT_MODULE_TESTS: Dict[str, List[str]] = {
     "src/tmt3/consolidate/sync.py": ["tests/test_sync.py"],
     "src/tmt3/train/tracer.py": ["tests/test_tracer.py"],
     "src/tmt3/core/rope.py": ["tests/test_assembly.py"],
+    "src/tmt3/core/decode.py": ["tests/test_decode.py"],
+    "src/tmt3/store/slot_store.py": ["tests/test_slot_store.py"],
+    "src/tmt3/formats/lifelog.py": ["tests/test_formats.py"],
+    "src/tmt3/moe/sleep.py": ["tests/test_phase4b_moe.py"],
 }
 
 DEFAULT_MODULES = list(DEFAULT_MODULE_TESTS.keys())
