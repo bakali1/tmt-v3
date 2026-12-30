@@ -258,6 +258,13 @@ def _expected_set_slices(
         return {}
 
 
+def _per_slice_nll_hash(entries):
+    canonical = sorted(
+        (e["slice_sha256"], e["slice_len"], float(e["nll"])) for e in entries
+    )
+    return _sha(_encode(canonical))
+
+
 def _ngram_entries_match_point(
     entries,
     domain_slices,
@@ -266,6 +273,7 @@ def _ngram_entries_match_point(
     expected_sha,
     expected_len,
     expected_set_slices=None,
+    expected_per_slice_nll_sha256=None,
 ):
     if not isinstance(entries, list) or not entries or expected_len > sys.maxsize:
         return False
@@ -304,6 +312,22 @@ def _ngram_entries_match_point(
         if ident in by_slice:
             return False
         by_slice[ident] = nll
+
+    if (
+        expected_per_slice_nll_sha256 is not None
+        and _per_slice_nll_hash(
+            [
+                {
+                    "slice_sha256": s_sha,
+                    "slice_len": s_len,
+                    "nll": nll_val,
+                }
+                for (s_sha, s_len), nll_val in by_slice.items()
+            ]
+        )
+        != expected_per_slice_nll_sha256
+    ):
+        return False
 
     log2 = math.log(2.0)
     if expected_set_slices is not None:
@@ -380,14 +404,16 @@ def _snapshot(point, stack, *, ngram=None, code_hash_value=None):
     snap = dict(point=point, keys=keys, stats=stack.key_cache_stats())
     if ngram is not None and code_hash_value is not None:
         ngram_bytes = bytes(ngram)
+        entries = ce_ruler.export_ngram_cache(ngram_bytes)
         snap["ngram_cache"] = {
             "ngram_sha256": _sha(ngram_bytes),
             "ngram_len": len(ngram_bytes),
             "order": MAX_ORDER,
             "r": float(R),
             "code_hash": code_hash_value,
-            "entries": ce_ruler.export_ngram_cache(ngram_bytes),
+            "entries": entries,
             "domain_slices": ce_ruler.export_ngram_domains(ngram_bytes),
+            "per_slice_nll_sha256": _per_slice_nll_hash(entries),
         }
     return snap
 
@@ -445,6 +471,7 @@ def _restore(
             expected_sha=expected_sha,
             expected_len=expected_len,
             expected_set_slices=expected_set_slices,
+            expected_per_slice_nll_sha256=ngram_cache.get("per_slice_nll_sha256"),
         ):
             ce_ruler.import_ngram_cache(
                 entries,

@@ -1154,3 +1154,151 @@ def test_t0_cache_evaluate_rejects_colliding_probe_nll_swap(tmp_path, monkeypatc
 
     ce_ruler._clear_ngram_cache()
     _clear_train_table_cache()
+
+
+def test_t0_cache_rejects_swapped_per_slice_nlls_within_same_domain(tmp_path, monkeypatch):
+    import torch
+    from types import SimpleNamespace
+    from tmt3.cl import eval as cl_eval
+
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+
+    root = tmp_path / "repo"
+    (root / "src" / "tmt3" / "cl").mkdir(parents=True)
+    (root / "src" / "tmt3" / "cl" / "dummy.py").write_text("X = 1\n")
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("TMT_T0_CACHE_DIR", str(cache_dir))
+
+    eval_dir = tmp_path / "eval"
+    shift_dir = tmp_path / "eval_shift"
+    eval_dir.mkdir()
+    shift_dir.mkdir()
+
+    rng = np.random.default_rng(9911)
+    blob_len = 80_003
+    ngram_train = rng.integers(0, 256, size=4096, dtype=np.uint8).tobytes()
+    eval_probe = rng.integers(0, 256, size=blob_len, dtype=np.uint8).tobytes()
+    shift_probe = rng.integers(0, 256, size=blob_len, dtype=np.uint8).tobytes()
+    task_blobs = {
+        t: rng.integers(0, 256, size=blob_len, dtype=np.uint8).tobytes()
+        for t in ("T1", "T2", "T3")
+    }
+    fw_retain = rng.integers(0, 256, size=blob_len, dtype=np.uint8).tobytes()
+    (eval_dir / "probe.txt").write_bytes(eval_probe)
+    (shift_dir / "probe.txt").write_bytes(shift_probe)
+
+    corpus = SimpleNamespace(
+        task_eval_bytes=lambda t: task_blobs[t],
+        fw_retain_bytes=fw_retain,
+    )
+    cfg = SimpleNamespace(
+        eval_dir_path=eval_dir,
+        eval_shift_dir_path=shift_dir,
+        max_eval_bytes=128_000,
+    )
+    load_probes = lambda path, limit: {
+        p.name: p.read_bytes()[:limit] for p in sorted(path.glob("*.txt"))
+    }
+    model = _FixedModel()
+    stack = SimpleNamespace(
+        d_model=4,
+        _key_cache={},
+        _key_cache_stats={"hits": 0, "misses": 0},
+        _key_cache_model_id=None,
+        key_cache_stats=lambda: {"hits": 0, "misses": 0},
+        router=SimpleNamespace(is_proto=False),
+        set_label_policy=lambda _: None,
+    )
+    monkeypatch.setattr(t0_cache, "fingerprint", lambda **kw: "guard-within-domain")
+
+    calls = 0
+    orig_order8 = ce_ruler.order8_nll
+
+    def counted_order8(data, *, train=None):
+        nonlocal calls
+        calls += 1
+        return orig_order8(data, train=train)
+
+    monkeypatch.setattr(ce_ruler, "order8_nll", counted_order8)
+
+    def _compute():
+        pt = {"synth_fact_eval": {"status": "MEASURED", "val": 1.0}}
+        for set_name, blobs in (
+            ("probes_eval", load_probes(eval_dir, cfg.max_eval_bytes)),
+            ("probes_eval_shift", load_probes(shift_dir, cfg.max_eval_bytes)),
+        ):
+            pt[set_name] = cl_eval.evaluate_ce_sets(
+                model, blobs, ngram_train=ngram_train, max_eval_bytes=cfg.max_eval_bytes, n_slices=3
+            )
+        for t in ("T1", "T2", "T3"):
+            res = cl_eval.evaluate_ce_sets(
+                model, {t: task_blobs[t]}, ngram_train=ngram_train, max_eval_bytes=cfg.max_eval_bytes, n_slices=3
+            )
+            pt[f"{t}_eval"] = {
+                "status": "MEASURED",
+                "ngram_baseline_bpb": res["ngram_baseline_bpb"][t],
+            }
+        pt["fw_retain_eval"] = cl_eval.evaluate_ce_sets(
+            model, {"fw_retain_eval": fw_retain}, ngram_train=ngram_train, max_eval_bytes=cfg.max_eval_bytes, n_slices=3
+        )
+        return pt
+
+    def _run_eval():
+        return t0_cache.evaluate(
+            _compute,
+            root=root,
+            anchor_hash="anchor-within-domain",
+            slice_mode="disjoint",
+            prefix_len=32,
+            torch=torch,
+            model=model,
+            stack=stack,
+            device=torch.device("cpu"),
+            cfg=cfg,
+            corpus=corpus,
+            train=b"",
+            ngram=ngram_train,
+            load_probes=load_probes,
+            ruler_version=2,
+            n_slices=3,
+        )
+
+    cold = _run_eval()
+    assert calls == 18
+
+    # Swap two per-slice NLLs within the SAME domain (eval/probe.txt),
+    # preserving the domain mean, and re-sign the outer checksum.
+    cache_files = list(cache_dir.glob("*.json"))
+    assert len(cache_files) == 1
+    cache_path = cache_files[0]
+    _digest, raw_payload = cache_path.read_bytes().split(b"\n", 1)
+    envelope = json.loads(raw_payload)
+    snap = envelope["snapshot"]
+    eval_shas = [
+        (ce_ruler._sha256_hex(bytes(s.data)), len(s.data))
+        for s in ce_ruler._expand_slices(
+            {"probe.txt": eval_probe}, n_slices=3, slice_bytes=ce_ruler.DEFAULT_SLICE_BYTES, slice_mode="disjoint"
+        )
+    ]
+    by_id = {(e["slice_sha256"], e["slice_len"]): e for e in snap["ngram_cache"]["entries"]}
+    s0, s1 = eval_shas[0], eval_shas[1]
+    assert by_id[s0]["nll"] != by_id[s1]["nll"]
+    by_id[s0]["nll"], by_id[s1]["nll"] = by_id[s1]["nll"], by_id[s0]["nll"]
+    forged_payload = t0_cache._encode(envelope)
+    cache_path.write_bytes(t0_cache._sha(forged_payload).encode() + b"\n" + forged_payload)
+
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+    calls = 0
+    _run_eval()
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 0
+
+    re_eval = cl_eval.evaluate_ce_sets(
+        model, load_probes(eval_dir, cfg.max_eval_bytes), ngram_train=ngram_train, max_eval_bytes=cfg.max_eval_bytes, n_slices=3
+    )
+    assert calls == 3
+    assert re_eval["ngram_baseline_bpb"]["probe.txt"] == cold["probes_eval"]["ngram_baseline_bpb"]["probe.txt"]
+
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
