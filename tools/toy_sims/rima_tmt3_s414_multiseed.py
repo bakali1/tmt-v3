@@ -361,8 +361,7 @@ def main() -> None:
     t0 = time.perf_counter()
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
-        torch.cuda.init()
-        torch.cuda.reset_peak_memory_stats(device)
+        torch.cuda.reset_peak_memory_stats()
     probe1 = run_probe1_i21_i16(device)
     probe2 = run_probe2_i18_boundary(device)
     peak_vram_mib = round(torch.cuda.max_memory_allocated(device) / (1024 * 1024), 2) if device.type == "cuda" else 0.0

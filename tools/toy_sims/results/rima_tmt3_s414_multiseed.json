@@ -9,7 +9,7 @@
     "gpu_name": "NVIDIA GeForce MX150",
     "peak_vram_mib": 214.67,
     "platform": "Linux-7.3.9-arch1-1-x86_64-with-glibc2.44",
-    "wall_time_s": 53.106
+    "wall_time_s": 54.037
   },
   "probe1_i21_i16_5seed": {
     "summary": [
@@ -805,10 +805,10 @@
           "std": 0.158114
         },
         "latency_ms_per_query": {
-          "mean": 0.957442,
-          "std": 0.023553
+          "mean": 1.005324,
+          "std": 0.009215
         },
-        "speedup_vs_1024": 4.815
+        "speedup_vs_1024": 4.583
       },
       {
         "prefix_len": 256,
@@ -834,10 +834,10 @@
           "std": 0.158114
         },
         "latency_ms_per_query": {
-          "mean": 1.214456,
-          "std": 0.029093
+          "mean": 1.268438,
+          "std": 0.022822
         },
-        "speedup_vs_1024": 3.796
+        "speedup_vs_1024": 3.632
       },
       {
         "prefix_len": 384,
@@ -863,10 +863,10 @@
           "std": 0.187083
         },
         "latency_ms_per_query": {
-          "mean": 1.560848,
-          "std": 0.0361
+          "mean": 1.676928,
+          "std": 0.111646
         },
-        "speedup_vs_1024": 2.953
+        "speedup_vs_1024": 2.747
       },
       {
         "prefix_len": 512,
@@ -892,10 +892,10 @@
           "std": 0.122474
         },
         "latency_ms_per_query": {
-          "mean": 1.946754,
-          "std": 0.018637
+          "mean": 2.030922,
+          "std": 0.055013
         },
-        "speedup_vs_1024": 2.368
+        "speedup_vs_1024": 2.269
       },
       {
         "prefix_len": 768,
@@ -921,10 +921,10 @@
           "std": 0.122474
         },
         "latency_ms_per_query": {
-          "mean": 3.054932,
-          "std": 0.020961
+          "mean": 3.140844,
+          "std": 0.068357
         },
-        "speedup_vs_1024": 1.509
+        "speedup_vs_1024": 1.467
       },
       {
         "prefix_len": 1024,
@@ -950,8 +950,8 @@
           "std": 0.1
         },
         "latency_ms_per_query": {
-          "mean": 4.609626,
-          "std": 0.077819
+          "mean": 4.607308,
+          "std": 0.01944
         },
         "speedup_vs_1024": 1.0
       }
@@ -965,7 +965,7 @@
         "collision_rate": 0.729167,
         "load_ratio": 3.833333,
         "dead_expert_fraction": 0.25,
-        "latency_ms_per_query": 0.97467,
+        "latency_ms_per_query": 1.00273,
         "slot_counts": [
           0,
           1,
@@ -981,7 +981,7 @@
         "collision_rate": 0.53125,
         "load_ratio": 2.625,
         "dead_expert_fraction": 0.25,
-        "latency_ms_per_query": 1.2155,
+        "latency_ms_per_query": 1.26472,
         "slot_counts": [
           0,
           9,
@@ -997,7 +997,7 @@
         "collision_rate": 0.59375,
         "load_ratio": 1.625,
         "dead_expert_fraction": 0.25,
-        "latency_ms_per_query": 1.61951,
+        "latency_ms_per_query": 1.64851,
         "slot_counts": [
           0,
           33,
@@ -1013,7 +1013,7 @@
         "collision_rate": 0.614583,
         "load_ratio": 1.541667,
         "dead_expert_fraction": 0.25,
-        "latency_ms_per_query": 1.92361,
+        "latency_ms_per_query": 2.13775,
         "slot_counts": [
           0,
           35,
@@ -1029,7 +1029,7 @@
         "collision_rate": 0.708333,
         "load_ratio": 1.416667,
         "dead_expert_fraction": 0.0,
-        "latency_ms_per_query": 3.02978,
+        "latency_ms_per_query": 3.27652,
         "slot_counts": [
           10,
           34,
@@ -1045,7 +1045,7 @@
         "collision_rate": 0.739583,
         "load_ratio": 1.083333,
         "dead_expert_fraction": 0.0,
-        "latency_ms_per_query": 4.61754,
+        "latency_ms_per_query": 4.57804,
         "slot_counts": [
           21,
           26,
@@ -1061,7 +1061,7 @@
         "collision_rate": 0.71875,
         "load_ratio": 3.875,
         "dead_expert_fraction": 0.5,
-        "latency_ms_per_query": 0.9329,
+        "latency_ms_per_query": 0.99402,
         "slot_counts": [
           0,
           3,
@@ -1077,7 +1077,7 @@
         "collision_rate": 0.5,
         "load_ratio": 2.916667,
         "dead_expert_fraction": 0.25,
-        "latency_ms_per_query": 1.26807,
+        "latency_ms_per_query": 1.237,
         "slot_counts": [
           0,
           25,
@@ -1093,7 +1093,7 @@
         "collision_rate": 0.020833,
         "load_ratio": 1.083333,
         "dead_expert_fraction": 0.0,
-        "latency_ms_per_query": 1.57188,
+        "latency_ms_per_query": 1.57787,
         "slot_counts": [
           22,
           24,
@@ -1109,7 +1109,7 @@
         "collision_rate": 0.0,
         "load_ratio": 1.0,
         "dead_expert_fraction": 0.0,
-        "latency_ms_per_query": 1.97716,
+        "latency_ms_per_query": 1.98472,
         "slot_counts": [
           24,
           24,
@@ -1125,7 +1125,7 @@
         "collision_rate": 0.03125,
         "load_ratio": 1.125,
         "dead_expert_fraction": 0.0,
-        "latency_ms_per_query": 3.05384,
+        "latency_ms_per_query": 3.10607,
         "slot_counts": [
           27,
           21,
@@ -1141,7 +1141,7 @@
         "collision_rate": 0.072917,
         "load_ratio": 1.291667,
         "dead_expert_fraction": 0.0,
-        "latency_ms_per_query": 4.5459,
+        "latency_ms_per_query": 4.60858,
         "slot_counts": [
           31,
           17,
@@ -1157,7 +1157,7 @@
         "collision_rate": 0.75,
         "load_ratio": 4.0,
         "dead_expert_fraction": 0.75,
-        "latency_ms_per_query": 0.94898,
+        "latency_ms_per_query": 1.016,
         "slot_counts": [
           0,
           0,
@@ -1173,7 +1173,7 @@
         "collision_rate": 0.5,
         "load_ratio": 3.0,
         "dead_expert_fraction": 0.5,
-        "latency_ms_per_query": 1.19373,
+        "latency_ms_per_query": 1.28771,
         "slot_counts": [
           0,
           24,
@@ -1189,7 +1189,7 @@
         "collision_rate": 0.5,
         "load_ratio": 3.0,
         "dead_expert_fraction": 0.5,
-        "latency_ms_per_query": 1.51228,
+        "latency_ms_per_query": 1.56837,
         "slot_counts": [
           0,
           24,
@@ -1205,7 +1205,7 @@
         "collision_rate": 0.5,
         "load_ratio": 2.958333,
         "dead_expert_fraction": 0.25,
-        "latency_ms_per_query": 1.95724,
+        "latency_ms_per_query": 2.02533,
         "slot_counts": [
           1,
           24,
@@ -1221,7 +1221,7 @@
         "collision_rate": 0.5,
         "load_ratio": 2.791667,
         "dead_expert_fraction": 0.25,
-        "latency_ms_per_query": 3.07206,
+        "latency_ms_per_query": 3.12061,
         "slot_counts": [
           5,
           24,
@@ -1237,7 +1237,7 @@
         "collision_rate": 0.5,
         "load_ratio": 2.375,
         "dead_expert_fraction": 0.0,
-        "latency_ms_per_query": 4.61454,
+        "latency_ms_per_query": 4.62845,
         "slot_counts": [
           12,
           24,
@@ -1253,7 +1253,7 @@
         "collision_rate": 0.65625,
         "load_ratio": 3.625,
         "dead_expert_fraction": 0.5,
-        "latency_ms_per_query": 0.9943,
+        "latency_ms_per_query": 0.99769,
         "slot_counts": [
           0,
           87,
@@ -1269,7 +1269,7 @@
         "collision_rate": 0.416667,
         "load_ratio": 2.583333,
         "dead_expert_fraction": 0.0,
-        "latency_ms_per_query": 1.21074,
+        "latency_ms_per_query": 1.25288,
         "slot_counts": [
           17,
           62,
@@ -1285,7 +1285,7 @@
         "collision_rate": 0.322917,
         "load_ratio": 1.958333,
         "dead_expert_fraction": 0.0,
-        "latency_ms_per_query": 1.53666,
+        "latency_ms_per_query": 1.87261,
         "slot_counts": [
           24,
           47,
@@ -1301,7 +1301,7 @@
         "collision_rate": 0.416667,
         "load_ratio": 1.958333,
         "dead_expert_fraction": 0.0,
-        "latency_ms_per_query": 1.93574,
+        "latency_ms_per_query": 2.00786,
         "slot_counts": [
           24,
           47,
@@ -1317,7 +1317,7 @@
         "collision_rate": 0.5,
         "load_ratio": 1.916667,
         "dead_expert_fraction": 0.0,
-        "latency_ms_per_query": 3.08427,
+        "latency_ms_per_query": 3.10695,
         "slot_counts": [
           24,
           46,
@@ -1333,7 +1333,7 @@
         "collision_rate": 0.479167,
         "load_ratio": 1.833333,
         "dead_expert_fraction": 0.0,
-        "latency_ms_per_query": 4.52364,
+        "latency_ms_per_query": 4.59399,
         "slot_counts": [
           24,
           44,
@@ -1349,7 +1349,7 @@
         "collision_rate": 0.708333,
         "load_ratio": 3.75,
         "dead_expert_fraction": 0.5,
-        "latency_ms_per_query": 0.93636,
+        "latency_ms_per_query": 1.01618,
         "slot_counts": [
           6,
           0,
@@ -1365,7 +1365,7 @@
         "collision_rate": 0.4375,
         "load_ratio": 2.75,
         "dead_expert_fraction": 0.25,
-        "latency_ms_per_query": 1.18424,
+        "latency_ms_per_query": 1.29988,
         "slot_counts": [
           6,
           0,
@@ -1381,7 +1381,7 @@
         "collision_rate": 0.291667,
         "load_ratio": 2.166667,
         "dead_expert_fraction": 0.25,
-        "latency_ms_per_query": 1.56391,
+        "latency_ms_per_query": 1.71728,
         "slot_counts": [
           20,
           0,
@@ -1397,7 +1397,7 @@
         "collision_rate": 0.28125,
         "load_ratio": 2.125,
         "dead_expert_fraction": 0.25,
-        "latency_ms_per_query": 1.94002,
+        "latency_ms_per_query": 1.99895,
         "slot_counts": [
           21,
           0,
@@ -1413,7 +1413,7 @@
         "collision_rate": 0.25,
         "load_ratio": 2.0,
         "dead_expert_fraction": 0.25,
-        "latency_ms_per_query": 3.03471,
+        "latency_ms_per_query": 3.09407,
         "slot_counts": [
           24,
           0,
@@ -1429,7 +1429,7 @@
         "collision_rate": 0.25,
         "load_ratio": 2.0,
         "dead_expert_fraction": 0.25,
-        "latency_ms_per_query": 4.74651,
+        "latency_ms_per_query": 4.62748,
         "slot_counts": [
           24,
           0,
