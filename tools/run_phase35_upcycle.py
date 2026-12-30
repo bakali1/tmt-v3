@@ -3606,6 +3606,7 @@ def run_cl_eval(args) -> dict[str, Any]:
         all_locked_steps_stage = 0
         zeroed_grad_rows_stage = 0
         dropped_sum = 0.0
+        dropped_acc = None
         dropped_micros = 0
         routing_counts = [0] * stack.n_experts
         source_routing = {name: [0] * stack.n_experts for name in cl_data.SOURCE_ORDER}
@@ -3675,19 +3676,33 @@ def run_cl_eval(args) -> dict[str, Any]:
                         forward_model, inputs[lo:hi], targets[lo:hi], device,
                         use_amp,
                     )
-                if not bool(torch.isfinite(loss).item()):
+                loss_val = float(loss.detach().item())
+                if not math.isfinite(loss_val):
                     finite = False
                     break
                 if scaler is not None:
                     scaler.scale(loss).backward()
                 else:
                     loss.backward()
-                step_loss += float(loss.detach().cpu().item())
+                step_loss += loss_val
                 router_out = stack.last_router_output()
                 if router_out is not None:
-                    dropped_sum += float(router_out.dropped_fraction.detach().cpu().item())
+                    df = router_out.dropped_fraction.detach()
+                    if df.device.type == "cuda":
+                        df_d = df.to(dtype=torch.float64)
+                        dropped_acc = df_d if dropped_acc is None else (dropped_acc + df_d)
+                    else:
+                        dropped_sum += float(df.item())
                     dropped_micros += 1
-                    top = router_out.top_idx[:, 0].detach().cpu().tolist()
+                    proto_slots = (
+                        getattr(stack.router, "_last_proto_slots", None)
+                        if (is_proto and stack.slots is None)
+                        else None
+                    )
+                    if proto_slots is not None and len(proto_slots) == len(micro_choices):
+                        top = proto_slots
+                    else:
+                        top = router_out.top_idx[:, 0].detach().cpu().tolist()
                     for idx_in_micro, e in enumerate(top):
                         ei = int(e)
                         routing_counts[ei] += 1
@@ -3877,7 +3892,11 @@ def run_cl_eval(args) -> dict[str, Any]:
                 "source_routing": source_routing,
                 "router_entropy": phase4b._assignment_entropy(routing_counts),
                 "dropped_fraction": (
-                    float(dropped_sum) / max(1, dropped_micros)
+                    (
+                        float(dropped_sum)
+                        + (float(dropped_acc.item()) if dropped_acc is not None else 0.0)
+                    )
+                    / max(1, dropped_micros)
                 ),
                 "proto": stack.proto_report() if is_proto else None,
             },
