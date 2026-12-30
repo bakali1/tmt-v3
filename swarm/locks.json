@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "updated_utc": "2026-12-30T04:23:48Z",
+  "updated_utc": "2026-12-30T05:08:40Z",
   "global_limits": {
     "max_depth2_total": 15,
     "max_helium_low": 6,
@@ -83,6 +83,16 @@
         "worker": "s2-14-pr1",
         "title": "fix(sync,data,smoke): resolve W2-01..W2-04 P1 defects",
         "ts": "2026-12-29T20:23:43Z"
+      },
+      {
+        "worker": "s2-fix-73",
+        "title": "fix(tools,tracer,data): resolve W2-05/07/08/10/13/17/18 (#73)",
+        "ts": "2026-12-30T04:40:17Z"
+      },
+      {
+        "worker": "s1-fix-72",
+        "title": "fix(core,train): resolve W2-09, W2-11, W2-12, W2-16 guards (#72)",
+        "ts": "2026-12-30T04:56:37Z"
       }
     ],
     "issues_reserved": [

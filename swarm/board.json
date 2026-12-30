@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "updated_utc": "2026-12-30T04:24:45Z",
+  "updated_utc": "2026-12-30T05:08:42Z",
   "origin_main_base": "90d1e1b94ebf6a07e5315f8ff8107ce0a02f00d2",
   "notes": "Tracked as board.json + board.ndjson (never *.jsonl) because tools/check_secrets.sh flags *.jsonl as corpus-format extension.",
   "tasks": [
@@ -597,6 +597,104 @@
       "ts": "2026-12-30T04:24:45Z",
       "owner": "s6-hygiene",
       "note": "Pushed docs/swarm_branch_hygiene_audit_2026-12-30.md (16/16 check_secrets exit 0, 0 forbidden exts, #61 vs #66 conflict flagged, DeepSeek + Nemotron VERIFIED)"
+    },
+    {
+      "id": "V1-PR67-R2",
+      "status": "done",
+      "ts": "2026-12-30T04:32:31Z",
+      "owner": "D1-V1",
+      "note": "PR #67 @ 87f7e864 NEEDS_FIX (6/7 PASS; 1 blocking: B2 hard-linked report.json overwrites src/m.py via write_text); 51 passed; src/ 0B; merge CLEAN"
+    },
+    {
+      "id": "S2-FIX-73",
+      "status": "done",
+      "ts": "2026-12-30T04:40:44Z",
+      "owner": "s2-sub-orch",
+      "note": "PR #79 opened (22ff8fef, Closes #73): 69/69 passed, CLEAN vs main/#61/#65, check_secrets OK.",
+      "pr": "79"
+    },
+    {
+      "id": "S1-FIX-72",
+      "domain": "S1",
+      "priority": "P1",
+      "host": "archlinux+mac_m4",
+      "status": "done",
+      "owner": "s1-72-leaf1-winattn",
+      "title": "Fix all 4 items in Issue #72 (W2-09, W2-11, W2-12, W2-16) -> Draft PR 9/10",
+      "ts": "2026-12-30T04:56:50Z",
+      "note": "Draft PR #80 open (5f86da7d, Closes #72); caught & fixed real W2-16 CUDA fp16 AMP bug; rima 19 passed in 11.39s; check_secrets OK",
+      "pr": "80"
+    },
+    {
+      "id": "S3-10",
+      "status": "done",
+      "ts": "2026-12-30T04:39:00Z",
+      "owner": "s3-sub-orch",
+      "note": "PR #67 @ b0c84772 ready for V1-PR67-R3: atomic _write_json_atomic blocks hard-link bypass, 6/6 safety tests PASS, --self-test PASS, report wording polished (24/27/51, 13 eval), SRC_DIFF=0, JSONL=0, check_secrets OK, PR67_VS_MAIN=CLEAN. Ported to refill @ dc57da75.",
+      "pr": "https://github.com/bakali1/tmt-v3/pull/67"
+    },
+    {
+      "id": "V1-PR67-R3",
+      "status": "done",
+      "ts": "2026-12-30T04:43:51Z",
+      "owner": "D1-V1",
+      "note": "PR #67 @ b0c84772: hard-link PASS (inode preserved), safety 6/6 PASS, focused 25/25 PASS; NEEDS_FIX for report counts (25/27/52, 13 eval) + test_fuzz_caches_dispatch.py:183 grad parity failure (3/3 repro, seed=1551)"
+    },
+    {
+      "id": "V1-PR79",
+      "status": "done",
+      "ts": "2026-12-30T04:45:57Z",
+      "owner": "D1-V1",
+      "note": "PR #79 @ 22ff8fef NEEDS_FIX (5 FIX_VERIFIED, 2 FIX_INCOMPLETE: W2-13 84B separator fabricates 39.62% overlap & W2-17 k_pre=0 bypasses topic_4); 70 passed"
+    },
+    {
+      "id": "S3-11",
+      "status": "done",
+      "ts": "2026-12-30T04:49:41Z",
+      "owner": "s3-sub-orch",
+      "note": "PR #67 @ 69cb907bfee33c920603ab97988a2f1dbaa74aa8 ready for V1-PR67-R4: seed=1551 gate_B_r24 max_abs=1.907e-6 (fp32 associativity, PASS 3/3 @ 1e-5); full 6-file suite 52 passed, 0 failed; SRC_DIFF=0; JSONL=0; check_secrets OK; PR67_VS_MAIN=CLEAN.",
+      "pr": "https://github.com/bakali1/tmt-v3/pull/67"
+    },
+    {
+      "id": "S2-FIX-73-R2",
+      "status": "done",
+      "ts": "2026-12-30T04:53:06Z",
+      "owner": "s2-sub-orch",
+      "note": "PR #79 R2 fixes pushed (fc8851b7ca1ace0ae199b5123103540224e2d604): W2-13 per-file chunks, W2-17 k_pre=0 guard, atomic W2-05 write, bool W2-07 guard; check_secrets OK.",
+      "pr": "79"
+    },
+    {
+      "id": "V1-PR67-R4",
+      "status": "done",
+      "ts": "2026-12-30T04:52:53Z",
+      "owner": "D1-V1",
+      "note": "PR #67 @ 69cb907b CERTIFIED (52 passed, 0 failed, 0 skipped; seed=1551 3/3 PASS max_abs=1.907e-6; src/ 0B; merge CLEAN)"
+    },
+    {
+      "id": "V1-PR79-R2",
+      "status": "done",
+      "ts": "2026-12-30T04:58:41Z",
+      "owner": "D1-V1",
+      "note": "PR #79 @ fc8851b7 CERTIFIED (7/7 FIX_VERIFIED; 171 passed, 0 failed; 3/3 merge-tree CLEAN)"
+    },
+    {
+      "id": "V1-PR80",
+      "status": "done",
+      "ts": "2026-12-30T05:00:18Z",
+      "owner": "D1-V1",
+      "note": "PR #80 @ 5f86da7d NEEDS_FIX (2 FIX_VERIFIED, 2 FIX_INCOMPLETE: W2-11 head_dim=None, W2-12 partial opt mutation/missing bias/non-seq data_order + test_w2_16 raising=False); 10/10 merge-tree CLEAN"
+    },
+    {
+      "id": "S1-FIX-72-R2",
+      "domain": "S1",
+      "priority": "P0",
+      "host": "archlinux",
+      "status": "done",
+      "owner": "s1-72-r2-fix",
+      "title": "Close final V1-PR80 findings (W2-11, W2-12) + CPU test fix on Draft PR #80 (5f86da7d)",
+      "ts": "2026-12-30T05:08:42Z",
+      "note": "Closed all V1-PR80 findings @ 9eef5a4210fd426edaae56c36962a764d7d77a31; Nemotron PASS; window_attn.py 0B diff; test_fix_72 31p/1s (CUDA skip); check_secrets OK",
+      "pr": "80"
     }
   ]
 }
