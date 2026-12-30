@@ -1250,9 +1250,16 @@ def upload_adapter_bundle_to_hf(
 # ---------------------------------------------------------------------------
 # Forward helper & scaler check
 # ---------------------------------------------------------------------------
-def _forward_loss(forward_model, inputs: np.ndarray, targets: np.ndarray, device, use_amp: bool):
+def _forward_loss(
+    forward_model, inputs: np.ndarray, targets: np.ndarray, device, use_amp: bool,
+    *, x_tensor=None,
+):
     torch = pretrain.torch
-    x = torch.from_numpy(np.asarray(inputs).astype(np.int64, copy=False)).to(device)
+    x = (
+        x_tensor
+        if x_tensor is not None
+        else torch.from_numpy(np.asarray(inputs).astype(np.int64, copy=False)).to(device)
+    )
     y = torch.from_numpy(np.asarray(targets).astype(np.int64, copy=False)).to(device)
     with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=bool(use_amp)):
         logits = forward_model(x)
@@ -3650,14 +3657,25 @@ def run_cl_eval(args) -> dict[str, Any]:
                     micro_sources = [
                         cl_data.SOURCE_ORDER[int(c)] for c in micro_choices
                     ]
-                    keys = stack.extract_keys(model, ids, layer=split_layer)
+                    keys = stack.extract_keys(
+                        model, ids, layer=split_layer, raw_inputs=inputs[lo:hi]
+                    )
                     stack.proto_assign(
                         keys, stage=stage_name, step=global_step, source=micro_sources
                     )
                 stack.set_labels(torch.from_numpy(labels[lo:hi]))
-                loss = _forward_loss(
-                    forward_model, inputs[lo:hi], targets[lo:hi], device, use_amp
-                )
+                if is_proto:
+                    loss = _forward_loss(
+                        forward_model, inputs[lo:hi], targets[lo:hi], device,
+                        use_amp, x_tensor=ids,
+                    )
+                else:
+                    # Keep the historical five-argument call for wrappers and
+                    # monkeypatches that implement the original signature.
+                    loss = _forward_loss(
+                        forward_model, inputs[lo:hi], targets[lo:hi], device,
+                        use_amp,
+                    )
                 loss_val = float(loss.detach().item())
                 if not math.isfinite(loss_val):
                     finite = False
