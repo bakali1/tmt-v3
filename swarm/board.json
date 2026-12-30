@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "updated_utc": "2026-12-30T00:12:12Z",
+  "updated_utc": "2026-12-30T00:30:54Z",
   "origin_main_base": "90d1e1b94ebf6a07e5315f8ff8107ce0a02f00d2",
   "notes": "Tracked as board.json + board.ndjson (never *.jsonl) because tools/check_secrets.sh flags *.jsonl as corpus-format extension.",
   "tasks": [
@@ -557,6 +557,38 @@
       "ts": "2026-12-30T00:12:12Z",
       "note": "Closed all 5 V1-PR63-R2 findings @ 94d9d620c08d11b71f8dc559419ffebf96886d63; Nemotron PASS (80/80 contract, 120p/1s); check_secrets OK; zero conflicts vs main",
       "pr": "63"
+    },
+    {
+      "id": "S3-09",
+      "status": "in_progress",
+      "ts": "2026-12-30T00:29:07Z",
+      "owner": "s3-09b-finish-luna",
+      "note": "Approved rima fallback: gpt-6-luna verifying ce_ruler 15/15 -> 60/60 + full PR #67 pytest + report update"
+    },
+    {
+      "id": "S4-14",
+      "domain": "S4",
+      "priority": "P1",
+      "host": "rima",
+      "status": "done",
+      "owner": "s4-suborch",
+      "title": "5-seed I-21+I-16 ablation (0.26%/0.5%) + 5-seed I-18 boundary curve (L=128..1024) on rima MX150 cuda:0",
+      "ts": "2026-12-30T00:30:54Z",
+      "note": "5-seed MX150 cuda:0 (214.67 MiB, 4027 MiB free): I-21+I-16 confirmed (-1.205+-0.302 rare CE, -1.196 worst E49, cos 0.99958-0.99984); I-18 min viable L>=384 (peak 0.654 @ 2.747x); verify_prereg_wave1.py ALL PASS; check_secrets OK; 0 blobs"
+    },
+    {
+      "id": "V1-PR63-R3",
+      "status": "done",
+      "ts": "2026-12-30T00:18:01Z",
+      "owner": "D1-V1",
+      "note": "PR #63 @ 94d9d620 CERTIFIED (11/11 PASS; 10**8 rejected in 21.35us; 120 passed, 1 skipped; 8/8 merge-tree CLEAN)"
+    },
+    {
+      "id": "V1-S3-08",
+      "status": "done",
+      "ts": "2026-12-30T00:23:52Z",
+      "owner": "D1-V1",
+      "note": "4 CONFIRMED_REAL (#5 P1, #2-#4 P2), 1 PARTIAL (#1 P3), 1 INTENTIONAL (#6 P3 ADR-0010)"
     }
   ]
 }
