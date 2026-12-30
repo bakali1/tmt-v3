@@ -460,34 +460,23 @@ class Phase3Config:
                 "--resume-from (local path) and --resume-from-hub are mutually "
                 "exclusive: pick one source"
             )
-        if not (
-            math.isfinite(float(self.max_wall_hours))
-            and float(self.max_wall_hours) > 0
+        for field_name, val, strict_pos in (
+            ("max_wall_hours", self.max_wall_hours, True),
+            ("abort_below_cu", self.abort_below_cu, False),
+            ("cu_per_hour", self.cu_per_hour, True),
+            ("elapsed_hours_before", self.elapsed_hours_before, False),
         ):
-            raise Phase3Error(
-                f"max_wall_hours must be finite and > 0, got {self.max_wall_hours!r}"
-            )
-        if not (
-            math.isfinite(float(self.abort_below_cu))
-            and float(self.abort_below_cu) >= 0
-        ):
-            raise Phase3Error(
-                f"abort_below_cu must be finite and >= 0, got {self.abort_below_cu!r}"
-            )
-        if not (
-            math.isfinite(float(self.cu_per_hour)) and float(self.cu_per_hour) > 0
-        ):
-            raise Phase3Error(
-                f"cu_per_hour must be finite and > 0, got {self.cu_per_hour!r}"
-            )
-        if not (
-            math.isfinite(float(self.elapsed_hours_before))
-            and float(self.elapsed_hours_before) >= 0
-        ):
-            raise Phase3Error(
-                f"elapsed_hours_before must be finite and >= 0, "
-                f"got {self.elapsed_hours_before!r}"
-            )
+            if isinstance(val, bool):
+                raise Phase3Error(
+                    f"{field_name} must be a finite number, not bool ({val!r})"
+                )
+            fval = float(val)
+            ok = math.isfinite(fval) and (fval > 0 if strict_pos else fval >= 0)
+            if not ok:
+                op = "> 0" if strict_pos else ">= 0"
+                raise Phase3Error(
+                    f"{field_name} must be finite and {op}, got {val!r}"
+                )
 
 
 # ---------------------------------------------------------------------------

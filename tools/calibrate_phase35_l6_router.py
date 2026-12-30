@@ -226,6 +226,12 @@ def build_centroids_from_features(
     slot_descriptions: list[str] = []
     expert_topic_counts: dict[str, list[int]] | None = None
 
+    if mode in ("topic_4", "topic_fw_coding_stories_math", "topic_fw_stories_code_chess"):
+        if int(k_pre) != 4:
+            raise ValueError(
+                f"topic mode {mode!r} requires k_pre == 4, got k_pre={int(k_pre)}"
+            )
+
     if mode == "unseeded" or int(k_pre) == 0:
         centroids = np.zeros((0, d_model), dtype=np.float32)
         valid_mask = np.zeros(0, dtype=bool)
@@ -247,12 +253,6 @@ def build_centroids_from_features(
             "centroid_pairwise_cos": pair_cos,
             "n_windows_total": int(all_rows.shape[0]),
         }
-
-    if mode in ("topic_4", "topic_fw_coding_stories_math", "topic_fw_stories_code_chess"):
-        if int(k_pre) != 4:
-            raise ValueError(
-                f"topic mode {mode!r} requires k_pre == 4, got k_pre={int(k_pre)}"
-            )
 
     if mode == "routing_aligned":
         if pkg_path is None:

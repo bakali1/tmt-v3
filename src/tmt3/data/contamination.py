@@ -98,24 +98,18 @@ class Report:
     flagged: bool = False
 
 
-# Boundary marker inserted between files read from a directory.  It is longer
-# than both scan windows so no n-gram or line window can span two files.
-_FILE_BOUNDARY = b"\x00TMT3:FILE-BOUNDARY:\xff" * 4
+def _read_file_chunks(path: str | Path) -> list[bytes]:
+    """Read a file, or every file under a directory (sorted) as separate blobs."""
+    p = Path(path)
+    if p.is_dir():
+        return [f.read_bytes() for f in sorted(p.rglob("*")) if f.is_file()]
+    return [p.read_bytes()]
 
 
 def _read_bytes(path: str | Path) -> bytes:
-    """Read a file, or every file under a directory (sorted for determinism).
-
-    Directory files are separated by a fixed marker longer than the largest
-    scan window (``max(NGRAM_SIZE, MIN_LINE_BYTES)``) so windows never
-    fabricate matches across file boundaries.
-    """
-    p = Path(path)
-    if p.is_dir():
-        return _FILE_BOUNDARY.join(
-            f.read_bytes() for f in sorted(p.rglob("*")) if f.is_file()
-        )
-    return p.read_bytes()
+    """Read a file, or every file under a directory (sorted for determinism)."""
+    chunks = _read_file_chunks(path)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
 # --------------------------------------------------------------------------- #
@@ -585,17 +579,109 @@ def _exact_metrics(corpus: bytes, probe: bytes) -> tuple[int, int, float]:
 # --------------------------------------------------------------------------- #
 
 
-def _probe_stats(corpus: bytes, probe_path: str) -> dict[str, Any]:
-    probe = _read_bytes(probe_path)
-    long_lines, exact_hits, exact_ratio = _exact_metrics(corpus, probe)
-    probe_ngrams, ngram_hits, ngram_overlap = _ngram_metrics(corpus, probe)
+def _exact_metrics_chunks(
+    corpus_chunks: list[bytes], probe_chunks: list[bytes]
+) -> tuple[int, int, float]:
+    """Line-level exact match across per-file byte chunks without merging files."""
+    if len(corpus_chunks) == 1 and len(probe_chunks) == 1:
+        return _exact_metrics(corpus_chunks[0], probe_chunks[0])
+    long_lines = [
+        line
+        for chunk in probe_chunks
+        for line in chunk.splitlines()
+        if len(line) >= MIN_LINE_BYTES
+    ]
+    n_long = len(long_lines)
+    if n_long == 0:
+        return 0, 0, 0.0
+    matched = [False] * n_long
+    for c_chunk in corpus_chunks:
+        if len(c_chunk) < MIN_LINE_BYTES:
+            continue
+        remaining_indices = [i for i, flag in enumerate(matched) if not flag]
+        if not remaining_indices:
+            break
+        corpus_hashes = _unique_sorted_hashes(c_chunk, MIN_LINE_BYTES)
+        sub_lines = [long_lines[i] for i in remaining_indices]
+        prefixes = b"".join(line[:MIN_LINE_BYTES] for line in sub_lines)
+        line_hashes = _hash_blocks(prefixes, MIN_LINE_BYTES)
+        pos = np.searchsorted(corpus_hashes, line_hashes)
+        valid = pos < len(corpus_hashes)
+        pc = np.minimum(pos, len(corpus_hashes) - 1)
+        is_candidate = valid & (corpus_hashes[pc] == line_hashes)
+        for local_i in np.flatnonzero(is_candidate):
+            orig_i = remaining_indices[int(local_i)]
+            if long_lines[orig_i] in c_chunk:
+                matched[orig_i] = True
+    hits = sum(matched)
+    return n_long, hits, hits / n_long if n_long else 0.0
+
+
+def _ngram_metrics_chunks(
+    corpus_chunks: list[bytes],
+    probe_chunks: list[bytes],
+    n: int = NGRAM_SIZE,
+) -> tuple[int, int, float]:
+    """Exact distinct n-gram overlap across per-file chunks (no cross-file windows)."""
+    if len(corpus_chunks) == 1 and len(probe_chunks) == 1:
+        return _ngram_metrics(corpus_chunks[0], probe_chunks[0], n=n)
+    probe_windows: set[bytes] = set()
+    for chunk in probe_chunks:
+        length = len(chunk)
+        if length >= n:
+            for i in range(length - n + 1):
+                probe_windows.add(chunk[i : i + n])
+    total = len(probe_windows)
+    if total == 0:
+        return 0, 0, 0.0
+    # Filter corpus windows through the union of probe window hashes first.
+    probe_hash_list = [
+        _unique_sorted_hashes(chunk, n)
+        for chunk in probe_chunks
+        if len(chunk) >= n
+    ]
+    if not probe_hash_list:
+        return 0, 0, 0.0
+    probe_hashes = np.unique(
+        np.concatenate(probe_hash_list) if len(probe_hash_list) > 1 else probe_hash_list[0]
+    )
+    cand_filter = _HashFilter(probe_hashes)
+    hit_windows: set[bytes] = set()
+    for chunk in corpus_chunks:
+        m = len(chunk) - n + 1
+        if m <= 0:
+            continue
+        mv = memoryview(chunk)
+        for start, end in _chunk_ranges(m, _SCAN_CHUNK):
+            sub = mv[start : end + n - 1]
+            ch = _hash_windows(sub, n)
+            offs, _ = cand_filter.match_indices(ch)
+            for off in offs:
+                p = start + int(off)
+                w = chunk[p : p + n]
+                if w in probe_windows:
+                    hit_windows.add(w)
+        if len(hit_windows) == total:
+            break
+    hits = len(hit_windows)
+    return total, hits, hits / total if total else 0.0
+
+
+def _probe_stats(corpus_chunks: list[bytes] | bytes, probe_path: str) -> dict[str, Any]:
+    if isinstance(corpus_chunks, (bytes, bytearray, memoryview)):
+        c_chunks = [bytes(corpus_chunks)]
+    else:
+        c_chunks = corpus_chunks
+    p_chunks = _read_file_chunks(probe_path)
+    long_lines, exact_hits, exact_ratio = _exact_metrics_chunks(c_chunks, p_chunks)
+    probe_ngrams, ngram_hits, ngram_overlap = _ngram_metrics_chunks(c_chunks, p_chunks)
     flagged = (
         (long_lines > 0 and exact_ratio >= EXACT_THRESH)
         or ngram_overlap >= NGRAM_THRESH
     )
     return {
-        "corpus_bytes": len(corpus),
-        "probe_bytes": len(probe),
+        "corpus_bytes": sum(len(c) for c in c_chunks),
+        "probe_bytes": sum(len(c) for c in p_chunks),
         "long_lines": long_lines,
         "exact_hits": exact_hits,
         "exact_ratio": exact_ratio,
@@ -613,7 +699,7 @@ def _check_overlap(
     workers: int | None = None,
 ) -> Report:
     """Internal implementation with an explicit worker-count override."""
-    corpus = _read_bytes(corpus_path)
+    corpus_chunks = _read_file_chunks(corpus_path)
     paths = [str(p) for p in probe_paths]
     report = Report()
     if not paths:
@@ -622,12 +708,12 @@ def _check_overlap(
         workers = min(len(paths), os.cpu_count() or 1)
     worker_count = max(1, min(int(workers), len(paths)))
     if worker_count == 1:
-        results = [_probe_stats(corpus, p) for p in paths]
+        results = [_probe_stats(corpus_chunks, p) for p in paths]
     else:
         available = multiprocessing.get_all_start_methods()
         ctx = multiprocessing.get_context("fork") if "fork" in available else None
         with ProcessPoolExecutor(max_workers=worker_count, mp_context=ctx) as pool:
-            futures = [pool.submit(_probe_stats, corpus, p) for p in paths]
+            futures = [pool.submit(_probe_stats, corpus_chunks, p) for p in paths]
             results = [future.result() for future in futures]
     for path, stats in zip(paths, results):
         report.per_probe[path] = stats

@@ -908,10 +908,28 @@ def main(argv=None) -> int:
                 "sha256": base_sha,
             },
         }
-        partial_out.write_text(
-            json.dumps(partial_summary, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        import os
+        import tempfile
+
+        payload = json.dumps(partial_summary, indent=2, sort_keys=True) + "\n"
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(partial_out.parent),
+                prefix=f".{partial_out.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, partial_out)
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
         print(f"[calib] wrote partial summary {partial_out}", flush=True)
         return 0
     keys = {d: np.asarray(cache[d], dtype=np.float32) for d in cache}
