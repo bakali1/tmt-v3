@@ -92,6 +92,10 @@ DEFAULT_SLICE_MODE = SLICE_MODE_DISJOINT
 #: minimum anchor length for raw-byte partial-overlap detection when CESlice
 #: entries do not carry explicit (start, end) offsets
 OVERLAP_ANCHOR_BYTES = 128
+#: minimum interior-only common substring length for raw-byte partial-overlap
+#: detection; kept higher than the 128 B strict boundary anchor so short
+#: cross-document boilerplate (~205-213 B) does not false-positive
+INTERIOR_OVERLAP_BYTES = 512
 #: byte vocabulary
 VOCAB = 256
 #: longest context a checkpoint table can address (the order-8 gram)
@@ -634,7 +638,7 @@ def _maximal_common_span_length(
 
 
 def _has_interior_byte_overlap(
-    a: bytes, b: bytes, k: int = OVERLAP_ANCHOR_BYTES
+    a: bytes, b: bytes, k: int = INTERIOR_OVERLAP_BYTES
 ) -> bool:
     """Return True if ``a`` and ``b`` share a common substring of length >= ``k``.
 
@@ -664,11 +668,18 @@ def _has_interior_byte_overlap(
     return False
 
 
-def _has_partial_byte_overlap(a: bytes, b: bytes, anchor: int = OVERLAP_ANCHOR_BYTES) -> bool:
-    """Return True if ``a`` and ``b`` share ``anchor`` bytes.
+def _has_partial_byte_overlap(
+    a: bytes,
+    b: bytes,
+    anchor: int = OVERLAP_ANCHOR_BYTES,
+    *,
+    interior: int = INTERIOR_OVERLAP_BYTES,
+) -> bool:
+    """Return True if ``a`` and ``b`` share ``anchor`` boundary bytes or
+    ``interior`` interior-only bytes.
 
     Boundary anchors (head/tail windows of ``anchor`` bytes) are checked
-    first; interior-only common windows of length >= ``anchor`` are caught
+    first; interior-only common windows of length >= ``interior`` are caught
     by :func:`_has_interior_byte_overlap`.
     """
     k = min(int(anchor), len(a), len(b))
@@ -681,8 +692,9 @@ def _has_partial_byte_overlap(a: bytes, b: bytes, anchor: int = OVERLAP_ANCHOR_B
         or b[-k:] in a
     ):
         return True
-    if len(a) >= int(anchor) and len(b) >= int(anchor):
-        return _has_interior_byte_overlap(a, b, int(anchor))
+    interior_k = int(interior)
+    if interior_k > 0 and len(a) >= interior_k and len(b) >= interior_k:
+        return _has_interior_byte_overlap(a, b, interior_k)
     return False
 
 
