@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "updated_utc": "2026-12-30T00:30:15Z",
+  "updated_utc": "2026-12-30T04:23:48Z",
   "global_limits": {
     "max_depth2_total": 15,
     "max_helium_low": 6,
@@ -40,24 +40,8 @@
   "cuda_locks": {
     "rima_mx150": "/tmp/rima_mx150.lock"
   },
-  "active_workers": {
-    "s3-09b-finish-luna": {
-      "host": "rima",
-      "domain": "S3",
-      "model": "codex/gpt-6-luna",
-      "heavy": true,
-      "helium_low": false,
-      "luna": true,
-      "astra": false,
-      "files": [
-        "docs/fuzz_mutation_report_2026-12-29.md"
-      ],
-      "acquired_utc": "2026-12-30T00:29:07Z"
-    }
-  },
-  "file_locks": {
-    "docs/fuzz_mutation_report_2026-12-29.md": "s3-09b-finish-luna"
-  },
+  "active_workers": {},
+  "file_locks": {},
   "budgets": {
     "draft_prs_reserved": [
       {

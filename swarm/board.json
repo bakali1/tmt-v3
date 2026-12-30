@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "updated_utc": "2026-12-30T00:30:54Z",
+  "updated_utc": "2026-12-30T04:24:45Z",
   "origin_main_base": "90d1e1b94ebf6a07e5315f8ff8107ce0a02f00d2",
   "notes": "Tracked as board.json + board.ndjson (never *.jsonl) because tools/check_secrets.sh flags *.jsonl as corpus-format extension.",
   "tasks": [
@@ -560,10 +560,11 @@
     },
     {
       "id": "S3-09",
-      "status": "in_progress",
-      "ts": "2026-12-30T00:29:07Z",
-      "owner": "s3-09b-finish-luna",
-      "note": "Approved rima fallback: gpt-6-luna verifying ce_ruler 15/15 -> 60/60 + full PR #67 pytest + report update"
+      "status": "done",
+      "ts": "2026-12-30T04:19:14Z",
+      "owner": "s3-sub-orch",
+      "note": "PR #67 @ 87f7e86410d0546bf9283cb922f33943d3ac3bb6 ready for V1-PR67-R2: all 4 blocking + 3 NB fixes applied, 24/24 pytest rima PASS, R1 55 killed / 0 survived / 5 timeout / 0 invalid, SRC_DIFF=0, check_secrets OK, PR67_VS_MAIN=CLEAN. Safety fixes also ported to refill @ bd3fddd.",
+      "pr": "https://github.com/bakali1/tmt-v3/pull/67"
     },
     {
       "id": "S4-14",
@@ -589,6 +590,13 @@
       "ts": "2026-12-30T00:23:52Z",
       "owner": "D1-V1",
       "note": "4 CONFIRMED_REAL (#5 P1, #2-#4 P2), 1 PARTIAL (#1 P3), 1 INTENTIONAL (#6 P3 ADR-0010)"
+    },
+    {
+      "id": "S6-05",
+      "status": "done",
+      "ts": "2026-12-30T04:24:45Z",
+      "owner": "s6-hygiene",
+      "note": "Pushed docs/swarm_branch_hygiene_audit_2026-12-30.md (16/16 check_secrets exit 0, 0 forbidden exts, #61 vs #66 conflict flagged, DeepSeek + Nemotron VERIFIED)"
     }
   ]
 }
