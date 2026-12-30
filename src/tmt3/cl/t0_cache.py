@@ -313,9 +313,17 @@ def _ngram_entries_match_point(
             return False
         by_slice[ident] = nll
 
+    # Fail-closed corruption/stale-cache guard only: deliberate local-file
+    # tampering with a recomputed digest is out of scope for this single-user
+    # local cache.
     if (
-        expected_per_slice_nll_sha256 is not None
-        and _per_slice_nll_hash(
+        not isinstance(expected_per_slice_nll_sha256, str)
+        or len(expected_per_slice_nll_sha256) != 64
+        or not all(c in "0123456789abcdef" for c in expected_per_slice_nll_sha256)
+    ):
+        return False
+    if (
+        _per_slice_nll_hash(
             [
                 {
                     "slice_sha256": s_sha,

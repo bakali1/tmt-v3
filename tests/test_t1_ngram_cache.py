@@ -1302,3 +1302,128 @@ def test_t0_cache_rejects_swapped_per_slice_nlls_within_same_domain(tmp_path, mo
 
     ce_ruler._clear_ngram_cache()
     _clear_train_table_cache()
+
+
+def _make_per_slice_digest_fixture():
+    from types import SimpleNamespace
+
+    rng = np.random.default_rng(9921)
+    ngram_train = rng.integers(0, 256, size=4096, dtype=np.uint8).tobytes()
+    slices = [
+        CESlice(domain="d", data=rng.integers(0, 256, size=20_001, dtype=np.uint8).tobytes())
+        for _ in range(3)
+    ]
+    model = _FixedModel()
+    res = evaluate_ce(model, slices, ngram_train=ngram_train)
+    names = (
+        "T1_eval",
+        "T2_eval",
+        "T3_eval",
+        "fw_retain_eval",
+        "probes_eval",
+        "probes_eval_shift",
+        "synth_fact_eval",
+    )
+    point = {k: {"status": "MEASURED", "val": 1.0} for k in names}
+    point["fw_retain_eval"] = {
+        "status": "MEASURED",
+        "ngram_baseline_bpb": {"d": res.ngram_baseline["d"] / math.log(2.0)},
+    }
+    stack = SimpleNamespace(
+        d_model=4,
+        _key_cache={},
+        key_cache_stats=lambda: {"hits": 0, "misses": 0},
+        router=SimpleNamespace(is_proto=False),
+        set_label_policy=lambda _: None,
+    )
+    snap = t0_cache._snapshot(point, stack, ngram=ngram_train, code_hash_value="code-sha")
+    return ngram_train, stack, snap
+
+
+def test_per_slice_nll_sha256_missing_key_fails_closed():
+    import copy
+
+    torch = pytest.importorskip("torch")
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+    ngram_train, stack, snap = _make_per_slice_digest_fixture()
+    missing = copy.deepcopy(snap)
+    missing["ngram_cache"].pop("per_slice_nll_sha256")
+    ce_ruler._clear_ngram_cache()
+    t0_cache._restore(
+        missing, stack, object(), torch, torch.device("cpu"),
+        ngram=ngram_train, code_hash_value="code-sha",
+    )
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 0
+
+
+def test_per_slice_nll_sha256_null_value_fails_closed():
+    import copy
+
+    torch = pytest.importorskip("torch")
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+    ngram_train, stack, snap = _make_per_slice_digest_fixture()
+    null_snap = copy.deepcopy(snap)
+    null_snap["ngram_cache"]["per_slice_nll_sha256"] = None
+    ce_ruler._clear_ngram_cache()
+    t0_cache._restore(
+        null_snap, stack, object(), torch, torch.device("cpu"),
+        ngram=ngram_train, code_hash_value="code-sha",
+    )
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 0
+
+
+@pytest.mark.parametrize("bad_digest", ["", "abc", "0" * 63, "0" * 65, "z" * 64, "A" * 64, 123, ["a"] * 64])
+def test_per_slice_nll_sha256_malformed_fails_closed(bad_digest):
+    import copy
+
+    torch = pytest.importorskip("torch")
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+    ngram_train, stack, snap = _make_per_slice_digest_fixture()
+    bad_snap = copy.deepcopy(snap)
+    bad_snap["ngram_cache"]["per_slice_nll_sha256"] = bad_digest
+    ce_ruler._clear_ngram_cache()
+    t0_cache._restore(
+        bad_snap, stack, object(), torch, torch.device("cpu"),
+        ngram=ngram_train, code_hash_value="code-sha",
+    )
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 0
+
+
+def test_per_slice_nll_sha256_wrong_digest_fails_closed():
+    import copy
+
+    torch = pytest.importorskip("torch")
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+    ngram_train, stack, snap = _make_per_slice_digest_fixture()
+    wrong_snap = copy.deepcopy(snap)
+    orig = wrong_snap["ngram_cache"]["per_slice_nll_sha256"]
+    wrong_snap["ngram_cache"]["per_slice_nll_sha256"] = ("0" if orig[0] != "0" else "1") + orig[1:]
+    ce_ruler._clear_ngram_cache()
+    t0_cache._restore(
+        wrong_snap, stack, object(), torch, torch.device("cpu"),
+        ngram=ngram_train, code_hash_value="code-sha",
+    )
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 0
+
+
+def test_per_slice_nll_sha256_swapped_slices_same_domain_fails_closed():
+    import copy
+
+    torch = pytest.importorskip("torch")
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+    ngram_train, stack, snap = _make_per_slice_digest_fixture()
+    swapped = copy.deepcopy(snap)
+    entries = swapped["ngram_cache"]["entries"]
+    assert entries[0]["nll"] != entries[1]["nll"]
+    entries[0]["nll"], entries[1]["nll"] = entries[1]["nll"], entries[0]["nll"]
+    ce_ruler._clear_ngram_cache()
+    t0_cache._restore(
+        swapped, stack, object(), torch, torch.device("cpu"),
+        ngram=ngram_train, code_hash_value="code-sha",
+    )
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 0
