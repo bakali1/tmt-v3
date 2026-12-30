@@ -65,6 +65,7 @@ import run_phase4b_moe as phase4b  # noqa: E402
 from tmt3 import checkpoint_hub as hub  # noqa: E402
 from tmt3.cl import data as cl_data  # noqa: E402
 from tmt3.cl import eval as cl_eval  # noqa: E402
+from tmt3.cl.eval_dedup import StageCECacheAdapter, StageEvalCache  # noqa: E402
 from tmt3.cl import train as cl_train  # noqa: E402
 from tmt3.cl import upload as cl_upload  # noqa: E402
 from tmt3.config import hash_payload  # noqa: E402
@@ -1708,6 +1709,7 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
         return value
 
     adapter = _take(("adapter",))
+    stage_eval_cache = _take(("stage_eval_cache",))
     stack = _take(("stack",))
     model = _take(("model",))
     positional = list(args)
@@ -1806,6 +1808,8 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
         raise ValueError(
             "_evaluate_unpinned_per_query requires adapter, stack and model"
         )
+    if stage_eval_cache is not None and not isinstance(adapter, StageCECacheAdapter):
+        adapter = StageCECacheAdapter(adapter, stage_eval_cache, stack, model)
     if device_arg is not None:
         device = (
             device_arg
@@ -2017,9 +2021,19 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
                     stack.router._proto_idx = torch.tensor(
                         [[int(slot)]], dtype=torch.long, device=device
                     )
-                    nll = float(
-                        ce_ruler._slice_ce(adapter, domain, slice_data)
+                    nll = (
+                        stage_eval_cache.get_slice_ce(
+                            stack, model, adapter, slice_data
+                        )
+                        if stage_eval_cache is not None
+                        else None
                     )
+                    if nll is None:
+                        nll = float(ce_ruler._slice_ce(adapter, domain, slice_data))
+                        if stage_eval_cache is not None:
+                            stage_eval_cache.store_slice_ce(
+                                stack, model, adapter, slice_data, nll
+                            )
                     if not math.isfinite(nll):
                         raise ValueError("non-finite unpinned slice CE")
                     n_scored = max(0, len(slice_data) - 1)
@@ -2183,6 +2197,7 @@ def _record_unpinned_eval_point(
     n_slices: int = cl_eval.DEFAULT_N_SLICES,
     ruler_version: int = 2,
     all_train_bytes: bytes | None = None,
+    stage_eval_cache=None,
 ) -> dict[str, Any]:
     """Evaluate all 7 eval sets with per-slice/query unpinned routing."""
     expected_task_slots = dict(expected_task_slots or {})
@@ -2204,6 +2219,7 @@ def _record_unpinned_eval_point(
                 n_slices=n_slices,
                 ruler_version=ruler_version,
                 train_data=all_train_bytes,
+                stage_eval_cache=stage_eval_cache,
                 **kwargs,
             )
         except Exception as exc:  # noqa: BLE001
@@ -3462,10 +3478,12 @@ def run_cl_eval(args) -> dict[str, Any]:
     from tmt3.cl import t0_cache
 
     def evaluate_t0():
+        stage_eval_cache = StageEvalCache()
         point = phase4b.evaluate_stage_moe(
             p4b_cfg, corpus, model, stack, device,
             all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
             n_slices=ce_slices, ruler_version=ruler_version,
+            stage_eval_cache=stage_eval_cache,
         )
         if is_proto:
             point["eval_routing"] = _record_proto_eval_routing(
@@ -3487,6 +3505,7 @@ def run_cl_eval(args) -> dict[str, Any]:
                 n_slices=ce_slices,
                 all_train_bytes=all_train_bytes,
                 ruler_version=ruler_version,
+                stage_eval_cache=stage_eval_cache,
             )
         return point
 
@@ -3862,10 +3881,12 @@ def run_cl_eval(args) -> dict[str, Any]:
             stage_report["locked_slot_skipped_totals"] = stage_locked_skipped["totals"]
         stages_done[stage_name] = stage_report
         t_eval = time.perf_counter()
+        stage_eval_cache = StageEvalCache()
         eval_points[stage_label] = phase4b.evaluate_stage_moe(
             p4b_cfg, corpus, model, stack, device,
             all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
             n_slices=ce_slices, ruler_version=ruler_version,
+            stage_eval_cache=stage_eval_cache,
         )
         if is_proto:
             eval_points[stage_label]["eval_routing"] = _record_proto_eval_routing(
@@ -3889,6 +3910,7 @@ def run_cl_eval(args) -> dict[str, Any]:
                 n_slices=ce_slices,
                 all_train_bytes=all_train_bytes,
                 ruler_version=ruler_version,
+                stage_eval_cache=stage_eval_cache,
             )
         evaluation_stage_seconds[stage_label] = time.perf_counter() - t_eval
         stage_report["eval_elapsed_s"] = evaluation_stage_seconds[stage_label]

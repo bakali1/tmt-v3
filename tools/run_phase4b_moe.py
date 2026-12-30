@@ -1430,6 +1430,7 @@ def evaluate_stage_moe(
     ngram_sample: bytes | None = None,
     n_slices: int = cl_eval.DEFAULT_N_SLICES,
     ruler_version: int = 2,
+    stage_eval_cache=None,
 ) -> dict[str, Any]:
     """Full primary (+ optional generation) eval at one stage.
 
@@ -1446,6 +1447,9 @@ def evaluate_stage_moe(
     amp = bool(cfg.precision == "fp16-amp" and device.type == "cuda")
     eval_block = max(int(cfg.seq_len), 256)
     adapter = cl_eval.ArmLogprobs(model, block=eval_block, device=device, amp=amp)
+    if stage_eval_cache is not None:
+        from tmt3.cl.eval_dedup import StageCECacheAdapter
+        adapter = StageCECacheAdapter(adapter, stage_eval_cache, stack, model)
     oracle = cfg.arm_norm in ("B0", "B0_R64", "B0_ASYM")
     point: dict[str, Any] = {}
     eval_proto_timing: dict[str, float] = {
@@ -1582,6 +1586,17 @@ def evaluate_stage_moe(
             diagnostic["files"] = sorted(probe_blobs[set_name])
             diagnostic["routed_expert"] = fw_retain_routed
             diagnostic["routing_policy"] = "fw_retain_slot_diagnostic"
+            if (
+                bool(getattr(stack.router, "is_proto", False))
+                and int(stack.config.top_k) == 1
+                and fw_retain_routed == point[set_name].get("routed_expert")
+                and point[set_name].get("status") == "MEASURED"
+            ):
+                diagnostic = copy.deepcopy(point[set_name])
+                diagnostic["routed_expert"] = fw_retain_routed
+                diagnostic["routing_policy"] = "fw_retain_slot_diagnostic"
+                if stage_eval_cache is not None:
+                    stage_eval_cache.fw_probe_reuses += 1
             point[f"{set_name}_fw_slot"] = diagnostic
 
     # Route synth_fact_eval through its own proto slot *before* scoring (the

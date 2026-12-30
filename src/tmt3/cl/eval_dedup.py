@@ -1,0 +1,114 @@
+"""Stage-local scalar CE cache for repeated read-only proto evaluation."""
+
+from __future__ import annotations
+
+import hashlib
+from typing import Any
+
+import numpy as np
+
+
+class StageEvalCache:
+    """Scalar CE values shared only by callers for one eval checkpoint."""
+
+    def __init__(self) -> None:
+        self._slice_ce: dict[tuple[Any, ...], float] = {}
+        self._span_ce: dict[tuple[Any, ...], float] = {}
+        self.slice_hits = 0
+        self.slice_misses = 0
+        self.span_hits = 0
+        self.span_misses = 0
+        self.fw_probe_reuses = 0
+
+    @staticmethod
+    def _digest(data: bytes) -> str:
+        return hashlib.sha256(bytes(data)).hexdigest()
+
+    @staticmethod
+    def _active(stack, model, adapter) -> int | None:
+        router = getattr(stack, "router", None)
+        if (not bool(getattr(router, "is_proto", False))
+                or int(stack.config.top_k) != 1 or bool(model.training)
+                or getattr(adapter, "retrieval", None) is not None):
+            return None
+        idx = getattr(router, "_proto_idx", None)
+        if idx is None or getattr(idx, "numel", lambda: 0)() != 1:
+            return None
+        return int(idx.reshape(-1)[0].item())
+
+    def _slice_key(self, slot: int, data: bytes, block: int, amp: bool):
+        data = bytes(data)
+        return ("slice_ce", int(slot), self._digest(data), len(data), int(block), bool(amp))
+
+    def get_slice_ce(self, stack, model, adapter, data: bytes) -> float | None:
+        slot = self._active(stack, model, adapter)
+        if slot is None or len(data) < 2:
+            return None
+        key = self._slice_key(slot, data, adapter.block, adapter.amp)
+        if key in self._slice_ce:
+            self.slice_hits += 1
+            return self._slice_ce[key]
+        self.slice_misses += 1
+        return None
+
+    def store_slice_ce(self, stack, model, adapter, data: bytes, nll: float) -> None:
+        slot = self._active(stack, model, adapter)
+        if slot is not None and len(data) >= 2:
+            self._slice_ce[self._slice_key(slot, data, adapter.block, adapter.amp)] = float(nll)
+
+    def get_span_ce(self, stack, model, adapter, prefix: bytes, span: bytes) -> float | None:
+        slot = self._active(stack, model, adapter)
+        if slot is None:
+            return None
+        prefix, span = bytes(prefix), bytes(span)
+        key = ("span_ce", slot, self._digest(prefix), len(prefix), self._digest(span), len(span),
+               int(adapter.block), bool(adapter.amp))
+        if key in self._span_ce:
+            self.span_hits += 1
+            return self._span_ce[key]
+        self.span_misses += 1
+        return None
+
+    def store_span_ce(self, stack, model, adapter, prefix: bytes, span: bytes, nll: float) -> None:
+        slot = self._active(stack, model, adapter)
+        if slot is not None:
+            prefix, span = bytes(prefix), bytes(span)
+            key = ("span_ce", slot, self._digest(prefix), len(prefix), self._digest(span), len(span),
+                   int(adapter.block), bool(adapter.amp))
+            self._span_ce[key] = float(nll)
+
+
+class StageCECacheAdapter:
+    """ArmLogprobs-compatible wrapper that records only scalar CE results."""
+
+    def __init__(self, base, cache: StageEvalCache, stack, model) -> None:
+        self.base = base
+        self.cache = cache
+        self.stack = stack
+        self.model = model
+
+    def __getattr__(self, name: str):
+        return getattr(self.base, name)
+
+    def logprobs(self, data: bytes, *, prefix=None, retrieval=None):
+        if prefix is None and retrieval is None:
+            lp = self.base.logprobs(data)
+        else:
+            lp = self.base.logprobs(data, prefix=prefix, retrieval=retrieval)
+        raw = bytes(data)
+        if (prefix is None and retrieval is None and len(raw) >= 2
+                and StageEvalCache._active(self.stack, self.model, self.base) is not None):
+            targets = np.frombuffer(raw, dtype=np.uint8)[1:]
+            vals = lp[np.arange(1, len(raw)), targets]
+            if np.isfinite(vals).all():
+                nll = float(-vals.mean())
+                self.cache.store_slice_ce(self.stack, self.model, self.base, raw, nll)
+        return lp
+
+    def score_span_ce(self, prefix: bytes, span: bytes, *args, **kwargs) -> float:
+        hit = self.cache.get_span_ce(self.stack, self.model, self.base, prefix, span)
+        if hit is not None:
+            return hit
+        nll = float(self.base.score_span_ce(prefix, span, *args, **kwargs))
+        self.cache.store_span_ce(self.stack, self.model, self.base, prefix, span, nll)
+        return nll
