@@ -164,3 +164,50 @@ Global remaining budget at verification time: **`8/20` issues** (`12/20` reserve
   - `W2-17`: Validate named 4-topic modes before the `k_pre == 0` shortcut while preserving explicit `mode="unseeded"`.
 - **Exact pytest output:** requested pair **`70 passed in 19.01s`**; combined (incl. `test_run_phase3.py` & `test_tracer.py`) **`145 passed, 13 skipped in 20.29s`** (skips need PyTorch).
 - **Cleanup:** `v1-pr79-astra` released; temporary archive removed cleanly.
+
+## Draft PR `#79` Round-2 Final Certification (`V1-PR79-R2` @ `fc8851b7`, `Closes #73`) — **`CERTIFIED`**
+
+**Scope:** PR `#79` (`origin/wip/fix-73-tools-eval-data` @ `fc8851b7ca1ace0ae199b5123103540224e2d604`, delta vs R1 `22ff8fef`: `5 files, +218/-74`).  
+**Verifier:** `codex/gpt-6.3-astra` (medium, `archlinux`).  
+**Merge-tree check (`git merge-tree --write-tree`):** **`CLEAN`** vs `origin/main` (`3ff68a86`), PR `#61` (`6b88d192`), and PR `#65` (`e69af8a1`).  
+**Tally:** **`7/7 FIX_VERIFIED`** (`CERTIFIED`).
+
+| ID | File:Line (`fc8851b7`) | Prior R1 | R2 Verdict | Evidence |
+|---|---|---|---|---|
+| `W2-13` | `src/tmt3/data/contamination.py:582-677` | Failed | **`FIX_VERIFIED`** | Disjoint overlap `0.0`, hits `0`, flagged `False`; exact 50B hit preserved; both boundary directions & positive controls passed. |
+| `W2-17` | `tools/calibrate_phase35_l6_router.py:229-235` | Failed | **`FIX_VERIFIED`** | All 9 invalid seeded combos raised `ValueError`; all 3 valid seeded modes & unseeded `0` succeeded. |
+| `W2-05` | `tools/calibrate_phase4b_router.py:914-932` | Failed | **`FIX_VERIFIED`** | Atomic sibling temp + `os.replace`; injected `fsync`/`replace` failures left zero temp files; hard-linked inode & contents preserved. |
+| `W2-07` | `tools/run_phase3.py:463-478` | Failed | **`FIX_VERIFIED`** | All 20 `bool` and non-finite direct config cases rejected. |
+| `W2-08` | `tools/run_phase3.py:2199-2209` | Passed | **`FIX_VERIFIED`** | Newline isolation, normal text, and JSON parsing preserved. |
+| `W2-10` | `src/tmt3/train/tracer.py:469-505` | Passed | **`FIX_VERIFIED`** | All 9 token-cap regression combos passed. |
+| `W2-18` | `tools/calibrate_phase35_l6_router.py:1011-1148` | Passed | **`FIX_VERIFIED`** | Fingerprint sensitivity to checkpoint & extraction params preserved. |
+
+- **Pytest** (`tests/test_fix_73_tools_eval_data.py tests/test_contamination.py tests/test_run_phase3.py tests/test_tracer.py` on extracted archive with detached Git metadata): **`171 passed, 0 failures, exit 0`**.
+- **Cleanup:** `v1-pr79-r2-astra` released; scratch dirs removed cleanly.
+
+## Draft PR `#80` Adversarial Verification (`V1-PR80` @ `5f86da7d`, `Closes #72`) — **`NEEDS_FIX`**
+
+**Scope:** PR `#80` (`origin/wip/fix-72-core-training-guards` @ `5f86da7d4f6388f99dfe06f68ee011eb5be265e0`, `4 files, +374/-20`) vs `origin/main` (`3ff68a86`).  
+**Verifier:** `codex/gpt-6.3-astra` (medium, `archlinux` PyTorch `2.16.0+cpu`; `rima` MX150 CUDA previously passed `19 passed in 11.39s`).  
+**Merge-tree check (`git merge-tree --write-tree`):** **`10/10 CLEAN`** vs `origin/main` (`3ff68a86`) and `#61–#67, #74, #79`.  
+**Tally:** **`2 FIX_VERIFIED`**, **`2 FIX_INCOMPLETE`** (`W2-11`, `W2-12`).
+
+| ID | File:Line (`5f86da7d`) | Verdict | Evidence |
+|---|---|---|---|
+| `W2-09` | `src/tmt3/core/window_attn.py:798-802` | **`FIX_VERIFIED`** | Direct and `decode.step` ring-cache rejection confirmed; non-ring cached decode matched full prefill within `3.17e-08`. |
+| `W2-16` | `src/tmt3/core/window_attn.py:250-255` | **`FIX_VERIFIED`** | All 10 CPU grad comparisons matched FP32 ref across eager, BF16, and FP16 (incl. backward inside autocast). |
+| `W2-11` | `src/tmt3/core/pretrained.py:402-419,454` | **`FIX_INCOMPLETE`** | Explicit positive ints & omission work; explicit `head_dim=None` (JSON `null`) silently falls back to `16` instead of rejecting. |
+| `W2-12` | `src/tmt3/train/pretrain.py:1157-1194,1222-1246` | **`FIX_INCOMPLETE`** | Reproduced partial optimizer mutation, missing parameter state acceptance, and acceptance of non-sequence iterables. |
+
+### Blocking Defects (`5f86da7d`)
+1. `pretrain.py:1194,1222-1246`: Invalid `data_order` (`[-1]`, `[3]`, `[False]`, `["1"]`) raises *after* all 3 optimizer entries are mutated.
+2. `pretrain.py:1191-1194`: String-valued `exp_avg_sq` raises `TypeError` *after* `step` & `exp_avg` are written.
+3. `pretrain.py:1168`: Checkpoint missing bias optimizer state is accepted for a 2-parameter AdamW model.
+4. `pretrain.py:1222`: `dict`, `set`, and iterators are accepted as `data_order` (require `Sequence`, excluding `str`/`bytes`).
+5. `pretrained.py:454`: Check key presence (`"head_dim" in raw`) before omitted-field fallback so JSON `null` is rejected.
+6. `tests/test_fix_72_core_training_guards.py:69`: CPU-only `_triton_tmt0` lacks `transpose_2d`, failing `test_w2_16_fused_linear_bias_backward_calls_autocast_off` — use `monkeypatch.setattr(..., raising=False)`.
+
+*(Non-blocking: `pretrain.py:1157` accepts `step` shaped `(1, 1)` despite scalar docs.)*
+
+- **Pytest** (`tests/test_fix_72_core_training_guards.py tests/test_window_attn.py tests/test_pretrained.py tests/test_pretrain.py`): **`3 failed, 108 passed, 4 skipped in 13.64s`** (only `test_w2_16_*` is PR-specific; the other 2 failures reproduce identically on `3ff68a86` baseline: missing `safetensors` and `test_grad_accum_one_*` fp32 tolerance).
+- **Cleanup:** `v1-pr80-astra` released; scratch dirs removed cleanly.
