@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "updated_utc": "2026-12-29T21:19:04Z",
+  "updated_utc": "2026-12-30T00:12:12Z",
   "origin_main_base": "90d1e1b94ebf6a07e5315f8ff8107ce0a02f00d2",
   "notes": "Tracked as board.json + board.ndjson (never *.jsonl) because tools/check_secrets.sh flags *.jsonl as corpus-format extension.",
   "tasks": [
@@ -494,6 +494,69 @@
       "title": "Automated Wave-1 pre-reg verifier (verify_prereg_wave1.py) + operator runbook + Nemotron cross-model review",
       "ts": "2026-12-29T20:55:05Z",
       "note": "verify_prereg_wave1.py ALL PASS (6 cmds, 48 flags, 0 invalid; 144 HTTP-200 papers; 16 JSONs finite; 18.00/205.61 CU, 187.61 headroom; 0 blobs) + wave1_execution_runbook_2026-12-29.md (check_secrets OK)"
+    },
+    {
+      "id": "S2-17",
+      "status": "done",
+      "ts": "2026-12-29T23:26:34Z",
+      "owner": "s2-sub-orch",
+      "note": "8-PR integration matrix refreshed (#64,#62,#63,#61,#65,#66,#67,#74) + S3-07 backoff_delay note logged; pushed 7fc60fc89fd06e1d633a8fce3f15289a57393ae3; check_secrets OK."
+    },
+    {
+      "id": "S4-13",
+      "domain": "S4",
+      "priority": "P1",
+      "host": "archlinux",
+      "status": "done",
+      "owner": "s4-suborch",
+      "title": "Targeted 2025/2026 HTTP-200 literature enrichment (15-25 new papers for I-21+I-16 & I-18) + Wave-1 grounding pass",
+      "ts": "2026-12-29T23:34:01Z",
+      "note": "144->168 HTTP-200 verified papers (+24: I-21+I-16 12, I-18 12; 2026:21, 2025:3) integrated into portfolio & runbook; verify_prereg_wave1.py ALL PASS; check_secrets OK; 0 blobs"
+    },
+    {
+      "id": "S3-08",
+      "status": "done",
+      "ts": "2026-12-30T00:10:14Z",
+      "owner": "s3-sub-orch",
+      "note": "Round-5 DONE @ 9e530e79: AST mutants 45/60->60/60 (100.00%, +25.00 pp); cumulative R1-R5 198/300->293/300 (97.67%, +31.67 pp); Nemotron review APPROVE; 0 src/ bytes; check_secrets OK; 0 *.jsonl."
+    },
+    {
+      "id": "V1-PR63-67",
+      "status": "done",
+      "ts": "2026-12-29T23:39:37Z",
+      "owner": "D1-V1",
+      "note": "PR #63 NEEDS_FIX (3 blocking: manifest round-trip/persistence, 0-D scalar AdamW, digest collision); PR #67 NEEDS_FIX (4 blocking: path escape/interrupt, workdir/output safety, exit-4 false kill, non-equiv survivor)"
+    },
+    {
+      "id": "S1-06",
+      "domain": "S1",
+      "priority": "P0",
+      "host": "archlinux",
+      "status": "done",
+      "owner": "s1-06-rima-torch",
+      "title": "Fix all V1-PR63-67 adversarial findings on Draft PR #63 (6cd2c8a2)",
+      "ts": "2026-12-29T23:58:29Z",
+      "note": "Fixed all V1-PR63-67 findings @ 2cc2b970; Nemotron PASS (76/76 adversarial); archlinux 111p/1s; rima torch 174 passed in 475.39s; check_secrets OK",
+      "pr": "63"
+    },
+    {
+      "id": "V1-PR63-R2",
+      "status": "done",
+      "ts": "2026-12-30T00:01:25Z",
+      "owner": "D1-V1",
+      "note": "PR #63 @ 2cc2b970 NEEDS_FIX (11/13 PASS; 2 blocking: count-only weights_sha256 coverage & set(range(n_experts)) MemoryError); 8/8 merge-tree CLEAN; 111 passed"
+    },
+    {
+      "id": "S1-07",
+      "domain": "S1",
+      "priority": "P0",
+      "host": "archlinux",
+      "status": "done",
+      "owner": "s1-07-pr63-r2-fix",
+      "title": "Close final 2 blocking + 3 non-blocking V1-PR63-R2 defects on Draft PR #63 (2cc2b970)",
+      "ts": "2026-12-30T00:12:12Z",
+      "note": "Closed all 5 V1-PR63-R2 findings @ 94d9d620c08d11b71f8dc559419ffebf96886d63; Nemotron PASS (80/80 contract, 120p/1s); check_secrets OK; zero conflicts vs main",
+      "pr": "63"
     }
   ]
 }
