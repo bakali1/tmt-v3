@@ -397,15 +397,55 @@ if torch is not None:  # pragma: no branch - the classes exist iff torch does
         rms_norm_eps: float = 1e-6
         rope_theta: float = 10000.0
         model_type: str = "llama"
+        head_dim: int | None = None
 
-        @property
-        def head_dim(self) -> int:
-            return self.hidden_size // self.num_attention_heads
+        def __post_init__(self) -> None:
+            explicit = self.head_dim
+            if explicit is not None and (
+                isinstance(explicit, bool)
+                or not isinstance(explicit, int)
+                or explicit <= 0
+            ):
+                raise ValueError(
+                    f"head_dim must be a positive integer, got {explicit!r}"
+                )
+            # Keep the explicit value so to_dict() omits head_dim when the
+            # source config did not specify one; expose the effective value.
+            object.__setattr__(self, "_explicit_head_dim", explicit)
+            if explicit is None:
+                object.__setattr__(
+                    self,
+                    "head_dim",
+                    self.hidden_size // self.num_attention_heads,
+                )
+
+        def to_dict(self) -> dict:
+            payload = {
+                "vocab_size": self.vocab_size,
+                "hidden_size": self.hidden_size,
+                "intermediate_size": self.intermediate_size,
+                "num_hidden_layers": self.num_hidden_layers,
+                "num_attention_heads": self.num_attention_heads,
+                "num_key_value_heads": self.num_key_value_heads,
+                "tie_word_embeddings": self.tie_word_embeddings,
+                "rms_norm_eps": self.rms_norm_eps,
+                "rope_theta": self.rope_theta,
+                "model_type": self.model_type,
+            }
+            if self._explicit_head_dim is not None:
+                payload["head_dim"] = self._explicit_head_dim
+            return payload
 
         @classmethod
         def from_dict(cls, raw: Mapping) -> "PretrainedConfig":
             hidden = int(raw["hidden_size"])
             heads = int(raw["num_attention_heads"])
+            if "head_dim" in raw:
+                head_dim = raw["head_dim"]
+                if head_dim is None:
+                    raise ValueError("head_dim must be a positive integer, got None")
+            else:
+                head_dim = None
             return cls(
                 vocab_size=int(raw["vocab_size"]),
                 hidden_size=hidden,
@@ -417,6 +457,7 @@ if torch is not None:  # pragma: no branch - the classes exist iff torch does
                 rms_norm_eps=float(raw.get("rms_norm_eps", 1e-6)),
                 rope_theta=float(raw.get("rope_theta", 10000.0)),
                 model_type=str(raw.get("model_type", "llama")),
+                head_dim=head_dim,
             )
 
     class _RMSNorm(nn.Module):
