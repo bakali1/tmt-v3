@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import platform
 import sys
 import tempfile
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import NamedTuple
@@ -111,7 +113,7 @@ def read(path, key, guard):
         entry = json.loads(payload)
         if entry["key"] == list(key) and entry["guard"] == guard:
             return entry["snapshot"]
-    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
         pass
     return None
 
@@ -139,6 +141,102 @@ def _complete(point):
                for group in groups)
 
 
+def _safe_finite_float(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        fval = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(fval):
+        return None
+    return fval
+
+
+def _recorded_ngram_bpb_by_domain(point):
+    recorded: dict[str, list[float]] = {}
+    if not isinstance(point, Mapping):
+        return recorded
+    for key_name, val in point.items():
+        if not isinstance(val, Mapping):
+            continue
+        nb = val.get("ngram_baseline_bpb")
+        if isinstance(nb, Mapping):
+            for dom, bpb in nb.items():
+                fval = _safe_finite_float(bpb)
+                if fval is not None:
+                    recorded.setdefault(str(dom), []).append(fval)
+        elif key_name.endswith("_eval"):
+            fval = _safe_finite_float(nb)
+            if fval is not None:
+                recorded.setdefault(key_name[:-5], []).append(fval)
+    return recorded
+
+
+def _ngram_entries_match_point(entries, domain_slices, point, *, expected_sha, expected_len):
+    recorded = _recorded_ngram_bpb_by_domain(point)
+    if not recorded:
+        return True
+    if not isinstance(domain_slices, Mapping) or not domain_slices:
+        return False
+
+    by_slice: dict[tuple[str, int], float] = {}
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            return False
+        s_sha = entry.get("slice_sha256")
+        s_len = entry.get("slice_len")
+        t_sha = entry.get("train_sha256")
+        t_len = entry.get("train_len")
+        order = entry.get("order")
+        r_val = _safe_finite_float(entry.get("r"))
+        nll = _safe_finite_float(entry.get("nll"))
+        if (
+            not isinstance(s_sha, str)
+            or type(s_len) is not int
+            or s_len < 2
+            or t_sha != expected_sha
+            or type(t_len) is not int
+            or t_len != expected_len
+            or type(order) is not int
+            or order != MAX_ORDER
+            or r_val is None
+            or not (0.0 < r_val < 1.0)
+            or r_val != float(R)
+            or nll is None
+            or not (0.0 <= nll <= 700.0)
+        ):
+            return False
+        by_slice[(s_sha, s_len)] = nll
+
+    log2 = math.log(2.0)
+    covered: set[tuple[str, int]] = set()
+    for dom, refs in domain_slices.items():
+        targets = recorded.get(str(dom))
+        if not targets or not isinstance(refs, list) or not refs:
+            return False
+        nlls = []
+        for ref in refs:
+            if (
+                not isinstance(ref, list)
+                or len(ref) != 2
+                or not isinstance(ref[0], str)
+                or type(ref[1]) is not int
+            ):
+                return False
+            ident = (ref[0], ref[1])
+            nll = by_slice.get(ident)
+            if nll is None:
+                return False
+            covered.add(ident)
+            nlls.append(nll)
+        mean_bpb = (sum(nlls) / len(nlls)) / log2
+        if not any(abs(mean_bpb - target) <= 1e-9 for target in targets):
+            return False
+
+    return covered == set(by_slice.keys())
+
+
 def _snapshot(point, stack, *, ngram=None, code_hash_value=None):
     # A later training batch can share a routing window with T0. Preserve
     # the original batched key values exactly, without pickle or raw inputs.
@@ -154,6 +252,7 @@ def _snapshot(point, stack, *, ngram=None, code_hash_value=None):
             "r": float(R),
             "code_hash": code_hash_value,
             "entries": ce_ruler.export_ngram_cache(ngram_bytes),
+            "domain_slices": ce_ruler.export_ngram_domains(ngram_bytes),
         }
     return snap
 
@@ -177,25 +276,33 @@ def _restore(snapshot, stack, model, torch, device, *, ngram=None, code_hash_val
         expected_len = len(ngram_bytes)
         ngram_len = ngram_cache.get("ngram_len")
         order = ngram_cache.get("order")
-        r_val = ngram_cache.get("r")
+        r_val = _safe_finite_float(ngram_cache.get("r"))
         entries = ngram_cache.get("entries")
-        if (
+        domain_slices = ngram_cache.get("domain_slices")
+        contract_ok = (
             ngram_cache.get("ngram_sha256") == expected_sha
             and type(ngram_len) is int
             and ngram_len == expected_len
             and type(order) is int
             and order == MAX_ORDER
-            and isinstance(r_val, (int, float))
-            and not isinstance(r_val, bool)
-            and float(r_val) == float(R)
+            and r_val is not None
+            and 0.0 < r_val < 1.0
+            and r_val == float(R)
             and ngram_cache.get("code_hash") == code_hash_value
             and isinstance(entries, list)
+        )
+        if contract_ok and _ngram_entries_match_point(
+            entries,
+            domain_slices,
+            point,
+            expected_sha=expected_sha,
+            expected_len=expected_len,
         ):
             ce_ruler.import_ngram_cache(
                 entries,
                 train_bytes=ngram_bytes,
                 max_order=order,
-                r=float(r_val),
+                r=r_val,
             )
     if stack.router.is_proto:
         slot = point["fw_retain_eval"]["routed_expert"]
@@ -209,6 +316,9 @@ def _restore(snapshot, stack, model, torch, device, *, ngram=None, code_hash_val
 
 
 def evaluate(compute, *, root, anchor_hash, slice_mode, prefix_len, **inputs):
+    # Clear any snapshot-imported scalars (and promoted entries) before checking
+    # or recomputing so a previous contract can never bleed into a miss/recompute.
+    ce_ruler._clear_imported_ngram_cache()
     directory = os.environ.get("TMT_T0_CACHE_DIR")
     if not directory:
         return compute()
@@ -229,9 +339,11 @@ def evaluate(compute, *, root, anchor_hash, slice_mode, prefix_len, **inputs):
                 ngram=inputs.get("ngram"),
                 code_hash_value=key.code_hash,
             )
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, AttributeError, RuntimeError):
+        ce_ruler._clear_ngram_cache()
         return compute()
 
+    ce_ruler._clear_ngram_cache()
     point = compute()
     try:
         if _complete(point) and guard == fingerprint(**inputs):
@@ -246,6 +358,6 @@ def evaluate(compute, *, root, anchor_hash, slice_mode, prefix_len, **inputs):
                     code_hash_value=key.code_hash,
                 ),
             )
-    except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+    except (OSError, ValueError, TypeError, OverflowError, AttributeError, RuntimeError):
         pass  # Cache failure must never suppress a measured result.
     return point

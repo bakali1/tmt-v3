@@ -414,3 +414,346 @@ def test_t0_cache_warm_restore_gives_zero_order8_calls_in_after_t1(tmp_path, mon
     # Ensure existing fake cl dirs helper stays importable cleanly (no regression).
     assert callable(_make_fake_cl_dirs) and callable(_make_fake_upcycle_dir) and p35 is not None
     ce_ruler._clear_ngram_cache()
+
+
+def test_ce_v3_large_eval_survives_raw_byte_lru_eviction(monkeypatch):
+    """Blocker 1: CE v3 (32x1 and 16x6=96 slices, 1 MiB train) gives 0 warm calls."""
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+
+    rng = np.random.default_rng(77)
+    train_1m = rng.integers(0, 256, size=1_048_576, dtype=np.uint8).tobytes()
+    model = _FixedModel()
+
+    # Case A: CE v3 32 slices x 1 domain (exceeds 31-slice raw-byte cache budget).
+    slices_32 = [
+        CESlice("d0", rng.integers(0, 256, size=20_001, dtype=np.uint8).tobytes())
+        for _ in range(32)
+    ]
+    res_32_cold = evaluate_ce(
+        model, slices_32, ngram_train=train_1m, n_slices=32, ruler_version=3
+    )
+    assert len(ce_ruler._NGRAM_CACHE) < 32  # raw-byte cache genuinely evicted >= 1 slice
+    exported_32 = export_ngram_cache(train_1m)
+    assert len(exported_32) == 32
+
+    ce_ruler._clear_ngram_cache()
+    assert import_ngram_cache(exported_32, train_bytes=train_1m, max_order=MAX_ORDER, r=R) == 32
+
+    calls = 0
+
+    def fail_order8(data, *, train=None):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("order8_nll must not be called on warm CE v3 restore")
+
+    monkeypatch.setattr(ce_ruler, "order8_nll", fail_order8)
+    res_32_warm = evaluate_ce(
+        model, slices_32, ngram_train=train_1m, n_slices=32, ruler_version=3
+    )
+    assert calls == 0
+    assert abs(res_32_warm.ngram_baseline["d0"] - res_32_cold.ngram_baseline["d0"]) == 0.0
+
+    # Case B: CE v3 16 slices x 6 domains = 96 slices with 1 MiB train.
+    monkeypatch.undo()
+    ce_ruler._clear_ngram_cache()
+    slices_96 = [
+        CESlice(
+            f"d{dom}",
+            rng.integers(0, 256, size=20_001, dtype=np.uint8).tobytes(),
+        )
+        for dom in range(6)
+        for _ in range(16)
+    ]
+    res_96_cold = evaluate_ce(
+        model, slices_96, ngram_train=train_1m, n_slices=16, ruler_version=3
+    )
+    assert len(ce_ruler._NGRAM_CACHE) < 96
+    exported_96 = export_ngram_cache(train_1m)
+    assert len(exported_96) == 96
+
+    ce_ruler._clear_ngram_cache()
+    assert import_ngram_cache(exported_96, train_bytes=train_1m, max_order=MAX_ORDER, r=R) == 96
+
+    monkeypatch.setattr(ce_ruler, "order8_nll", fail_order8)
+    res_96_warm = evaluate_ce(
+        model, slices_96, ngram_train=train_1m, n_slices=16, ruler_version=3
+    )
+    assert calls == 0
+    for dom in range(6):
+        key = f"d{dom}"
+        assert abs(res_96_warm.ngram_baseline[key] - res_96_cold.ngram_baseline[key]) == 0.0
+
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+
+
+def test_huge_json_overflow_and_tampered_score_rejected(tmp_path):
+    """Blocker 2: 10**350 raises no OverflowError; tampered nll vs point rejected."""
+    from test_phase35_upcycle import torch
+
+    if torch is None:
+        pytest.skip("requires torch")
+
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+
+    rng = np.random.default_rng(88)
+    ngram_train = rng.integers(0, 256, size=2048, dtype=np.uint8).tobytes()
+    slices = [
+        CESlice("d", rng.integers(0, 256, size=20_001, dtype=np.uint8).tobytes())
+        for _ in range(3)
+    ]
+    model = _FixedModel()
+    res = evaluate_ce(model, slices, ngram_train=ngram_train)
+    exported = export_ngram_cache(ngram_train)
+    good = exported[0]
+    huge = 10**350
+
+    # import_ngram_cache must handle 10**350 without OverflowError and reject out-of-range r/nll.
+    assert import_ngram_cache(exported, train_bytes=ngram_train, max_order=MAX_ORDER, r=huge) == 0
+    assert import_ngram_cache(
+        [{**good, "nll": huge}], train_bytes=ngram_train, max_order=MAX_ORDER, r=R
+    ) == 0
+    assert import_ngram_cache(
+        [{**good, "r": huge}], train_bytes=ngram_train, max_order=MAX_ORDER, r=R
+    ) == 0
+    assert import_ngram_cache(
+        [{**good, "nll": 701.0}], train_bytes=ngram_train, max_order=MAX_ORDER, r=R
+    ) == 0
+    assert import_ngram_cache(
+        [{**good, "r": 1.0}], train_bytes=ngram_train, max_order=MAX_ORDER, r=R
+    ) == 0
+    assert import_ngram_cache(
+        [{**good, "r": 0.0}], train_bytes=ngram_train, max_order=MAX_ORDER, r=R
+    ) == 0
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 0
+
+    class _DummyRouter:
+        is_proto = False
+
+    class _DummyStack:
+        d_model = 8
+        router = _DummyRouter()
+        _key_cache: dict = {}
+        _key_cache_stats: dict = {"hits": 0, "misses": 0}
+        _key_cache_model_id: int | None = None
+
+        def key_cache_stats(self):
+            return dict(self._key_cache_stats)
+
+        def set_label_policy(self, policy):
+            pass
+
+    names = (
+        "T1_eval",
+        "T2_eval",
+        "T3_eval",
+        "fw_retain_eval",
+        "probes_eval",
+        "probes_eval_shift",
+        "synth_fact_eval",
+    )
+    point = {k: {"status": "MEASURED", "val": 1.0} for k in names}
+    point["fw_retain_eval"] = {
+        "status": "MEASURED",
+        "ngram_baseline_bpb": {"d": res.ngram_baseline["d"] / math.log(2.0)},
+    }
+    stack = _DummyStack()
+    code_h = "abcdef01" * 8
+    snap = t0_cache._snapshot(
+        point, stack, ngram=ngram_train, code_hash_value=code_h
+    )
+
+    # Round-trip JSON with huge ints (10**350) in r and nll must not raise OverflowError.
+    ce_ruler._clear_ngram_cache()
+    huge_payload = json.loads(json.dumps({
+        **snap,
+        "ngram_cache": {**snap["ngram_cache"], "r": huge},
+    }))
+    t0_cache._restore(
+        huge_payload, stack, model, torch, torch.device("cpu"),
+        ngram=ngram_train, code_hash_value=code_h,
+    )
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 0
+
+    huge_entry_payload = json.loads(json.dumps({
+        **snap,
+        "ngram_cache": {
+            **snap["ngram_cache"],
+            "entries": [{**good, "nll": huge}, *exported[1:]],
+        },
+    }))
+    t0_cache._restore(
+        huge_entry_payload, stack, model, torch, torch.device("cpu"),
+        ngram=ngram_train, code_hash_value=code_h,
+    )
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 0
+
+    # Tampered score (nll = 0.25) that disagrees with point's ngram_baseline_bpb is rejected.
+    tampered_entries = [{**good, "nll": 0.25}, *exported[1:]]
+    tampered = {
+        **snap,
+        "ngram_cache": {**snap["ngram_cache"], "entries": tampered_entries},
+    }
+    t0_cache._restore(
+        tampered, stack, model, torch, torch.device("cpu"),
+        ngram=ngram_train, code_hash_value=code_h,
+    )
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 0
+
+    # Deleting domain_slices while point carries ngram_baseline_bpb is also rejected.
+    stripped = {
+        **snap,
+        "ngram_cache": {
+            k: v for k, v in snap["ngram_cache"].items() if k != "domain_slices"
+        },
+    }
+    t0_cache._restore(
+        stripped, stack, model, torch, torch.device("cpu"),
+        ngram=ngram_train, code_hash_value=code_h,
+    )
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 0
+
+    # Untampered snapshot matches point's ngram_baseline_bpb and imports cleanly.
+    t0_cache._restore(
+        snap, stack, model, torch, torch.device("cpu"),
+        ngram=ngram_train, code_hash_value=code_h,
+    )
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 3
+
+    # Also verify read() handles malformed JSON with 10**350 cleanly.
+    bad_path = tmp_path / "huge.json"
+    bad_key = t0_cache.Key("a", 10, "disjoint", 8, "c")
+    bad_body = json.dumps({"key": list(bad_key), "guard": "g", "snapshot": huge_payload}).encode()
+    bad_path.write_bytes(t0_cache._sha(bad_body).encode() + b"\n" + bad_body)
+    assert isinstance(t0_cache.read(bad_path, bad_key, "g"), dict)
+    ce_ruler._clear_ngram_cache()
+
+
+def test_same_process_contract_mismatch_clears_imported_scalars(tmp_path, monkeypatch):
+    """Blocker 3: mismatch in anchor/eval_max_bytes/slice_mode/code_hash/guard clears imported state."""
+    from types import SimpleNamespace
+    from test_phase35_upcycle import torch
+
+    if torch is None:
+        pytest.skip("requires torch")
+
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("TMT_T0_CACHE_DIR", str(cache_dir))
+
+    root = tmp_path / "repo"
+    (root / "src/tmt3").mkdir(parents=True)
+    (root / "tools").mkdir(parents=True)
+    (root / "src/tmt3/a.py").write_text("v1")
+
+    rng = np.random.default_rng(99)
+    ngram_train = rng.integers(0, 256, size=2048, dtype=np.uint8).tobytes()
+    slices = [
+        CESlice("d", rng.integers(0, 256, size=20_001, dtype=np.uint8).tobytes())
+        for _ in range(3)
+    ]
+    model = _FixedModel()
+
+    class _DummyRouter:
+        is_proto = False
+
+    class _DummyStack:
+        d_model = 8
+        router = _DummyRouter()
+        _key_cache: dict = {}
+        _key_cache_stats: dict = {"hits": 0, "misses": 0}
+        _key_cache_model_id: int | None = None
+
+        def key_cache_stats(self):
+            return dict(self._key_cache_stats)
+
+        def set_label_policy(self, policy):
+            pass
+
+    names = (
+        "T1_eval",
+        "T2_eval",
+        "T3_eval",
+        "fw_retain_eval",
+        "probes_eval",
+        "probes_eval_shift",
+        "synth_fact_eval",
+    )
+    stack = _DummyStack()
+    guard_state = {"val": "g1"}
+    monkeypatch.setattr(t0_cache, "fingerprint", lambda **kw: guard_state["val"])
+
+    order8_calls = 0
+    orig_order8 = ce_ruler.order8_nll
+
+    def counted_order8(data, *, train=None):
+        nonlocal order8_calls
+        order8_calls += 1
+        return orig_order8(data, train=train)
+
+    monkeypatch.setattr(ce_ruler, "order8_nll", counted_order8)
+
+    def _compute():
+        res = evaluate_ce(model, slices, ngram_train=ngram_train)
+        pt = {k: {"status": "MEASURED", "val": 1.0} for k in names}
+        pt["fw_retain_eval"] = {
+            "status": "MEASURED",
+            "ngram_baseline_bpb": {"d": res.ngram_baseline["d"] / math.log(2.0)},
+        }
+        return pt
+
+    def _eval(anchor="anchor1", max_bytes=128000, slice_mode="disjoint", prefix_len=32):
+        return t0_cache.evaluate(
+            _compute,
+            root=root,
+            anchor_hash=anchor,
+            slice_mode=slice_mode,
+            prefix_len=prefix_len,
+            torch=torch,
+            model=model,
+            stack=stack,
+            device=torch.device("cpu"),
+            cfg=SimpleNamespace(max_eval_bytes=max_bytes),
+            ngram=ngram_train,
+        )
+
+    # 1. Cold publish (computes 3 slices).
+    _eval()
+    assert order8_calls == 3
+
+    # 2. Warm hit restores snapshot AND promotes entries into _NGRAM_CACHE via evaluate_ce.
+    order8_calls = 0
+    _eval()
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 3
+    evaluate_ce(model, slices, ngram_train=ngram_train)
+    assert order8_calls == 0
+    assert len(ce_ruler._NGRAM_CACHE) == 3
+
+    # 3. Every contract mismatch in the SAME process must clear imported + promoted
+    # scalars and recompute all 3 slices via order8_nll (never reusing stale cache).
+    mismatch_cases = [
+        ("anchor_hash", lambda: _eval(anchor="anchor2")),
+        ("eval_max_bytes", lambda: _eval(max_bytes=64000)),
+        ("slice_mode", lambda: _eval(slice_mode="legacy_overlap")),
+        ("code_hash", lambda: ((root / "src/tmt3/a.py").write_text("v2"), _eval())[1]),
+        ("guard", lambda: (guard_state.__setitem__("val", "g2"), _eval())[1]),
+    ]
+    for label, call in mismatch_cases:
+        # First re-warm the original contract (restores imported cache + promotes).
+        guard_state["val"] = "g1"
+        (root / "src/tmt3/a.py").write_text("v1")
+        _eval()
+        assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 3
+        evaluate_ce(model, slices, ngram_train=ngram_train)
+        assert len(ce_ruler._NGRAM_CACHE) == 3
+
+        order8_calls = 0
+        call()
+        assert order8_calls == 3, f"{label} mismatch reused stale imported scalars!"
+
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
