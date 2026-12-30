@@ -248,9 +248,11 @@ if torch is not None:
             n_dim = ctx.n
             go2 = grad_out.contiguous().reshape(-1, n_dim)
             with _autocast_off(grad_out.device):
-                gx = torch.mm(go2, weight) if ctx.needs_input_grad[0] else None
-                gw = torch.mm(go2.t(), x2) if ctx.needs_input_grad[1] else None
-                gb = go2.sum(dim=0) if ctx.needs_input_grad[2] else None
+                go_mm = go2 if go2.dtype == weight.dtype else go2.to(weight.dtype)
+                x_mm = x2 if x2.dtype == weight.dtype else x2.to(weight.dtype)
+                gx = torch.mm(go_mm, weight) if ctx.needs_input_grad[0] else None
+                gw = torch.mm(go_mm.t(), x_mm) if ctx.needs_input_grad[1] else None
+                gb = go_mm.sum(dim=0) if ctx.needs_input_grad[2] else None
             if gx is not None:
                 gx = gx.reshape(ctx.x_shape)
             return gx, gw, gb
