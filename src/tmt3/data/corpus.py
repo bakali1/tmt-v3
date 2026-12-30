@@ -173,6 +173,23 @@ def _check_contamination(
     return [str(p) for p in probes]
 
 
+def _resolve_contained_path(root: Path, rel: str) -> Path:
+    """Resolve ``rel`` under ``root``; reject absolute paths, ``..``, and symlink escapes."""
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValueError(f"manifest path escapes out_dir: {rel!r}")
+    root_resolved = root.resolve()
+    candidate = root / rel_path
+    if candidate.is_symlink():
+        raise ValueError(f"manifest path must not be a symlink: {rel!r}")
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ValueError(f"manifest path escapes out_dir: {rel!r}") from exc
+    return candidate
+
+
 def _write_sample(out: Path, sample: dict[str, bytes], manifest: SampleManifest) -> None:
     out.mkdir(parents=True, exist_ok=True)
     manifest_path = out / MANIFEST_NAME
@@ -180,11 +197,15 @@ def _write_sample(out: Path, sample: dict[str, bytes], manifest: SampleManifest)
         raise ValueError(f"out_dir is not empty and has no {MANIFEST_NAME}: {out}")
     if manifest_path.exists():
         previous = json.loads(manifest_path.read_text())
-        for rel in previous.get("files", {}):
-            (out / rel).unlink(missing_ok=True)
+        targets = [
+            _resolve_contained_path(out, str(rel))
+            for rel in previous.get("files", {})
+        ]
+        for target in targets:
+            target.unlink(missing_ok=True)
         manifest_path.unlink()
     for rel, data in sorted(sample.items()):
-        target = out / rel
+        target = _resolve_contained_path(out, str(rel))
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
     payload = asdict(manifest)
