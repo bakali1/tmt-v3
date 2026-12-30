@@ -172,7 +172,7 @@ def _check_version(name: str, data: dict[str, Any], supported: tuple[int, ...]) 
     if "format_version" not in data:
         raise MissingFieldError(f"{name} missing required field: format_version")
     version = data["format_version"]
-    if isinstance(version, bool) or version not in supported:
+    if type(version) is not int or version not in supported:
         raise FormatVersionError(
             f"{name} format_version {version!r} is not supported; known versions: {supported}"
         )
@@ -211,7 +211,7 @@ class SlotRecord:
         return self.trust_tier != "T0" and self.status in RETRIEVABLE_STATUSES
 
     def validate(self) -> None:
-        if self.format_version not in SUPPORTED_FORMAT_VERSIONS:
+        if type(self.format_version) is not int or self.format_version not in SUPPORTED_FORMAT_VERSIONS:
             raise FormatVersionError(
                 f"SlotRecord format_version {self.format_version!r} is not supported; "
                 f"known versions: {SUPPORTED_FORMAT_VERSIONS}"
@@ -306,7 +306,7 @@ class LifeLogRecord:
     format_version: int = FORMAT_VERSION
 
     def validate(self) -> None:
-        if self.format_version not in SUPPORTED_FORMAT_VERSIONS:
+        if type(self.format_version) is not int or self.format_version not in SUPPORTED_FORMAT_VERSIONS:
             raise FormatVersionError(
                 f"LifeLogRecord format_version {self.format_version!r} is not supported; "
                 f"known versions: {SUPPORTED_FORMAT_VERSIONS}"

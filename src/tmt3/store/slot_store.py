@@ -361,19 +361,24 @@ class SurpriseBuffer:
             return
         self._scores[sid] = value
         heapq.heappush(self._heap, (value, -sid))
+        self._prune_blocked()
         self._evict()
 
     def items(self) -> list[tuple[int, float]]:
         """All buffered (slot_id, score) pairs, best first; deterministic."""
-        if self._store is not None or self._blocked:
-            for sid in [sid for sid in self._scores if self._is_blocked(sid)]:
-                del self._scores[sid]
+        self._prune_blocked()
         return sorted(self._scores.items(), key=lambda pair: (-pair[1], pair[0]))
 
     def __len__(self) -> int:
+        self._prune_blocked()
         return len(self._scores)
 
     # --------------------------------------------------------------- internal
+    def _prune_blocked(self) -> None:
+        if self._store is not None or self._blocked:
+            for sid in [sid for sid in self._scores if self._is_blocked(sid)]:
+                del self._scores[sid]
+
     def _is_blocked(self, slot_id: int) -> bool:
         if slot_id in self._blocked:
             return True
