@@ -178,3 +178,19 @@
 
 - **Exact pytest output:** focused **`24 passed in 2.50s`**; fuzz **`27 passed in 3.11s`**; combined 6-file **`51 passed in 14.08s`**.
 - **Cleanup:** `v1-pr67-r2-astra` released; scratch files removed cleanly.
+
+## Round-3 Re-Verification: Draft PR `#67` (`V1-PR67-R3` @ `b0c84772`) — **`NEEDS_FIX`**
+
+**Scope:** PR `#67` (`origin/wip/swarm-s3-fuzz-evals` @ `b0c84772a7c567bd74432bbe5cb5decb03950443`, delta vs R2 `87f7e864`: `3 files, +59/-4`; `src/` diff vs `90d1e1b9`: **`0` bytes**; `merge-tree` vs `3ff68a86`: **`CLEAN`**).  
+**Verifier:** `codex/gpt-6.3-astra` (medium, `archlinux`).
+
+| Check | File:Line (`b0c84772`) | Prior R2 | R3 Verdict | Evidence |
+|---|---|---|---|---|
+| Hard-link protection | `tools/run_ast_mutants.py:739-767,882` | Vulnerable | **PASS** | Source bytes unchanged, inode `123001` preserved; valid JSON written to new inode `123009`. |
+| Atomic failure cleanup | `tools/run_ast_mutants.py:762-767` | Missing | **PASS** | Injected `fsync` and `os.replace` failures left zero temporary files. |
+| Safety tests | `tests/test_run_ast_mutants_safety.py:179-201` | 5 tests | **PASS** | All **`6 passed in 0.78s`**. |
+| Report counts | `docs/fuzz_mutation_report_2026-12-29.md:9-14,41,47` | Incorrect | **FAIL** | Actual inventory is **`25` focused / `27` fuzz / `52` combined** (including `13` eval tests, not `12`). |
+| Fuzz execution | `tests/test_fuzz_caches_dispatch.py:183` | Unchanged | **FAIL** | `test_fuzz_packed_mixed_rank_dispatch_parity_and_grads` failed gradient parity **3/3 times** (`ranks=[16,24,32,32], batch=1, seq_len=4, target='gate', zero_weights=False, seed=1551`, PyTorch `2.14.0+cpu`). |
+
+- **Exact pytest output:** safety **`6 passed in 0.78s`**; focused **`25 passed in 4.94s`**; combined **`1 failed, 51 passed in 14.99s`**.
+- **Cleanup:** `v1-pr67-r3-astra` released; scratch dirs removed cleanly.
