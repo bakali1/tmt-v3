@@ -40,6 +40,7 @@ import argparse
 import hashlib
 import json
 import math
+import operator
 import os
 import platform
 import subprocess
@@ -78,6 +79,19 @@ UPCYCLE_TOPICS = ("coding", "chess", "stories", "math", "fw_replay")
 DEFAULT_UPCYCLE_FILES = tuple(f"{t}.txt" for t in UPCYCLE_TOPICS)
 TASK_ORDER = ("T1", "T2", "T3")
 EVAL_POINTS = ("T0", "after_T1", "after_T2", "after_T3")
+
+
+def _parse_positive_int_opt(value: Any, flag: str) -> int:
+    """Strictly parse an optional positive integer flag (rejects bool/float)."""
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{flag} must be a positive int, got {value!r}")
+    try:
+        parsed = int(operator.index(value))
+    except TypeError as exc:
+        raise ValueError(f"{flag} must be a positive int, got {value!r}") from exc
+    if parsed < 1:
+        raise ValueError(f"{flag} must be a positive int, got {value!r}")
+    return parsed
 
 
 def _parse_task_order(spec: str | None) -> tuple[str, ...]:
@@ -1365,6 +1379,11 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
         payload["order_free_joint"] = True
         payload["order_free_joint_perm_seed"] = int(args.seed) + 100003
     if str(mode).startswith("cl_eval"):
+        n_experts_arg = getattr(args, "n_experts", None)
+        if n_experts_arg is not None:
+            parsed_n_experts = _parse_positive_int_opt(n_experts_arg, "--n-experts")
+            if parsed_n_experts != 4:
+                payload["n_experts"] = parsed_n_experts
         if int(getattr(args, "ce_ruler_version", 2)) != 2 or int(
             getattr(args, "ce_slices", cl_eval.DEFAULT_N_SLICES)
         ) != cl_eval.DEFAULT_N_SLICES:
@@ -2533,13 +2552,15 @@ def _apply_freeze_step_guard(
     stack.protect_unselected(
         optimizer, selected=selected_union, locked=frozen_slots or None
     )
-    torch.nn.utils.clip_grad_norm_(all_params, float(grad_clip))
-    if scaler is not None:
-        scaler.step(optimizer)
-        scaler.update()
-    else:
-        optimizer.step()
-    stack.restore_unselected(optimizer)
+    try:
+        torch.nn.utils.clip_grad_norm_(all_params, float(grad_clip))
+        if scaler is not None:
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            optimizer.step()
+    finally:
+        stack.restore_unselected(optimizer)
     return True, zeroed
 
 
@@ -2558,6 +2579,8 @@ def run_upcycle_or_cpt(args) -> dict[str, Any]:
         raise ValueError("--centered-l6-proto requires --mode cl_eval --cl-arm B2_PROTO")
     if bool(getattr(args, "freeze_locked_slots", False)):
         raise ValueError("--freeze-locked-slots requires --mode cl_eval with a proto router arm")
+    if getattr(args, "n_experts", None) is not None:
+        raise ValueError("--n-experts requires --mode cl_eval --cl-arm B2_PROTO")
     if getattr(args, "expert_ranks", None) is not None:
         raise ValueError("--expert-ranks requires --mode cl_eval")
     if bool(getattr(args, "allow_diag_over_cap", False)):
@@ -2706,53 +2729,54 @@ def run_upcycle_or_cpt(args) -> dict[str, Any]:
         finite = True
         unscaled = False
 
-        for micro in range(int(args.grad_accum)):
-            lo = micro * int(args.batch_size)
-            hi = lo + int(args.batch_size)
-            dropped = False
-            if stack is not None:
-                if float(args.adapter_dropout) > 0.0 and rng_drop.random() < float(args.adapter_dropout):
-                    stack.set_routed_keep(0.0)
-                    dropped = True
-                    dropout_microbatches += 1
+        try:
+            for micro in range(int(args.grad_accum)):
+                lo = micro * int(args.batch_size)
+                hi = lo + int(args.batch_size)
+                dropped = False
+                if stack is not None:
+                    if float(args.adapter_dropout) > 0.0 and rng_drop.random() < float(args.adapter_dropout):
+                        stack.set_routed_keep(0.0)
+                        dropped = True
+                        dropout_microbatches += 1
+                    else:
+                        stack.set_routed_keep(1.0)
+                total_microbatches += 1
+
+                loss = _forward_loss(
+                    forward_model, inputs[lo:hi], targets[lo:hi], device, use_amp
+                )
+                aux = stack.pop_aux_loss() if stack is not None else None
+                if not bool(torch.isfinite(loss).item()):
+                    finite = False
+                    break
+                total_loss = loss if aux is None else (loss + aux.to(loss.dtype))
+                if scaler is not None:
+                    scaler.scale(total_loss).backward()
                 else:
-                    stack.set_routed_keep(1.0)
-            total_microbatches += 1
+                    total_loss.backward()
+                step_loss += float(loss.detach().cpu().item())
+                if aux is not None:
+                    step_aux += float(aux.detach().cpu().item())
 
-            loss = _forward_loss(
-                forward_model, inputs[lo:hi], targets[lo:hi], device, use_amp
-            )
-            aux = stack.pop_aux_loss() if stack is not None else None
-            if not bool(torch.isfinite(loss).item()):
-                finite = False
-                break
-            total_loss = loss if aux is None else (loss + aux.to(loss.dtype))
-            if scaler is not None:
-                scaler.scale(total_loss).backward()
-            else:
-                total_loss.backward()
-            step_loss += float(loss.detach().cpu().item())
-            if aux is not None:
-                step_aux += float(aux.detach().cpu().item())
-
-            for c in choices[lo:hi]:
-                source_counts[stream.names[int(c)]] += 1
+                for c in choices[lo:hi]:
+                    source_counts[stream.names[int(c)]] += 1
+                if stack is not None:
+                    routing = stack.last_router_output()
+                    if routing is not None:
+                        top = routing.top_idx[:, 0].detach().cpu().tolist()
+                        for idx_in_micro, e in enumerate(top):
+                            ei = int(e)
+                            if 0 <= ei < int(args.k_pre):
+                                step_counts[ei] += 1
+                                routing_counts[ei] += 1
+                                src_name = stream.names[int(choices[lo + idx_in_micro])]
+                                source_routing[src_name][ei] += 1
+                            if not dropped:
+                                selected_union.add(ei)
+        finally:
             if stack is not None:
-                routing = stack.last_router_output()
-                if routing is not None:
-                    top = routing.top_idx[:, 0].detach().cpu().tolist()
-                    for idx_in_micro, e in enumerate(top):
-                        ei = int(e)
-                        if 0 <= ei < int(args.k_pre):
-                            step_counts[ei] += 1
-                            routing_counts[ei] += 1
-                            src_name = stream.names[int(choices[lo + idx_in_micro])]
-                            source_routing[src_name][ei] += 1
-                        if not dropped:
-                            selected_union.add(ei)
-
-        if stack is not None:
-            stack.set_routed_keep(1.0)
+                stack.set_routed_keep(1.0)
 
         if finite and scaler is not None:
             scaler.unscale_(optimizer)
@@ -2770,14 +2794,17 @@ def run_upcycle_or_cpt(args) -> dict[str, Any]:
 
         if stack is not None:
             stack.protect_unselected(optimizer, selected=selected_union)
-        torch.nn.utils.clip_grad_norm_(all_params, float(args.grad_clip))
-        if scaler is not None:
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            optimizer.step()
+        try:
+            torch.nn.utils.clip_grad_norm_(all_params, float(args.grad_clip))
+            if scaler is not None:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
+        finally:
+            if stack is not None:
+                stack.restore_unselected(optimizer)
         if stack is not None:
-            stack.restore_unselected(optimizer)
             stack.router.update_balance_bias(step_counts)
 
         losses.append(step_loss / float(args.grad_accum))
@@ -2976,6 +3003,14 @@ def run_cl_eval(args) -> dict[str, Any]:
         raise ValueError(
             f"unsupported --cl-arm {cl_arm!r}; choose B0, B2_COSINE_PROTO, B2_PROTO, JOINT"
         )
+    n_experts_arg = getattr(args, "n_experts", None)
+    parsed_n_experts_arg: int | None = None
+    if n_experts_arg is not None:
+        parsed_n_experts_arg = _parse_positive_int_opt(n_experts_arg, "--n-experts")
+        if cl_arm != "B2_PROTO":
+            raise ValueError(
+                f"--n-experts is only supported with --cl-arm B2_PROTO, got {cl_arm}"
+            )
     is_joint = cl_arm == "JOINT"
     order_free_joint = bool(getattr(args, "order_free_joint", False))
     if order_free_joint and not is_joint:
@@ -3000,6 +3035,25 @@ def run_cl_eval(args) -> dict[str, Any]:
         raise ValueError("--freeze-locked-slots requires --cl-arm B2_PROTO or B2_COSINE_PROTO")
     if reserve_replay_slot_flag and cl_arm not in ("B2_PROTO", "B2_COSINE_PROTO"):
         raise ValueError("--reserve-replay-slot requires --cl-arm B2_PROTO or B2_COSINE_PROTO")
+    if cl_arm == "B2_PROTO":
+        b2_n_experts = 4 if parsed_n_experts_arg is None else parsed_n_experts_arg
+        if reserve_replay_slot_flag:
+            if b2_n_experts < 2:
+                raise ValueError(
+                    f"--reserve-replay-slot requires --n-experts >= 2 for B2_PROTO, "
+                    f"got {b2_n_experts}"
+                )
+            check_replay_slot = 1 if replay_slot_arg is None else int(replay_slot_arg)
+            if not (0 <= check_replay_slot < b2_n_experts):
+                raise ValueError(
+                    f"--replay-slot {check_replay_slot} out of range for n_experts={b2_n_experts}"
+                )
+        early_ranks = _parse_expert_ranks(getattr(args, "expert_ranks", None))
+        if early_ranks is not None and len(early_ranks) != b2_n_experts:
+            raise ValueError(
+                f"--expert-ranks has {len(early_ranks)} entries, "
+                f"expected {b2_n_experts} for --cl-arm {cl_arm}"
+            )
     task_order = _parse_task_order(getattr(args, "task_order", None))
     if task_order != TASK_ORDER and cl_arm == "B0":
         raise ValueError("B0 oracle replay labels require canonical --task-order")
@@ -3096,9 +3150,9 @@ def run_cl_eval(args) -> dict[str, Any]:
         max_experts = 1
         routing = "oracle"
         proto_kwargs = {}
-    else:  # B2_PROTO (matched null control on Core-v1-CPT)
-        n_experts = 4
-        max_experts = 4
+    else:  # B2_PROTO (matched null control on Core-v1-CPT; opt-in --n-experts)
+        n_experts = 4 if parsed_n_experts_arg is None else parsed_n_experts_arg
+        max_experts = n_experts
         routing = "proto"
         proto_kwargs = {
             "proto_layer": split_layer,
@@ -3677,13 +3731,15 @@ def run_cl_eval(args) -> dict[str, Any]:
                 stack.protect_unselected(
                     optimizer, selected=selected_union, locked=frozen_slots or None
                 )
-                torch.nn.utils.clip_grad_norm_(all_params, float(args.grad_clip))
-                if scaler is not None:
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    optimizer.step()
-                stack.restore_unselected(optimizer)
+                try:
+                    torch.nn.utils.clip_grad_norm_(all_params, float(args.grad_clip))
+                    if scaler is not None:
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        optimizer.step()
+                finally:
+                    stack.restore_unselected(optimizer)
             losses.append(step_loss / float(args.grad_accum))
             tokens_stage += int(args.batch_size) * int(args.grad_accum) * seq_len
             global_step += 1
@@ -4203,6 +4259,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default=None)
     p.add_argument("--split-layer", type=int, default=6)
     p.add_argument("--k-pre", type=int, default=4)
+    p.add_argument(
+        "--n-experts",
+        type=int,
+        default=None,
+        help=(
+            "cl_eval B2_PROTO: allocated expert slots (default: 4; "
+            "e.g. 8 with --rank 12 --alpha 24.0 for 6,266,880 params = 12.70%% core)"
+        ),
+    )
     p.add_argument("--rank", type=int, default=16)
     p.add_argument(
         "--expert-ranks", default=None,

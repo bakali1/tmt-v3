@@ -414,10 +414,10 @@ def _split(n: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
     return idx[:n_train], idx[n_train:]
 
 
-def _se_per_byte(p: float, n: int) -> float:
+def _se_per_byte(p: float, n: int, *, n_test: int | None = None) -> float:
     """SE of a per-byte rate over the test half."""
-    n_test = max(1, n - max(4, n // 2))
-    return float(math.sqrt(max(p * (1.0 - p), 0.0) / n_test))
+    denom = max(1, int(n_test)) if n_test is not None else max(1, n - max(4, n // 2))
+    return float(math.sqrt(max(p * (1.0 - p), 0.0) / denom))
 
 
 def coverage_report(targets: np.ndarray, train_rows: np.ndarray,
@@ -634,7 +634,7 @@ def make_fitted_cell(name: str, states: np.ndarray, targets: np.ndarray,
         "split_over": "board_facts",
         "per_byte": fit["per_byte"],
         "exact4": fit["exact4"],
-        "se_per_byte": _se_per_byte(fit["per_byte"], len(Y)),
+        "se_per_byte": _se_per_byte(fit["per_byte"], len(Y), n_test=fit["n_test"]),
         "lam": fit["lam"],
         "null_per_byte": null["per_byte"],
         "null_exact4": null["exact4"],
@@ -672,6 +672,17 @@ def no_regression_verdict(delta_ce: float | None,
                 "why": "no CE delta (both CE cells are needed: dCE is a "
                        "difference, not a level)"}
     delta = float(delta_ce)
+    if not math.isfinite(delta):
+        return {"status": "UNMEASURED", "flagged": False, "delta_ce": delta,
+                "pilot_se": pilot_se, "bound": None,
+                "why": f"non-finite dCE ({delta}): cannot evaluate regression bound"}
+    if not (
+        math.isfinite(t.max_delta_nats_per_byte)
+        and math.isfinite(t.pilot_se_multiplier)
+    ):
+        return {"status": "UNMEASURED", "flagged": False, "delta_ce": delta,
+                "pilot_se": pilot_se, "bound": None,
+                "why": "non-finite no-regression threshold(s): cannot evaluate regression bound"}
     if pilot_se is None:
         if delta <= t.max_delta_nats_per_byte:
             return {"status": "PASS", "flagged": False, "delta_ce": delta,
@@ -685,7 +696,15 @@ def no_regression_verdict(delta_ce: float | None,
                         "given: max(+0.02, 2 x SE) is unknown, so the "
                         "inequality cannot be evaluated")}
     se = float(pilot_se)
+    if not math.isfinite(se):
+        return {"status": "UNMEASURED", "flagged": False, "delta_ce": delta,
+                "pilot_se": se, "bound": None,
+                "why": f"non-finite pilot_se ({se}): cannot evaluate regression bound"}
     bound = t.no_regression_bound(se)
+    if not math.isfinite(bound):
+        return {"status": "UNMEASURED", "flagged": False, "delta_ce": delta,
+                "pilot_se": se, "bound": None,
+                "why": f"non-finite bound ({bound}): cannot evaluate regression bound"}
     passed = delta <= bound
     flagged = (delta > t.max_delta_nats_per_byte and
                delta > t.pilot_se_multiplier * se)

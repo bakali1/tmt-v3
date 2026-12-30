@@ -454,9 +454,11 @@ def _frozen_check(args, ranks, alphas):
         stack.protect_unselected(
             optimizer, selected={unlocked}, locked=set(frozen)
         )
-        torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-        optimizer.step()
-        stack.restore_unselected(optimizer)
+        try:
+            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+            optimizer.step()
+        finally:
+            stack.restore_unselected(optimizer)
     frozen_report = {}
     all_bit_equal = True
     worst_diff = 0.0

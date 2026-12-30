@@ -841,7 +841,8 @@ def fit_context_to_window(
     used = 0
     for position, slot_id in enumerate(packed.slots):
         text = str(store.get_record(int(slot_id)).payload_raw_text)
-        need = len(text.encode("utf-8")) + (1 if pieces else 0)  # "\n" separator
+        # +1 for the "\n" joining this slot to the previous slot or to `tail`.
+        need = len(text.encode("utf-8")) + 1
         if used + need > room:
             dropped = [int(sid) for sid in packed.slots[position:]]
             break
@@ -947,7 +948,9 @@ def run_trace(
         return context
 
     end_to_end = end_to_end_recall(core, eval_queries, context_for)
-    no_store = end_to_end_recall(core, eval_queries, lambda q: _query_prompt(q.fact_id))
+    no_store = end_to_end_recall(
+        core, eval_queries, lambda q: f"{q.fact_id}{_query_prompt(q.fact_id)}"
+    )
     lexical = raw_lexical_recall(wake.written, eval_queries, fact_slots=wake.fact_slots, k=k)
 
     return TraceResult(
