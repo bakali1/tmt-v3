@@ -116,9 +116,9 @@ def test_fp16_cache_namespace_and_boundary_routing_probe(device_name):
     fp16_keys = stack.extract_keys(
         model, ids, layer=1, raw_inputs=raw, autocast_fp16=True
     )
-    assert any(key[1] is False for key in stack._key_cache)
-    assert any(key[1] is True for key in stack._key_cache)
-    assert len(stack._key_cache) == 2 * len(raw)
+    assert len(stack._key_cache) == len(raw)
+    assert len(stack._key_cache_fp16) == len(raw)
+    assert all(len(key) == 2 for key in stack._key_cache)
     assert fp32_keys.dtype == fp16_keys.dtype == torch.float32
 
     # Build normalized centroids whose exact similarities straddle the router

@@ -708,6 +708,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         self._backups: list[Any] = []
         self._last_selected: list[int] = [0]
         self._key_cache: dict[tuple[int, bytes], Any] = {}
+        self._key_cache_fp16: dict[tuple[int, bytes], Any] = {}
         self._key_cache_max = int(self.config.key_cache_max)
         self._key_cache_model_ref = None
         self._key_cache_model_fallback = None
@@ -1364,6 +1365,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         )
         if current is not model:
             self._key_cache.clear()
+            self._key_cache_fp16.clear()
             self._early_exit_parity.clear()
             try:
                 self._key_cache_model_ref = weakref.ref(model)
@@ -1387,12 +1389,12 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                     rows = rows.unsqueeze(0)
                 row_count = int(rows.shape[0])
                 cache_precision = bool(autocast_fp16)
+                cache = self._key_cache_fp16 if cache_precision else self._key_cache
                 digests = self._window_digests(rows, layer, raw_inputs=raw_inputs)
-                cache_keys = [(layer, cache_precision, digest) for digest in digests]
                 missing_unique: list[bytes] = []
                 seen: set[bytes] = set()
-                for digest, cache_key in zip(digests, cache_keys):
-                    if cache_key not in self._key_cache and digest not in seen:
+                for digest in digests:
+                    if (layer, digest) not in cache and digest not in seen:
                         seen.add(digest)
                         missing_unique.append(digest)
                 first_row: dict[bytes, int] = {}
@@ -1404,39 +1406,52 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                         model, rows[:1], layer, autocast_fp16=autocast_fp16
                     )
                     # One batched early-exit forward for this call's misses.
-                    unique_rows = torch.stack(
-                        [rows[first_row[digest]] for digest in missing_unique],
-                        dim=0,
+                    unique_rows = (
+                        rows
+                        if len(missing_unique) == row_count
+                        else torch.stack(
+                            [rows[first_row[digest]] for digest in missing_unique],
+                            dim=0,
+                        )
                     )
                     computed_gpu = self._early_exit_keys(
                         model, unique_rows, layer, autocast_fp16=autocast_fp16
                     ).to(device=rows.device, dtype=torch.float32)
+                    computed_cpu = computed_gpu.detach().to(
+                        device="cpu", dtype=torch.float32
+                    )
                     fresh = {
                         digest: computed_gpu[position]
                         for position, digest in enumerate(missing_unique)
                     }
-                cached_device: dict[bytes, Any] = {}
-                out = []
-                for digest, cache_key in zip(digests, cache_keys):
-                    if digest in fresh:
-                        out.append(fresh[digest])
-                    else:
-                        if digest not in cached_device:
-                            cached_device[digest] = self._key_cache[cache_key].to(
-                                device=rows.device, dtype=torch.float32
-                            )
-                        out.append(cached_device[digest])
-                for digest, value in fresh.items():
-                    self._key_cache[(layer, cache_precision, digest)] = (
-                        value.detach().to(device="cpu", dtype=torch.float32).clone()
-                    )
-                while len(self._key_cache) > self._key_cache_max:
-                    self._key_cache.pop(next(iter(self._key_cache)))
-                missing_set = set(missing_unique)
-                if out:
-                    keys = torch.stack(out, dim=0)
+                    for position, digest in enumerate(missing_unique):
+                        cache[(layer, digest)] = computed_cpu[position].clone()
+                    while len(cache) > self._key_cache_max:
+                        cache.pop(next(iter(cache)))
+                if missing_unique and len(missing_unique) == row_count:
+                    # Common training path: every row missed and was unique.
+                    keys = computed_gpu
                 else:
-                    keys = torch.zeros((0, 0), dtype=torch.float32, device=rows.device)
+                    hit_unique = list(dict.fromkeys(
+                        digest for digest in digests if digest not in fresh
+                    ))
+                    cached_device: dict[bytes, Any] = {}
+                    if hit_unique:
+                        hit_cpu = torch.stack(
+                            [cache[(layer, digest)] for digest in hit_unique], dim=0
+                        )
+                        hit_gpu = hit_cpu.to(device=rows.device, dtype=torch.float32)
+                        cached_device = dict(zip(hit_unique, hit_gpu.unbind(0)))
+                    out = [
+                        fresh[digest] if digest in fresh else cached_device[digest]
+                        for digest in digests
+                    ]
+                    keys = (
+                        torch.stack(out, dim=0)
+                        if out
+                        else torch.zeros((0, 0), dtype=torch.float32, device=rows.device)
+                    )
+                missing_set = set(missing_unique)
                 self._key_cache_stats["rows"] += row_count
                 self._key_cache_stats["hits"] += sum(
                     1 for digest in digests if digest not in missing_set
