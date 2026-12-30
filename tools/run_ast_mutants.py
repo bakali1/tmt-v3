@@ -752,6 +752,37 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _write_json_atomic(out_path: Path, payload: str) -> None:
+    """Atomically write JSON via a sibling temp file + fsync + os.replace.
+
+    Using a fresh temp file avoids truncating an existing inode (for example,
+    when ``out_path`` is hard-linked to a file under ``repo_root/src``).
+    """
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(out_path.parent),
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
 
@@ -864,8 +895,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     report = _summarize(results)
     if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        _write_json_atomic(out_path, json.dumps(report, indent=2) + "\n")
         print(f"Wrote JSON report to {out_path}")
 
     s = report["summary"]

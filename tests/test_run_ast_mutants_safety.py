@@ -174,3 +174,28 @@ def test_pytest_usage_error_classified_invalid(runner, tmp_path):
     assert result.status == "invalid"
     assert result.status != "killed"
     assert mutant_file.read_text(encoding="utf-8") == source
+
+
+def test_atomic_output_does_not_overwrite_hardlinked_src(runner, tmp_path):
+    import json
+    import os
+
+    fake_src = tmp_path / "repo" / "src"
+    fake_src.mkdir(parents=True)
+    src_file = fake_src / "m.py"
+    orig = "x = 42  # sentinel\n"
+    src_file.write_text(orig, encoding="utf-8")
+
+    out_path = tmp_path / "report.json"
+    os.link(src_file, out_path)
+    src_inode = src_file.stat().st_ino
+    assert out_path.stat().st_ino == src_inode
+
+    payload = json.dumps({"summary": {"total": 0}}, indent=2) + "\n"
+    runner._write_json_atomic(out_path, payload)
+
+    assert src_file.read_text(encoding="utf-8") == orig
+    assert src_file.stat().st_ino == src_inode
+    assert out_path.stat().st_ino != src_inode
+    assert json.loads(out_path.read_text(encoding="utf-8")) == {"summary": {"total": 0}}
+    assert list(tmp_path.glob(".report.json.*.tmp")) == []
