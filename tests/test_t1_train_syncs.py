@@ -7,8 +7,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import torch
-import torch.nn as nn
+
+torch = pytest.importorskip("torch")
+import torch.nn as nn  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
@@ -462,6 +463,92 @@ def test_proto_assign_threshold_boundary_and_ties(device: torch.device) -> None:
     ev_ref = _reference_proto_assign(r_tie_ref, tie.unsqueeze(0), update=False)
     assert ev_new.cpu().tolist() == [[0]]
     assert ev_new.cpu().tolist() == ev_ref.cpu().tolist()
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_proto_assign_batch_invariant_reduction_order(device: torch.device) -> None:
+    """Regression: B=2 must match B=1 and pre-T1-C mv reduction order (slot 0)."""
+    d = 32
+    c0 = torch.zeros(d, device=device)
+    c0[:4] = torch.tensor([1.0, 2.0, 1.0, 3.0], device=device)
+    c1 = torch.zeros(d, device=device)
+    c1[:4] = torch.tensor([2.0, 1.0, 1.0, 3.0], device=device)
+    q = torch.zeros(d, device=device)
+    q[:4] = torch.tensor([1.0, 1.0, 1.0, 1.0], device=device)
+
+    for update in (False, True):
+        rc = RouterConfig(
+            n_experts=2,
+            mode="proto",
+            centroid_update="frozen" if update else "ema",
+        )
+        r1 = MoERouter(d, rc).to(device)
+        r2 = MoERouter(d, rc).to(device)
+        for r in (r1, r2):
+            r.seed_centroid(0, c0, stage="s0", step=0, source="seed")
+            r.seed_centroid(1, c1, stage="s0", step=0, source="seed")
+
+        ptrs_before = {
+            name: int(buf.data_ptr())
+            for name, buf in r2.named_buffers()
+            if name.startswith("proto_")
+        }
+        idx1 = r1.proto_assign(q.unsqueeze(0), update=update)
+        idx2 = r2.proto_assign(q.unsqueeze(0).repeat(2, 1), update=update)
+        assert idx1.device == q.device
+        assert idx2.device == q.device
+        assert idx1.cpu().tolist() == [[0]]
+        assert idx2.cpu().tolist() == [[0], [0]]
+        assert r1._last_proto_slots == [0]
+        assert r2._last_proto_slots == [0, 0]
+        ptrs_after = {
+            name: int(buf.data_ptr())
+            for name, buf in r2.named_buffers()
+            if name.startswith("proto_")
+        }
+        assert ptrs_after == ptrs_before
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_proto_assign_probation_margin_fp64_threshold(device: torch.device) -> None:
+    """Regression: probation_margin=0.78 must not round to FP32 0.7799999713897705."""
+    d = 32
+    rc = RouterConfig(
+        n_experts=2,
+        mode="proto",
+        probation_docs=48,
+        probation_margin=0.78,
+    )
+    e1 = torch.zeros(d, device=device)
+    e1[1] = 1.0
+    sim_f32 = float(torch.tensor(0.78, dtype=torch.float32).item())
+    assert sim_f32 == pytest.approx(0.7799999713897705, rel=0.0, abs=0.0)
+    q = torch.zeros(d, device=device)
+    q[0] = math.sqrt(1.0 - sim_f32 * sim_f32)
+    q[1] = sim_f32
+    q = torch.nn.functional.normalize(q, dim=-1)
+
+    for update in (False, True):
+        r = MoERouter(d, rc).to(device)
+        r.seed_centroid(0, q, stage="s0", step=0, source="seed")
+        r.proto_probation[0] = 0
+        r.seed_centroid(1, e1, stage="s0", step=0, source="seed")
+        sim_to_prob = float(
+            (r.proto_centroids[1].cpu() @ r._normalize(q.unsqueeze(0))[0].cpu()).item()
+        )
+        assert sim_to_prob == 0.7799999713897705
+        assert sim_to_prob < 0.78
+
+        idx = r.proto_assign(q.unsqueeze(0), update=update)
+        assert idx.device == q.device
+        assert idx.cpu().tolist() == [[0]]
+        assert r._last_proto_slots == [0]
+        assert int(r.proto_probation[1].item()) == 48
+
+        if not update:
+            idx2 = r.proto_assign(q.unsqueeze(0).repeat(2, 1), update=False)
+            assert idx2.cpu().tolist() == [[0], [0]]
+            assert r._last_proto_slots == [0, 0]
 
 
 @pytest.mark.parametrize("device", _devices())

@@ -452,31 +452,50 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
             mode = str(self.config.claim_block_mode)
 
             if not update:
-                # Batched read-only routing: zero per-doc .item() syncs.
-                sims = keys @ self.proto_centroids.T
-                neg_inf = torch.finfo(sims.dtype).min
-                active_mask = self.active_mask
-                filled = self.proto_filled
-                avail = filled & active_mask
-                prob_pos = self.proto_probation > 0
+                # Read-only routing: transfer keys and tiny (K, D) bank
+                # buffers to CPU once (zero GPU .item() syncs), compute
+                # single-vector mv per doc (exact B=1 / pre-T1-C reduction
+                # order), and compare probation threshold in Python float64.
+                keys_cpu = keys.to("cpu")
+                centroids_cpu = self.proto_centroids.detach().to("cpu")
+                active_mask_cpu = self.active_mask.detach().to("cpu")
+                filled_cpu = self.proto_filled.detach().to("cpu")
+                probation_cpu = self.proto_probation.detach().to("cpu")
+                neg_inf = torch.finfo(centroids_cpu.dtype).min
+                avail = filled_cpu & active_mask_cpu
+                has_avail = bool(avail.any().item())
+                prob_pos = probation_cpu > 0
+                has_prob = bool(prob_pos.any().item())
                 prob_mask = avail & prob_pos
-                free_mask = active_mask & ~filled
-                free_first = free_mask.to(torch.int8).argmax()
-                active_first = active_mask.to(torch.int8).argmax()
-                fallback_slot = torch.where(free_mask.any(), free_first, active_first)
-                best_sims = sims.masked_fill(~avail[None, :], neg_inf)
-                best_slots = torch.argmax(best_sims, dim=-1)
-                chosen = torch.where(
-                    avail.any(), best_slots, fallback_slot.expand(bsz)
-                )
-                prob_sims = sims.masked_fill(~prob_mask[None, :], neg_inf)
-                prob_max = prob_sims.max(dim=-1).values
-                prob_slots = torch.argmax(prob_sims, dim=-1)
-                use_prob = prob_pos.any() & (prob_max >= margin)
-                chosen = torch.where(use_prob, prob_slots, chosen)
-                idx = chosen.reshape(-1, 1)
+                free_mask = active_mask_cpu & ~filled_cpu
+                free_idx = free_mask.nonzero()
+                free = int(free_idx[0].item()) if int(free_idx.numel()) else None
+                if not has_avail:
+                    if free is not None:
+                        fallback_slot = free
+                    else:
+                        alt = active_mask_cpu.nonzero()
+                        fallback_slot = (
+                            0 if int(alt.numel()) == 0 else int(alt[0].item())
+                        )
+                out_eval: list[int] = []
+                for b in range(bsz):
+                    sims = centroids_cpu @ keys_cpu[b]
+                    if has_prob:
+                        prob_sims = sims.masked_fill(~prob_mask, neg_inf)
+                        if float(prob_sims.max()) >= margin:
+                            out_eval.append(int(torch.argmax(prob_sims).item()))
+                            continue
+                    if not has_avail:
+                        out_eval.append(fallback_slot)
+                        continue
+                    best = sims.masked_fill(~avail, neg_inf)
+                    out_eval.append(int(torch.argmax(best).item()))
+                idx = torch.tensor(
+                    out_eval, dtype=torch.long, device=orig_device
+                ).reshape(-1, 1)
                 self._proto_idx = idx.detach()
-                self._last_proto_slots = idx.detach().reshape(-1).tolist()
+                self._last_proto_slots = list(out_eval)
                 return idx
 
             # Training path (update=True): move keys and tiny (K, D) bank
