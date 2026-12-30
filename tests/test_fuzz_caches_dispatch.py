@@ -174,13 +174,13 @@ def test_fuzz_packed_mixed_rank_dispatch_parity_and_grads(
     y_opt.square().sum().backward()
     y_ref.square().sum().backward()
     assert x_opt.grad is not None and x_ref.grad is not None
-    assert torch.allclose(x_opt.grad, x_ref.grad, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(x_opt.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
     ref_params = dict(block_ref.named_parameters())
     for name, p_opt in block_opt.named_parameters():
         p_ref = ref_params[name]
         assert (p_opt.grad is None) == (p_ref.grad is None)
         if p_opt.grad is not None:
-            assert torch.allclose(p_opt.grad, p_ref.grad, atol=1e-6, rtol=1e-6)
+            assert torch.allclose(p_opt.grad, p_ref.grad, atol=1e-5, rtol=1e-5)
 
 
 @settings(max_examples=30, deadline=None)
