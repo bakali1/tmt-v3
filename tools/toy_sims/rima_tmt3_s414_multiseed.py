@@ -361,6 +361,7 @@ def main() -> None:
     t0 = time.perf_counter()
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
+        torch.cuda.init()
         torch.cuda.reset_peak_memory_stats(device)
     probe1 = run_probe1_i21_i16(device)
     probe2 = run_probe2_i18_boundary(device)
