@@ -715,8 +715,10 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         self._key_cache_stats: dict[str, int] = {
             "rows": 0, "hits": 0, "misses": 0, "unique_computed": 0,
         }
-        self._early_exit_parity: dict[tuple[Any, ...], float] = {}
-        self._early_exit_parity_fp16: dict[tuple[Any, ...], float] = {}
+        self._early_exit_parity: dict[tuple[int, int], float] = {}
+        self._early_exit_parity_fp16: dict[tuple[int, int], float] = {}
+        self._early_exit_parity_shapes: dict[tuple[int, int], tuple[int, ...]] = {}
+        self._early_exit_parity_fp16_shapes: dict[tuple[int, int], tuple[int, ...]] = {}
         self._early_exit_parity_model_ref = None
         self._early_exit_parity_model_fallback = None
 
@@ -844,6 +846,8 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         self._key_cache_fp16.clear()
         self._early_exit_parity.clear()
         self._early_exit_parity_fp16.clear()
+        self._early_exit_parity_shapes.clear()
+        self._early_exit_parity_fp16_shapes.clear()
         return {
             "folded": True,
             "layers_folded": layers_folded,
@@ -1323,15 +1327,33 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             except TypeError:
                 self._early_exit_parity_model_ref = None
                 self._early_exit_parity_model_fallback = model
-        key = (id(model), int(layer), tuple(int(d) for d in ids.shape))
+        base_key = (id(model), int(layer))
+        shape = tuple(int(d) for d in ids.shape)
         parity_cache = (
             self._early_exit_parity_fp16 if autocast_fp16
             else self._early_exit_parity
         )
-        if key in parity_cache:
+        shape_cache = (
+            self._early_exit_parity_fp16_shapes if autocast_fp16
+            else self._early_exit_parity_shapes
+        )
+        key = next(
+            (
+                cached_key for cached_key, cached_shape in shape_cache.items()
+                if cached_key[:2] == base_key and cached_shape == shape
+            ),
+            base_key,
+        )
+        if key in parity_cache and shape_cache.get(key) == shape:
             return parity_cache[key]
-        early = self._early_exit_keys(model, ids, layer, autocast_fp16=autocast_fp16)
-        full = self._full_hook_keys(model, ids, layer, autocast_fp16=autocast_fp16)
+        if key in parity_cache:
+            key = (*base_key, shape)
+        if autocast_fp16:
+            early = self._early_exit_keys(model, ids, layer, autocast_fp16=True)
+            full = self._full_hook_keys(model, ids, layer, autocast_fp16=True)
+        else:
+            early = self._early_exit_keys(model, ids, layer)
+            full = self._full_hook_keys(model, ids, layer)
         diff = float((early - full).abs().max().detach().cpu().item())
         if not diff <= 1e-6:
             raise RuntimeError(
@@ -1339,6 +1361,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 f"(layer {layer})"
             )
         parity_cache[key] = diff
+        shape_cache[key] = shape
         return diff
 
     def key_cache_stats(self) -> dict[str, int]:
@@ -1372,6 +1395,8 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             self._key_cache_fp16.clear()
             self._early_exit_parity.clear()
             self._early_exit_parity_fp16.clear()
+            self._early_exit_parity_shapes.clear()
+            self._early_exit_parity_fp16_shapes.clear()
             try:
                 self._key_cache_model_ref = weakref.ref(model)
                 self._key_cache_model_fallback = None
@@ -1407,9 +1432,12 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                     first_row.setdefault(digest, index)
                 fresh: dict[bytes, Any] = {}
                 if missing_unique:
-                    self._check_early_exit_parity(
-                        model, rows[:1], layer, autocast_fp16=autocast_fp16
-                    )
+                    if autocast_fp16:
+                        self._check_early_exit_parity(
+                            model, rows, layer, autocast_fp16=True
+                        )
+                    else:
+                        self._check_early_exit_parity(model, rows, layer)
                     # One batched early-exit forward for this call's misses.
                     unique_rows = (
                         rows
