@@ -98,3 +98,37 @@
 ## Cleanup Verification
 - All temporary worktrees and `/tmp/v1_pr63_*` / `/tmp/v1_pr67_*` scratch dirs removed cleanly.
 - All `V1` hub locks (`v1-pr63-astra`, `v1-pr67-astra`) released cleanly.
+
+## Round-2 Re-Verification: Draft PR `#63` (`V1-PR63-R2` @ `2cc2b970`) — **`NEEDS_FIX`**
+
+**Scope:** PR `#63` (`origin/wip/phase5-package-prep` @ `2cc2b970115dacf60c741c9088d208b50d43191a`, delta vs R1 `6cd2c8a2`: `2 files, +670/-38`).  
+**Verifier:** `codex/gpt-6.3-astra` (medium, `archlinux`). `rima` torch suite previously verified `174 passed in 475.39s, 0 failures` at `2cc2b970`.  
+**Merge-tree check (`git merge-tree --write-tree`):** **`8/8 CLEAN`** vs `origin/main` (`3ff68a86`) and `#61, #62, #64, #65, #66, #67, #74`.
+
+| Check | File:Line (`2cc2b970`) | Prior R1 | R2 Verdict | Evidence (exact repro & output) |
+|---|---|---|---|---|
+| B1 — Atomic persistence | `package.py:906-957` | Missing | **PASS** | Partial write + `OSError` and `os.replace` failure both preserve original bytes, zero temp files. |
+| B1 — Strict JSON | `package.py:893-957` | Missing | **PASS** | Duplicate `step`, nested duplicate `a`, `NaN`, `Infinity`, `-Infinity` -> `PackageError`. |
+| B1 — Canonical slots | `package.py:728-735,828-841` | Broken round-trip | **PASS** | `validate_resumable_manifest(json.loads(json.dumps(m))) == m` -> `True`; `"01"`, `"+0"`, `"-1"`, `False`, `{0:"a","0":"b"}` -> `PackageError`. |
+| B1 — Weight paths | `package.py:705-725` | Unchecked | **PASS** | `../x`, `/x`, `a\b`, NUL, `.`, `a//b` -> `PackageError`. |
+| B1 — Weight coverage | `package.py:846-862` | Unchecked | **FAIL** | 2 experts with weight keys `["0","2"]`, `["0","01"]`, `["0","1","2"]`, `["experts/0/a","experts/0/b"]` -> ALL accepted. |
+| B2 — Scalar AdamW | `package.py:1044-1046` | `(1,)` failure | **PASS** | `step=np.array(1)` -> export `()`, NPZ reload `()`, parity succeeds. |
+| B3 — Optimizer digest | `package.py:1006-1048` | Collisions | **PASS** | UID `1->"1"`, step `1->42`, reshape `(4,)->(2,2)`, reinterpret `float32->int32` -> digest changed `[True, True, True, True]`. |
+| B3 — Invalid moment mappings | `package.py:960-980,1028-1036,1059-1066` | `{}` / `IndexError` | **PASS** | Export and parity with `{}` or `{(1,):entry}` -> `PackageError`. |
+| NB1 — Exact budget | `package.py:1162-1169,1189` | `464 463 False` | **PASS** | `core_params=1600, budget_fraction=0.29` -> `464 464 True`. |
+| NB2 — Invalid inputs | `package.py:1137-1179` | Partial | **PASS** | Empty targets, layers `0/-1`, split `-1/12`, bool ranks/fraction, NaN/Inf -> 9/9 `PackageError`. |
+| NB3 — Compat & replay | `package.py:60-98,1122-1136` | Ambiguous default | **PASS** | R1/R2 default outputs identical; `resumable=False`, adapters `6266880`, budget `7404384`, replay default `7`, explicit B2_PROTO `1` documented & honored. |
+| Additional — Allocation safety | `package.py:839-841` | — | **FAIL** | `n_experts=10**8`, 1 UID, 32 MiB limit -> `MemoryError` from `set(range(n_experts))`. |
+| Additional — Unicode & oversized keys | `package.py:734,738-751,911` | — | **WARN** | UID `"\ud800"` validates then fails `UnicodeEncodeError` on save; slot `"1"*5000` raises raw `ValueError`. |
+
+### Remaining Blocking Defects (`2cc2b970`)
+1. **Weight coverage is count-only (`package.py:849-862`):** Enforce exact canonical slot-to-weight coverage; reject out-of-range, noncanonical, and unexpected keys.
+2. **Unbounded allocation (`package.py:839`):** Replace `set(range(n_experts))` with `len(normalized_uids) != n_experts`.
+
+### Non-Blocking Findings (`2cc2b970`)
+- `package.py:734`: Convert oversized integer parsing failures into `PackageError`.
+- `package.py:705-725,738-751`: Reject non-UTF-8-encodable strings (lone surrogates) during validation.
+- `package.py:876-890`: Document or reject unknown top-level fields.
+
+- **Non-torch pytest:** `111 passed, 1 skipped in 1.53s` (`tests/test_phase5_package_contract.py tests/test_p5_o1_reserve_het.py`).
+- **Cleanup:** `v1-pr63-r2-astra` released; all `/tmp/v1_pr63_r2_*` scratch dirs removed cleanly.
