@@ -141,3 +141,26 @@ Global remaining budget at verification time: **`8/20` issues** (`12/20` reserve
 | 6 | T3 evidence produces T2 promoted metadata | `src/tmt3/moe/sleep.py:7-9,310,366,402-403,427` | **`INTENTIONAL`** | P3 | `run('T3',0,0)` -> `T3 0 0 promoted T2`; `run('T2',0,0)` -> `T2 0 0 quarantined None`. Per `docs/adr/0010-trust-tiers.md:23-24`, T2 = verified and T3 = documented-provenance corpora (`min_trust_tier` filters evidence, promoted expert gets verified status). | Document evidence-vs-expert trust distinction and add a regression test. |
 
 - **Cleanup:** `v1-s3-08-astra` released; temporary archive removed cleanly.
+
+## Draft PR `#79` Adversarial Verification (`V1-PR79` @ `22ff8fef`, `Closes #73`) — **`NEEDS_FIX`**
+
+**Scope:** PR `#79` (`origin/wip/fix-73-tools-eval-data` @ `22ff8fefe4626e6f157a5db3d58fb736652d48e3`, `6 files, +352/-39`) vs `origin/main` (`3ff68a86`).  
+**Verifier:** `codex/gpt-6.3-astra` (medium, `archlinux`).  
+**Merge-tree check (`git merge-tree --write-tree`):** **`CLEAN`** vs `origin/main` (`3ff68a86`), PR `#61` (`6b88d192`), and PR `#65` (`e69af8a1`).  
+**Tally:** **`5 FIX_VERIFIED`**, **`2 FIX_INCOMPLETE`** (`W2-13`, `W2-17`).
+
+| ID | File:Line (`22ff8fef`) | Verdict | Adversarial Repro Result |
+|---|---|---|---|
+| `W2-05` | `tools/calibrate_phase4b_router.py:894-916` | **`FIX_VERIFIED`** | Two mocked runs returned `0` and wrote valid `PARTIAL` JSON (`missing/cached`: `2/1 -> 1/2`). Non-blocking: `write_text()` overwrites in place (non-atomic). |
+| `W2-07` | `tools/run_phase3.py:463-489` | **`FIX_VERIFIED`** | All 12 non-finite (`NaN`/`Inf`/`-Inf`) combinations rejected across config & CLI. Non-blocking: `bool` values pass direct config checks. |
+| `W2-08` | `tools/run_phase3.py:2210-2221` | **`FIX_VERIFIED`** | Missing, empty, `N/A`, and `unavailable` balances remained `None` alongside valid usage rate; normal parsing passed. |
+| `W2-10` | `src/tmt3/train/tracer.py:475-505` | **`FIX_VERIFIED`** | Emoji, CJK, supplementary Unicode, mixed text, and 256 punctuation chars respected caps `1, 2, 3, 16, 64`. |
+| `W2-13` | `src/tmt3/data/contamination.py:103-117` | **`FIX_INCOMPLETE`** | **Blocking:** Both directory inputs receive identical 84-byte synthetic separators. Disjoint dirs (`[b"c"*16, b"c"*16]` vs `[b"p"*16, b"p"*16]`) produced **`39.62%` fabricated overlap** (`probe_ngrams=53, ngram_hits=21, flagged=True`). `_exact_metrics()` (`:523`) also merged adjacent probe lines through the separator, dropping a genuine 50-byte exact-line hit from `1` to `0`. |
+| `W2-17` | `tools/calibrate_phase35_l6_router.py:229-255` | **`FIX_INCOMPLETE`** | **Blocking:** Seeded modes reject `k_pre=3` and `5` and produce 4 unit centroids for `4`, **but** the `k_pre=0` shortcut at `:229` precedes seeded-mode validation at `:251`, silently returning `mode="unseeded", centroids.shape=(0, d_model)` for `mode="topic_4", k_pre=0`. |
+| `W2-18` | `tools/calibrate_phase35_l6_router.py:1011-1085,1124-1227` | **`FIX_VERIFIED`** | Checkpoint and all 10 data files invalidated fingerprints after same-size, restored-mtime content changes; dir, mtime, size, and all 4 config changes invalidated fingerprints. |
+
+- **Minimal fixes:**
+  - `W2-13`: Process file boundaries structurally (window per file, union distinct n-grams, evaluate probe lines separately per corpus file; eliminate synthetic separator bytes).
+  - `W2-17`: Validate named 4-topic modes before the `k_pre == 0` shortcut while preserving explicit `mode="unseeded"`.
+- **Exact pytest output:** requested pair **`70 passed in 19.01s`**; combined (incl. `test_run_phase3.py` & `test_tracer.py`) **`145 passed, 13 skipped in 20.29s`** (skips need PyTorch).
+- **Cleanup:** `v1-pr79-astra` released; temporary archive removed cleanly.
