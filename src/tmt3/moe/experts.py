@@ -706,6 +706,8 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         self._attached_model_id: int | None = None
         self._adapters_enabled = True
         self._backups: list[Any] = []
+        self._slice_idx_cache: dict[tuple[Any, tuple[int, ...]], Any] = {}
+        self._backup_buf_cache: dict[tuple[int, int, str, Any, Any], Any] = {}
         self._last_selected: list[int] = [0]
         self._key_cache: dict[tuple[int, bytes], Any] = {}
         self._key_cache_max = int(self.config.key_cache_max)
@@ -1801,14 +1803,20 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         torch = _torch()
         locked_set = {int(v) for v in locked}
         unlocked = set(range(self.n_experts)) - locked_set
+        idx_cache = self._slice_idx_cache
         zeroed = 0
         with torch.no_grad():
             for block in self.blocks:
                 for param, keep in block.unselected_slices(unlocked):
                     if param.grad is not None and keep:
-                        idx = torch.tensor(
-                            keep, dtype=torch.long, device=param.grad.device
-                        )
+                        dev = param.grad.device
+                        cache_key = (dev, tuple(keep))
+                        idx = idx_cache.get(cache_key)
+                        if idx is None or idx.device != dev:
+                            if len(idx_cache) >= 512:
+                                idx_cache.clear()
+                            idx = torch.tensor(keep, dtype=torch.long, device=dev)
+                            idx_cache[cache_key] = idx
                         param.grad.index_fill_(0, idx, 0.0)
                         zeroed += len(keep)
         return zeroed
@@ -1833,46 +1841,123 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         selected = set(int(v) for v in selected)
         if locked:
             selected -= {int(v) for v in locked}
-        backups: list[tuple[Any, list[int], Any, Any, Any]] = []
-        for block in self.blocks:
-            for param, keep in block.unselected_slices(selected):
-                weight = param.detach()[keep].clone()
-                moments = (None, None)
-                if optimizer is not None:
-                    state = optimizer.state.get(param)
-                    if state:
-                        moments = (
-                            state.get("exp_avg"),
-                            state.get("exp_avg_sq"),
+        idx_cache = self._slice_idx_cache
+        buf_cache = self._backup_buf_cache
+
+        def _get_idx(device, keep_tuple: tuple[int, ...]):
+            key = (device, keep_tuple)
+            idx = idx_cache.get(key)
+            if idx is None or idx.device != device:
+                if len(idx_cache) >= 512:
+                    idx_cache.clear()
+                idx = torch.tensor(keep_tuple, dtype=torch.long, device=device)
+                idx_cache[key] = idx
+            return idx
+
+        def _backup(param_id: int, tensor, idx, n_keep: int, kind: str):
+            expected_shape = (n_keep, *tensor.shape[1:])
+            key = (param_id, n_keep, kind, tensor.dtype, tensor.device)
+            buf = buf_cache.get(key)
+            if (
+                buf is None
+                or buf.shape != expected_shape
+                or buf.dtype != tensor.dtype
+                or buf.device != tensor.device
+            ):
+                buf = torch.empty(
+                    expected_shape, dtype=tensor.dtype, device=tensor.device
+                )
+                buf_cache[key] = buf
+            torch.index_select(tensor.detach(), 0, idx, out=buf)
+            return buf
+
+        backups: list[tuple[Any, tuple[int, ...], Any, Any, Any, Any]] = []
+        with torch.no_grad():
+            for block in self.blocks:
+                for param, keep in block.unselected_slices(selected):
+                    if not keep:
+                        continue
+                    keep_tuple = tuple(keep)
+                    n_keep = len(keep_tuple)
+                    param_id = id(param)
+                    idx_w = _get_idx(param.device, keep_tuple)
+                    weight = _backup(param_id, param, idx_w, n_keep, "w")
+                    moments = (None, None)
+                    if optimizer is not None:
+                        state = optimizer.state.get(param)
+                        if state:
+                            moments = (
+                                state.get("exp_avg"),
+                                state.get("exp_avg_sq"),
+                            )
+                    if moments[0] is None:
+                        m = None
+                    else:
+                        idx_m = (
+                            idx_w
+                            if moments[0].device == param.device
+                            else _get_idx(moments[0].device, keep_tuple)
                         )
-                m = None if moments[0] is None else moments[0].detach()[keep].clone()
-                v = None if moments[1] is None else moments[1].detach()[keep].clone()
-                backups.append((param, keep, weight, m, v))
+                        m = _backup(param_id, moments[0], idx_m, n_keep, "m")
+                    if moments[1] is None:
+                        v = None
+                    else:
+                        idx_v = (
+                            idx_w
+                            if moments[1].device == param.device
+                            else _get_idx(moments[1].device, keep_tuple)
+                        )
+                        v = _backup(param_id, moments[1], idx_v, n_keep, "v")
+                    backups.append((param, keep_tuple, idx_w, weight, m, v))
         self._backups = backups
 
     def restore_unselected(self, optimizer=None) -> None:
         """Restore the snapshots taken by :meth:`protect_unselected`."""
         torch = _torch()
+        idx_cache = self._slice_idx_cache
+
+        def _get_idx(device, keep_tuple: tuple[int, ...]):
+            key = (device, keep_tuple)
+            idx = idx_cache.get(key)
+            if idx is None or idx.device != device:
+                if len(idx_cache) >= 512:
+                    idx_cache.clear()
+                idx = torch.tensor(keep_tuple, dtype=torch.long, device=device)
+                idx_cache[key] = idx
+            return idx
+
         with torch.no_grad():
-            for param, keep, weight, m, v in self._backups:
-                if not keep:
+            for param, keep_tuple, idx_w, weight, m, v in self._backups:
+                if not keep_tuple:
                     continue
-                param.data[keep] = weight
+                if idx_w.device != param.device:
+                    idx_w = _get_idx(param.device, keep_tuple)
+                param.detach().index_copy_(0, idx_w, weight)
                 if optimizer is not None:
                     state = optimizer.state.get(param)
                     if state is not None:
                         exp_avg = state.get("exp_avg")
                         if exp_avg is not None:
+                            idx_m = (
+                                idx_w
+                                if exp_avg.device == idx_w.device
+                                else _get_idx(exp_avg.device, keep_tuple)
+                            )
                             if m is not None:
-                                exp_avg[keep] = m
+                                exp_avg.index_copy_(0, idx_m, m)
                             else:
-                                exp_avg[keep] = 0.0
+                                exp_avg.index_fill_(0, idx_m, 0.0)
                         exp_avg_sq = state.get("exp_avg_sq")
                         if exp_avg_sq is not None:
+                            idx_v = (
+                                idx_w
+                                if exp_avg_sq.device == idx_w.device
+                                else _get_idx(exp_avg_sq.device, keep_tuple)
+                            )
                             if v is not None:
-                                exp_avg_sq[keep] = v
+                                exp_avg_sq.index_copy_(0, idx_v, v)
                             else:
-                                exp_avg_sq[keep] = 0.0
+                                exp_avg_sq.index_fill_(0, idx_v, 0.0)
         self._backups = []
 
     # -- slot hot-swap ------------------------------------------------------
