@@ -27,6 +27,7 @@ bound one cycle.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -67,8 +68,20 @@ class EpisodeRecord:
             raise ValueError(f"trust_tier {self.trust_tier!r} not in {TRUST_TIERS}")
         if self.status not in ("active", "quarantined"):
             raise ValueError(f"unsupported record status {self.status!r}")
-        if len(self.payload_sha256) != 64:
+        if not isinstance(self.payload_sha256, str) or len(self.payload_sha256) != 64 or not all(
+            ch in "0123456789abcdefABCDEF" for ch in self.payload_sha256
+        ):
             raise ValueError("payload_sha256 must be a 64-hex digest")
+        for metric_name in ("loss_bpb", "surprise_bpb"):
+            metric_val = getattr(self, metric_name)
+            if (
+                isinstance(metric_val, bool)
+                or not isinstance(metric_val, (int, float))
+                or not math.isfinite(float(metric_val))
+            ):
+                raise ValueError(
+                    f"{metric_name} must be a finite real number, got {metric_val!r}"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         self.validate()
@@ -205,10 +218,24 @@ class SleepConfig:
             raise ValueError(
                 f"min_trust_tier {self.min_trust_tier!r} not in {TRUST_TIERS}"
             )
-        if not (float(self.promote_delta_bpb) > 0):
-            raise ValueError("promote_delta_bpb must be > 0")
-        if float(self.regression_tol_bpb) < 0:
-            raise ValueError("regression_tol_bpb must be >= 0")
+        if (
+            isinstance(self.promote_delta_bpb, bool)
+            or not isinstance(self.promote_delta_bpb, (int, float))
+            or not math.isfinite(float(self.promote_delta_bpb))
+            or not (float(self.promote_delta_bpb) > 0)
+        ):
+            raise ValueError(
+                f"promote_delta_bpb must be a finite number > 0, got {self.promote_delta_bpb!r}"
+            )
+        if (
+            isinstance(self.regression_tol_bpb, bool)
+            or not isinstance(self.regression_tol_bpb, (int, float))
+            or not math.isfinite(float(self.regression_tol_bpb))
+            or not (float(self.regression_tol_bpb) >= 0)
+        ):
+            raise ValueError(
+                f"regression_tol_bpb must be a finite number >= 0, got {self.regression_tol_bpb!r}"
+            )
         for name in ("max_promotions", "max_rollbacks", "max_candidates", "max_gate_bytes"):
             if int(getattr(self, name)) < 0:
                 raise ValueError(f"{name} must be >= 0")
