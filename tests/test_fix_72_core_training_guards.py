@@ -35,7 +35,7 @@ requires_torch = pytest.mark.skipif(
 @requires_torch
 def test_w2_09_window_attention_forward_rejects_ring_cache():
     attn = window_attn.WindowAttention(d_model=16, n_heads=2, window=4)
-    cache = window_attn.WindowKVCache.empty(window_size=4, ring=True)
+    cache = window_attn.WindowKVCache(k=None, v=None, pos=0, ring=True)
     x = torch.randn(1, 2, 16)
     with pytest.raises(ValueError, match="ring caches"):
         attn.forward(x, kv_cache=cache)
@@ -44,7 +44,7 @@ def test_w2_09_window_attention_forward_rejects_ring_cache():
 @requires_torch
 def test_w2_09_window_attention_forward_allows_non_ring_cache():
     attn = window_attn.WindowAttention(d_model=16, n_heads=2, window=4)
-    cache = window_attn.WindowKVCache.empty(window_size=4, ring=False)
+    cache = window_attn.WindowKVCache(k=None, v=None, pos=0, ring=False)
     x = torch.randn(1, 2, 16)
     out = attn.forward(x, kv_cache=cache)
     assert out.shape == (1, 2, 16)
@@ -180,7 +180,7 @@ def _fake_payload(params, optimizer, extra):
         extra_state=extra,
         step=1,
         stream_pos=0,
-        rng_state=None,
+        rng_state=np.random.default_rng(0).bit_generator.state,
     )
 
 
