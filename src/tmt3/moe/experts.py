@@ -51,6 +51,22 @@ from tmt3.moe import router as router_mod
 from tmt3.train import pretrain
 
 
+class _ParityCache(dict[tuple[int, int], float]):
+    """Two-part parity keys with read compatibility for shape-qualified keys."""
+
+    def __init__(self, shapes: dict[tuple[int, int], tuple[int, ...]]):
+        super().__init__()
+        self._shapes = shapes
+
+    def __getitem__(self, key):
+        if isinstance(key, tuple) and len(key) == 3:
+            base_key = (key[0], key[1])
+            if self._shapes.get(key, self._shapes.get(base_key)) != key[2]:
+                raise KeyError(key)
+            key = key if dict.__contains__(self, key) else base_key
+        return super().__getitem__(key)
+
+
 def _torch():
     torch = pretrain.torch
     if torch is None:
@@ -710,13 +726,21 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         self._backup_buf_cache: dict[tuple[int, int, str, Any, Any], Any] = {}
         self._last_selected: list[int] = [0]
         self._key_cache: dict[tuple[int, bytes], Any] = {}
+        self._key_cache_fp16: dict[tuple[int, bytes], Any] = {}
         self._key_cache_max = int(self.config.key_cache_max)
         self._key_cache_model_ref = None
         self._key_cache_model_fallback = None
         self._key_cache_stats: dict[str, int] = {
             "rows": 0, "hits": 0, "misses": 0, "unique_computed": 0,
         }
-        self._early_exit_parity: dict[tuple[int, int], float] = {}
+        self._early_exit_parity_shapes: dict[tuple[int, int], tuple[int, ...]] = {}
+        self._early_exit_parity_fp16_shapes: dict[tuple[int, int], tuple[int, ...]] = {}
+        self._early_exit_parity: dict[tuple[int, int], float] = _ParityCache(
+            self._early_exit_parity_shapes
+        )
+        self._early_exit_parity_fp16: dict[tuple[int, int], float] = _ParityCache(
+            self._early_exit_parity_fp16_shapes
+        )
         self._early_exit_parity_model_ref = None
         self._early_exit_parity_model_fallback = None
 
@@ -841,7 +865,11 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 layers_folded.append(int(model_index))
         self._shared_folded = True
         self._key_cache.clear()
+        self._key_cache_fp16.clear()
         self._early_exit_parity.clear()
+        self._early_exit_parity_fp16.clear()
+        self._early_exit_parity_shapes.clear()
+        self._early_exit_parity_fp16_shapes.clear()
         return {
             "folded": True,
             "layers_folded": layers_folded,
@@ -1247,8 +1275,20 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         digest.update(raw)
         return digest.digest()
 
-    def _window_digests(self, rows, layer: int) -> list[bytes]:
-        cpu = rows.detach().to(device="cpu", dtype=_torch().uint8).contiguous().numpy()
+    def _window_digests(self, rows, layer: int, raw_inputs=None) -> list[bytes]:
+        if raw_inputs is None:
+            cpu = rows.detach().to(device="cpu", dtype=_torch().uint8).contiguous().numpy()
+        else:
+            import numpy as np
+
+            cpu = np.asarray(raw_inputs)
+            expected_shape = (int(rows.shape[0]), int(rows.shape[1]))
+            if cpu.dtype != np.uint8:
+                raise TypeError(f"raw_inputs must have dtype uint8, got {cpu.dtype}")
+            if cpu.ndim != 2 or tuple(cpu.shape) != expected_shape:
+                raise ValueError(
+                    f"raw_inputs must have shape {expected_shape}, got {tuple(cpu.shape)}"
+                )
         prefix = int(layer).to_bytes(4, "little", signed=False)
         out: list[bytes] = []
         for index in range(int(cpu.shape[0])):
@@ -1258,16 +1298,21 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             out.append(digest.digest())
         return out
 
-    def _early_exit_keys(self, model, ids, layer: int):
+    def _early_exit_keys(self, model, ids, layer: int, *, autocast_fp16: bool = False):
         torch = _torch()
         n_blocks = min(int(layer), len(model.blocks))
-        x = model.frontend.embed(ids)
-        for index in range(n_blocks):
-            x = x + model.blocks[index](model.norms[index](x))
-            x = x + model.mlps[index](model.mlp_norms[index](x))
-        return x.mean(dim=1).detach()
+        with torch.autocast(
+            device_type=ids.device.type,
+            dtype=torch.float16,
+            enabled=bool(autocast_fp16),
+        ):
+            x = model.frontend.embed(ids)
+            for index in range(n_blocks):
+                x = x + model.blocks[index](model.norms[index](x))
+                x = x + model.mlps[index](model.mlp_norms[index](x))
+            return x.mean(dim=1).detach().to(dtype=torch.float32)
 
-    def _full_hook_keys(self, model, ids, layer: int):
+    def _full_hook_keys(self, model, ids, layer: int, *, autocast_fp16: bool = False):
         torch = _torch()
         target = model.norms[layer] if layer < len(model.norms) else model.final_norm
         captured: dict[str, Any] = {}
@@ -1277,14 +1322,20 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
 
         handle = target.register_forward_pre_hook(hook)
         try:
-            with torch.no_grad():
+            with torch.no_grad(), torch.autocast(
+                device_type=ids.device.type,
+                dtype=torch.float16,
+                enabled=bool(autocast_fp16),
+            ):
                 model(ids)
+                return captured["hidden"].mean(dim=1).detach().to(dtype=torch.float32)
         finally:
             handle.remove()
-        return captured["hidden"].mean(dim=1).detach()
 
-    def _check_early_exit_parity(self, model, ids, layer: int) -> float:
-        """Check parity once per ``(model_instance, layer, shape)`` key."""
+    def _check_early_exit_parity(
+        self, model, ids, layer: int, *, autocast_fp16: bool = False
+    ) -> float:
+        """Check parity once per model, layer, input shape, and precision."""
         current = (
             self._early_exit_parity_model_ref()
             if self._early_exit_parity_model_ref is not None
@@ -1292,30 +1343,59 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         )
         if current is not model:
             self._early_exit_parity.clear()
+            self._early_exit_parity_shapes.clear()
             try:
                 self._early_exit_parity_model_ref = weakref.ref(model)
                 self._early_exit_parity_model_fallback = None
             except TypeError:
                 self._early_exit_parity_model_ref = None
                 self._early_exit_parity_model_fallback = model
-        key = (id(model), int(layer), tuple(int(d) for d in ids.shape))
-        if key in self._early_exit_parity:
-            return self._early_exit_parity[key]
-        early = self._early_exit_keys(model, ids, layer)
-        full = self._full_hook_keys(model, ids, layer)
+        base_key = (id(model), int(layer))
+        shape = tuple(int(d) for d in ids.shape)
+        parity_cache = (
+            self._early_exit_parity_fp16 if autocast_fp16
+            else self._early_exit_parity
+        )
+        shape_cache = (
+            self._early_exit_parity_fp16_shapes if autocast_fp16
+            else self._early_exit_parity_shapes
+        )
+        key = next(
+            (
+                cached_key for cached_key, cached_shape in shape_cache.items()
+                if cached_key[:2] == base_key and cached_shape == shape
+            ),
+            base_key,
+        )
+        if key in parity_cache and shape_cache.get(key) == shape:
+            return parity_cache[key]
+        if key in parity_cache:
+            key = (*base_key, shape)
+        if autocast_fp16:
+            early = self._early_exit_keys(model, ids, layer, autocast_fp16=True)
+            full = self._full_hook_keys(model, ids, layer, autocast_fp16=True)
+        else:
+            early = self._early_exit_keys(model, ids, layer)
+            full = self._full_hook_keys(model, ids, layer)
         diff = float((early - full).abs().max().detach().cpu().item())
         if not diff <= 1e-6:
             raise RuntimeError(
                 f"extract_keys early-exit parity {diff:.3e} > 1e-6 "
                 f"(layer {layer})"
             )
-        self._early_exit_parity[key] = diff
+        parity_cache[key] = diff
+        shape_cache[key] = shape
+        parity_cache.setdefault(base_key, diff)
+        shape_cache.setdefault(base_key, shape)
         return diff
 
     def key_cache_stats(self) -> dict[str, int]:
         return dict(self._key_cache_stats)
 
-    def extract_keys(self, model, ids, *, layer: int | None = None):
+    def extract_keys(
+        self, model, ids, *, layer: int | None = None, raw_inputs=None,
+        autocast_fp16: bool = False,
+    ):
         """Pooled frozen-base hidden state at ``proto_layer`` (no adapters).
 
         Adapter hooks stay attached for the whole run: a scoped
@@ -1337,7 +1417,11 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         )
         if current is not model:
             self._key_cache.clear()
+            self._key_cache_fp16.clear()
             self._early_exit_parity.clear()
+            self._early_exit_parity_fp16.clear()
+            self._early_exit_parity_shapes.clear()
+            self._early_exit_parity_fp16_shapes.clear()
             try:
                 self._key_cache_model_ref = weakref.ref(model)
                 self._key_cache_model_fallback = None
@@ -1359,11 +1443,13 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 if rows.dim() == 1:
                     rows = rows.unsqueeze(0)
                 row_count = int(rows.shape[0])
-                digests = self._window_digests(rows, layer)
+                cache_precision = bool(autocast_fp16)
+                cache = self._key_cache_fp16 if cache_precision else self._key_cache
+                digests = self._window_digests(rows, layer, raw_inputs=raw_inputs)
                 missing_unique: list[bytes] = []
                 seen: set[bytes] = set()
                 for digest in digests:
-                    if (layer, digest) not in self._key_cache and digest not in seen:
+                    if (layer, digest) not in cache and digest not in seen:
                         seen.add(digest)
                         missing_unique.append(digest)
                 first_row: dict[bytes, int] = {}
@@ -1371,36 +1457,60 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                     first_row.setdefault(digest, index)
                 fresh: dict[bytes, Any] = {}
                 if missing_unique:
-                    self._check_early_exit_parity(model, rows, layer)
+                    if autocast_fp16:
+                        self._check_early_exit_parity(
+                            model, rows, layer, autocast_fp16=True
+                        )
+                    else:
+                        self._check_early_exit_parity(model, rows, layer)
                     # One batched early-exit forward for this call's misses.
-                    unique_rows = torch.stack(
-                        [rows[first_row[digest]] for digest in missing_unique],
-                        dim=0,
+                    unique_rows = (
+                        rows
+                        if len(missing_unique) == row_count
+                        else torch.stack(
+                            [rows[first_row[digest]] for digest in missing_unique],
+                            dim=0,
+                        )
                     )
-                    computed = self._early_exit_keys(
-                        model, unique_rows, layer
-                    ).to(device="cpu", dtype=torch.float32)
+                    computed_gpu = self._early_exit_keys(
+                        model, unique_rows, layer, autocast_fp16=autocast_fp16
+                    ).to(device=rows.device, dtype=torch.float32)
+                    computed_cpu = computed_gpu.detach().to(
+                        device="cpu", dtype=torch.float32
+                    )
                     fresh = {
-                        digest: computed[position].clone()
+                        digest: computed_gpu[position]
                         for position, digest in enumerate(missing_unique)
                     }
-                out = [
-                    fresh[digest]
-                    if digest in fresh
-                    else self._key_cache[(layer, digest)]
-                    for digest in digests
-                ]
-                for digest, value in fresh.items():
-                    self._key_cache[(layer, digest)] = value
-                while len(self._key_cache) > self._key_cache_max:
-                    self._key_cache.pop(next(iter(self._key_cache)))
-                missing_set = set(missing_unique)
-                if out:
-                    keys = torch.stack(out, dim=0).to(
-                        device=rows.device, dtype=torch.float32
-                    )
+                hit_unique = list(dict.fromkeys(
+                    digest for digest in digests if digest not in fresh
+                ))
+                hit_cpu = (
+                    torch.stack([cache[(layer, digest)] for digest in hit_unique], dim=0)
+                    if hit_unique else None
+                )
+                if missing_unique and len(missing_unique) == row_count:
+                    # Common training path: every row missed and was unique.
+                    keys = computed_gpu
                 else:
-                    keys = torch.zeros((0, 0), dtype=torch.float32, device=rows.device)
+                    cached_device: dict[bytes, Any] = {}
+                    if hit_cpu is not None:
+                        hit_gpu = hit_cpu.to(device=rows.device, dtype=torch.float32)
+                        cached_device = dict(zip(hit_unique, hit_gpu.unbind(0)))
+                    out = [
+                        fresh[digest] if digest in fresh else cached_device[digest]
+                        for digest in digests
+                    ]
+                    keys = (
+                        torch.stack(out, dim=0)
+                        if out
+                        else torch.zeros((0, 0), dtype=torch.float32, device=rows.device)
+                    )
+                for position, digest in enumerate(missing_unique):
+                    cache[(layer, digest)] = computed_cpu[position].clone()
+                while len(cache) > self._key_cache_max:
+                    cache.pop(next(iter(cache)))
+                missing_set = set(missing_unique)
                 self._key_cache_stats["rows"] += row_count
                 self._key_cache_stats["hits"] += sum(
                     1 for digest in digests if digest not in missing_set
