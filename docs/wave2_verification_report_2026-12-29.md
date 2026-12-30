@@ -125,3 +125,19 @@ Global remaining budget at verification time: **`8/20` issues** (`12/20` reserve
 - **Targeted pytest** (extracted archive of `77105d66`): **`57 passed in 0.32s`**.
 - **Pairwise Mergeability (`77105d66` vs `#61–#67`):** **`7/7 CLEAN`**.
 - **Cleanup:** `v1-pr74-r3-astra` released; all `/tmp/v1_pr74_r3_*` and pairwise worktrees removed cleanly.
+
+## V1-S3-08: Round-5 Fuzz `src/` Observations (`origin/main` @ `3ff68a86`)
+
+**Verifier:** `codex/gpt-6.3-astra` (medium, `archlinux`). Strictly read-only (`0` issues/PRs filed, `0` edits to `src/` or `main`).  
+**Tally (6 observations):** **`4 CONFIRMED_REAL`**, **`1 PARTIAL`**, **`1 INTENTIONAL`**, **`0 FALSE_POSITIVE`**.
+
+| # | Observation | File:Line (`3ff68a86`) | Verdict | Rec. Priority | Repro Command & Actual Output | Minimal Fix |
+|---|---|---|---|---|---|---|
+| 1 | Custom `key_dim` conflicts with fixed record dimensions | `src/tmt3/store/slot_store.py:123-129,154,181`; `formats/lifelog.py:57,144-145,222` | **`PARTIAL`** | P3 | `SlotStore(key_dim=2).append(slot(1,2))` -> `SlotValidationError key_vector must have 384 dimensions, got 2`. Record format explicitly specifies 384; defect is the constructor contract. | Reject unsupported dimensions at construction using `KEY_DIM`. |
+| 2 | Quarantined entries consume buffer capacity | `src/tmt3/store/slot_store.py:362-374,382-387` | **`CONFIRMED_REAL`** | P2 | `b=SurpriseBuffer(1,s); b.add(1,10); s.quarantine([1]); b.add(2,1); print(len(b),b.items())` -> `1 []` (permanent loss of eligible candidate). | Purge blocked entries before capacity eviction and length reporting. |
+| 3 | Inconsistent `format_version` validation | `src/tmt3/formats/lifelog.py:175,214,278,309,333` | **`CONFIRMED_REAL`** | P2 | Both records, `validate()` then `from_dict(to_dict())` -> `True ok FormatVersionError` and `1.0 ok ok`. | Share strict integer version validation across constructors and readers, excluding `bool`. |
+| 4 | Episode digest & numeric validation incomplete | `src/tmt3/moe/sleep.py:61-71,81-84,103` | **`CONFIRMED_REAL`** | P2 | `replace(e,payload_sha256='z'*64).validate()` -> `None`; `[0]*64` -> `None`; NaN loss and Inf surprise -> `None`. | Require 64-char hex string and finite, non-boolean numeric metrics. |
+| 5 | Coercive sleep config permits regression bypass | `src/tmt3/moe/sleep.py:208-214,358,393-408` | **`CONFIRMED_REAL`** | **P1** | `SleepConfig(max_candidates=-.5,max_promotions=True,max_gate_bytes='1',regression_tol_bpb=float('nan'))` accepted; gate control -> `T3 nan 1 promoted T2` vs `T3 0 1 rolled_back None`. | Require finite thresholds and strictly typed nonnegative integer caps, excluding `bool`. |
+| 6 | T3 evidence produces T2 promoted metadata | `src/tmt3/moe/sleep.py:7-9,310,366,402-403,427` | **`INTENTIONAL`** | P3 | `run('T3',0,0)` -> `T3 0 0 promoted T2`; `run('T2',0,0)` -> `T2 0 0 quarantined None`. Per `docs/adr/0010-trust-tiers.md:23-24`, T2 = verified and T3 = documented-provenance corpora (`min_trust_tier` filters evidence, promoted expert gets verified status). | Document evidence-vs-expert trust distinction and add a regression test. |
+
+- **Cleanup:** `v1-s3-08-astra` released; temporary archive removed cleanly.
