@@ -716,6 +716,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             "rows": 0, "hits": 0, "misses": 0, "unique_computed": 0,
         }
         self._early_exit_parity: dict[tuple[Any, ...], float] = {}
+        self._early_exit_parity_fp16: dict[tuple[Any, ...], float] = {}
         self._early_exit_parity_model_ref = None
         self._early_exit_parity_model_fallback = None
 
@@ -840,7 +841,9 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 layers_folded.append(int(model_index))
         self._shared_folded = True
         self._key_cache.clear()
+        self._key_cache_fp16.clear()
         self._early_exit_parity.clear()
+        self._early_exit_parity_fp16.clear()
         return {
             "folded": True,
             "layers_folded": layers_folded,
@@ -1299,9 +1302,9 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 enabled=bool(autocast_fp16),
             ):
                 model(ids)
+                return captured["hidden"].mean(dim=1).detach().to(dtype=torch.float32)
         finally:
             handle.remove()
-        return captured["hidden"].mean(dim=1).detach()
 
     def _check_early_exit_parity(
         self, model, ids, layer: int, *, autocast_fp16: bool = False
@@ -1320,12 +1323,13 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             except TypeError:
                 self._early_exit_parity_model_ref = None
                 self._early_exit_parity_model_fallback = model
-        key = (
-            id(model), int(layer), tuple(int(d) for d in ids.shape),
-            bool(autocast_fp16),
+        key = (id(model), int(layer), tuple(int(d) for d in ids.shape))
+        parity_cache = (
+            self._early_exit_parity_fp16 if autocast_fp16
+            else self._early_exit_parity
         )
-        if key in self._early_exit_parity:
-            return self._early_exit_parity[key]
+        if key in parity_cache:
+            return parity_cache[key]
         early = self._early_exit_keys(model, ids, layer, autocast_fp16=autocast_fp16)
         full = self._full_hook_keys(model, ids, layer, autocast_fp16=autocast_fp16)
         diff = float((early - full).abs().max().detach().cpu().item())
@@ -1334,7 +1338,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 f"extract_keys early-exit parity {diff:.3e} > 1e-6 "
                 f"(layer {layer})"
             )
-        self._early_exit_parity[key] = diff
+        parity_cache[key] = diff
         return diff
 
     def key_cache_stats(self) -> dict[str, int]:
@@ -1367,6 +1371,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             self._key_cache.clear()
             self._key_cache_fp16.clear()
             self._early_exit_parity.clear()
+            self._early_exit_parity_fp16.clear()
             try:
                 self._key_cache_model_ref = weakref.ref(model)
                 self._key_cache_model_fallback = None
@@ -1424,22 +1429,19 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                         digest: computed_gpu[position]
                         for position, digest in enumerate(missing_unique)
                     }
-                    for position, digest in enumerate(missing_unique):
-                        cache[(layer, digest)] = computed_cpu[position].clone()
-                    while len(cache) > self._key_cache_max:
-                        cache.pop(next(iter(cache)))
+                hit_unique = list(dict.fromkeys(
+                    digest for digest in digests if digest not in fresh
+                ))
+                hit_cpu = (
+                    torch.stack([cache[(layer, digest)] for digest in hit_unique], dim=0)
+                    if hit_unique else None
+                )
                 if missing_unique and len(missing_unique) == row_count:
                     # Common training path: every row missed and was unique.
                     keys = computed_gpu
                 else:
-                    hit_unique = list(dict.fromkeys(
-                        digest for digest in digests if digest not in fresh
-                    ))
                     cached_device: dict[bytes, Any] = {}
-                    if hit_unique:
-                        hit_cpu = torch.stack(
-                            [cache[(layer, digest)] for digest in hit_unique], dim=0
-                        )
+                    if hit_cpu is not None:
                         hit_gpu = hit_cpu.to(device=rows.device, dtype=torch.float32)
                         cached_device = dict(zip(hit_unique, hit_gpu.unbind(0)))
                     out = [
@@ -1451,6 +1453,10 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                         if out
                         else torch.zeros((0, 0), dtype=torch.float32, device=rows.device)
                     )
+                for position, digest in enumerate(missing_unique):
+                    cache[(layer, digest)] = computed_cpu[position].clone()
+                while len(cache) > self._key_cache_max:
+                    cache.pop(next(iter(cache)))
                 missing_set = set(missing_unique)
                 self._key_cache_stats["rows"] += row_count
                 self._key_cache_stats["hits"] += sum(

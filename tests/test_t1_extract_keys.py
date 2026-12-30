@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+import math
 import sys
 from pathlib import Path
 
@@ -43,6 +45,8 @@ def test_raw_inputs_digest_matches_and_cache_keys_are_exact():
     stack._key_cache.clear()
     stack._key_cache_model_id = None
     keys_raw_path = stack.extract_keys(model, ids, layer=1, raw_inputs=raw)
+    assert (id(model), 1) in stack._early_exit_parity
+    assert all(len(key) == 2 for key in stack._early_exit_parity)
     assert torch.equal(keys_cpu_path, keys_raw_path)
     assert float((keys_cpu_path - keys_raw_path).abs().max()) == 0.0
     with pytest.raises(ValueError, match="shape"):
@@ -120,6 +124,9 @@ def test_fp16_cache_namespace_and_boundary_routing_probe(device_name):
     assert len(stack._key_cache_fp16) == len(raw)
     assert all(len(key) == 2 for key in stack._key_cache)
     assert fp32_keys.dtype == fp16_keys.dtype == torch.float32
+    assert (id(model), 1) in stack._early_exit_parity
+    assert (id(model), 1) in stack._early_exit_parity_fp16
+    assert inspect.signature(stack.extract_keys).parameters["autocast_fp16"].default is False
 
     # Build normalized centroids whose exact similarities straddle the router
     # threshold; compare assignment decisions using actual extracted keys.
@@ -138,8 +145,26 @@ def test_fp16_cache_namespace_and_boundary_routing_probe(device_name):
     flips = int((ref_slots != amp_slots).sum().item())
     # Expose deterministic metrics to pytest output on demand (-s).
     print(f"{device_name}: max_cosine_delta={delta:.9g} routing_flips={flips}")
-    assert delta >= 0.0
-    assert flips >= 0
+    assert isinstance(delta, float) and math.isfinite(delta)
+    assert type(flips) is int and 0 <= flips <= int(targets.numel())
+
+
+@requires_torch
+def test_mixed_hit_miss_eviction_preserves_requested_keys():
+    model = _model()
+    stack = arms.build_arm_stack(model, "B2_PROTO", seed=0)
+    raw = np.arange(4 * 32, dtype=np.uint8).reshape(4, 32)
+    ids = torch.from_numpy(raw.astype(np.int64))
+    stack._key_cache_max = 2
+    expected_new = stack.extract_keys(model, ids[2:4], layer=1, raw_inputs=raw[2:4])
+    stack._key_cache.clear()
+    stack._key_cache_model_id = id(model)
+    primed = stack.extract_keys(model, ids[:2], layer=1, raw_inputs=raw[:2])
+    mixed = stack.extract_keys(model, ids[[0, 2, 3]], layer=1, raw_inputs=raw[[0, 2, 3]])
+    expected = torch.cat((primed[:1], expected_new), dim=0)
+    assert torch.equal(mixed, expected)
+    assert float((mixed - expected).abs().max()) == 0.0
+    assert len(stack._key_cache) == 2
 
 
 @requires_torch
