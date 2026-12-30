@@ -194,3 +194,17 @@
 
 - **Exact pytest output:** safety **`6 passed in 0.78s`**; focused **`25 passed in 4.94s`**; combined **`1 failed, 51 passed in 14.99s`**.
 - **Cleanup:** `v1-pr67-r3-astra` released; scratch dirs removed cleanly.
+
+## Round-4 Final Certification: Draft PR `#67` (`V1-PR67-R4` @ `69cb907b`) — **`CERTIFIED`**
+
+**Scope:** PR `#67` (`origin/wip/swarm-s3-fuzz-evals` @ `69cb907bfee33c920603ab97988a2f1dbaa74aa8`, delta vs R3 `b0c84772`: `2 files, +7/-6`; `src/` diff vs `90d1e1b9`: **`0` bytes**; `merge-tree` vs `3ff68a86`: **`CLEAN`**).  
+**Verifier:** `codex/gpt-6.3-astra` (medium, `archlinux`).
+
+| Check | Evidence |
+|---|---|
+| R3 -> R4 diff | Only gradient tolerances (`tests/test_fuzz_caches_dispatch.py`) and report counts (`docs/fuzz_mutation_report_2026-12-29.md`). |
+| Seed `1551` repro | **`3/3 PASS`** on PyTorch `2.16.0+cpu` with `atol=rtol=1e-5`. Max abs grad diff: **`1.9073486328125e-06`** (`gate_B_r24`); max rel diff: `8.106445602606982e-05` (input grad). |
+| Original `1e-6` tol | Confirmed failure on `gate_B_r24` at `1e-6` (fp32 associativity). |
+| Full 6-file pytest | **`52 passed, 0 failed, 0 skipped in 14.49s`** (independently confirmed via JUnit XML). |
+| Report counts | Correct: `25` focused (`13` eval + `6` hardening + `6` safety), `27` fuzz, `52` combined. *(Minor non-blocking note: intro pytest command omits safety file.)* |
+| Cleanup | `v1-pr67-r4-astra` released; all `/tmp/v1_pr67_r4_*` scratch dirs removed cleanly. |
