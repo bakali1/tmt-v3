@@ -123,11 +123,13 @@ _IMPORTED_NGRAM_HASH_CACHE: OrderedDict[
 # Public-compatible alias pointing at the imported hash cache object.
 _NGRAM_HASH_CACHE = _IMPORTED_NGRAM_HASH_CACHE
 _NGRAM_CACHE_HAS_IMPORTED = False
-# Per-(train_sha, train_len, order, r) mapping domain -> [(slice_sha, slice_len)]
-# populated by evaluate_ce so t0_cache._restore can cross-check imported
-# snapshot scalars against point's recorded ngram_baseline_bpb values.
+# Per-(train_sha, train_len, order, r) mapping domain -> list of distinct
+# slice-group lists ``[[(slice_sha, slice_len), ...], ...]`` populated by
+# evaluate_ce so t0_cache._restore can cross-check imported snapshot scalars
+# against point's recorded ngram_baseline_bpb values even when two eval sets
+# (e.g. eval/probe.txt and eval_shift/probe.txt) share the same filename.
 _NGRAM_SCALAR_DOMAIN_KEYS: dict[
-    tuple[str, int, int, float], dict[str, list[tuple[str, int]]]
+    tuple[str, int, int, float], dict[str, list[list[tuple[str, int]]]]
 ] = {}
 _NGRAM_MAX_NLL = 700.0
 _NGRAM_CACHE_ENTRY_KEYS = frozenset({
@@ -220,7 +222,10 @@ def _record_ngram_domain_slices(
     bucket_key = (train_sha, train_len, MAX_ORDER, float(R))
     bucket = _NGRAM_SCALAR_DOMAIN_KEYS.setdefault(bucket_key, {})
     for dom, refs in domain_slices.items():
-        bucket[str(dom)] = list(refs)
+        groups = bucket.setdefault(str(dom), [])
+        group = list(refs)
+        if group not in groups:
+            groups.append(group)
 
 
 def _store_ngram_cache(key: tuple[bytes, bytes | None], value: float) -> None:
@@ -322,11 +327,13 @@ def export_ngram_cache(train_bytes: bytes | None) -> list[dict[str, Any]]:
     return entries
 
 
-def export_ngram_domains(train_bytes: bytes | None) -> dict[str, list[list[Any]]]:
-    """Export domain -> ``[[slice_sha256, slice_len], ...]`` for ``train_bytes``.
+def export_ngram_domains(train_bytes: bytes | None) -> dict[str, list[list[list[Any]]]]:
+    """Export domain -> list of slice-groups ``[[[slice_sha256, slice_len], ...], ...]``.
 
-    Contains no raw corpus bytes (ADR-0016). Used by ``t0_cache`` to bind
-    persisted per-slice n-gram scalars to ``point``'s recorded
+    Contains no raw corpus bytes (ADR-0016). Storing a list of slice-groups per
+    domain preserves distinct eval sets that share a probe filename (e.g.
+    ``eval/probe.txt`` and ``eval_shift/probe.txt``). Used by ``t0_cache`` to
+    bind persisted per-slice n-gram scalars to ``point``'s recorded
     ``ngram_baseline_bpb`` values.
     """
     train = None if train_bytes is None else _as_bytes(train_bytes)
@@ -334,8 +341,8 @@ def export_ngram_domains(train_bytes: bytes | None) -> dict[str, list[list[Any]]
     bucket_key = (target_sha, target_len, MAX_ORDER, float(R))
     bucket = _NGRAM_SCALAR_DOMAIN_KEYS.get(bucket_key, {})
     return {
-        dom: [[s_sha, int(s_len)] for s_sha, s_len in refs]
-        for dom, refs in bucket.items()
+        dom: [[[s_sha, int(s_len)] for s_sha, s_len in group] for group in groups]
+        for dom, groups in bucket.items()
     }
 
 
@@ -345,11 +352,14 @@ def import_ngram_cache(
     train_bytes: bytes | None,
     max_order: int,
     r: float,
+    strict: bool = False,
 ) -> int:
     """Validate and load persisted n-gram scalars into ``_IMPORTED_NGRAM_HASH_CACHE``.
 
     Invalid, malformed, overflowing, or mismatched entries are strictly
-    rejected/ignored without raising. Returns the count of valid entries
+    rejected/ignored without raising. When ``strict=True``, any malformed,
+    extra-field, or duplicate ``(slice_sha256, slice_len)`` entry rejects the
+    entire batch and imports 0 entries. Returns the count of valid entries
     imported.
     """
     global _NGRAM_CACHE_HAS_IMPORTED
@@ -364,12 +374,17 @@ def import_ngram_cache(
     train = None if train_bytes is None else _as_bytes(train_bytes)
     expected_train_sha, expected_train_len = _train_identity(train)
     expected_r = float(R)
-    imported = 0
+    validated: list[tuple[tuple[str, int, str, int, int, float], float]] = []
+    seen_idents: set[tuple[str, int]] = set()
 
     for entry in entries:
         if not isinstance(entry, Mapping):
+            if strict:
+                return 0
             continue
         if frozenset(entry.keys()) != _NGRAM_CACHE_ENTRY_KEYS:
+            if strict:
+                return 0
             continue
         s_sha = entry["slice_sha256"]
         s_len = entry["slice_len"]
@@ -380,25 +395,51 @@ def import_ngram_cache(
         nll = _is_valid_nll(entry["nll"])
 
         if not _is_sha256_hex(s_sha):
+            if strict:
+                return 0
             continue
         if not _is_exact_int(s_len) or s_len < 2:
+            if strict:
+                return 0
             continue
         if expected_train_len >= 0:
             if not _is_sha256_hex(t_sha) or t_sha != expected_train_sha:
+                if strict:
+                    return 0
                 continue
         else:
             if t_sha != "":
+                if strict:
+                    return 0
                 continue
         if not _is_exact_int(t_len) or t_len != expected_train_len:
+            if strict:
+                return 0
             continue
         if not _is_exact_int(order) or order != MAX_ORDER:
+            if strict:
+                return 0
             continue
         if r_val is None or r_val != expected_r:
+            if strict:
+                return 0
             continue
         if nll is None:
+            if strict:
+                return 0
             continue
 
+        ident = (s_sha, s_len)
+        if ident in seen_idents:
+            if strict:
+                return 0
+            continue
+        seen_idents.add(ident)
         hash_key = (s_sha, s_len, expected_train_sha, expected_train_len, MAX_ORDER, expected_r)
+        validated.append((hash_key, nll))
+
+    imported = 0
+    for hash_key, nll in validated:
         _IMPORTED_NGRAM_HASH_CACHE[hash_key] = nll
         _IMPORTED_NGRAM_HASH_CACHE.move_to_end(hash_key)
         while len(_IMPORTED_NGRAM_HASH_CACHE) > _NGRAM_HASH_CACHE_MAX_ENTRIES:

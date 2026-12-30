@@ -174,9 +174,11 @@ def _recorded_ngram_bpb_by_domain(point):
 
 
 def _ngram_entries_match_point(entries, domain_slices, point, *, expected_sha, expected_len):
+    if not isinstance(entries, list) or not entries:
+        return False
     recorded = _recorded_ngram_bpb_by_domain(point)
     if not recorded:
-        return True
+        return False
     if not isinstance(domain_slices, Mapping) or not domain_slices:
         return False
 
@@ -184,15 +186,17 @@ def _ngram_entries_match_point(entries, domain_slices, point, *, expected_sha, e
     for entry in entries:
         if not isinstance(entry, Mapping):
             return False
-        s_sha = entry.get("slice_sha256")
-        s_len = entry.get("slice_len")
-        t_sha = entry.get("train_sha256")
-        t_len = entry.get("train_len")
-        order = entry.get("order")
-        r_val = _safe_finite_float(entry.get("r"))
-        nll = _safe_finite_float(entry.get("nll"))
+        if frozenset(entry.keys()) != ce_ruler._NGRAM_CACHE_ENTRY_KEYS:
+            return False
+        s_sha = entry["slice_sha256"]
+        s_len = entry["slice_len"]
+        t_sha = entry["train_sha256"]
+        t_len = entry["train_len"]
+        order = entry["order"]
+        r_val = _safe_finite_float(entry["r"])
+        nll = _safe_finite_float(entry["nll"])
         if (
-            not isinstance(s_sha, str)
+            not ce_ruler._is_sha256_hex(s_sha)
             or type(s_len) is not int
             or s_len < 2
             or t_sha != expected_sha
@@ -207,32 +211,44 @@ def _ngram_entries_match_point(entries, domain_slices, point, *, expected_sha, e
             or not (0.0 <= nll <= 700.0)
         ):
             return False
-        by_slice[(s_sha, s_len)] = nll
+        ident = (s_sha, s_len)
+        if ident in by_slice:
+            return False
+        by_slice[ident] = nll
 
     log2 = math.log(2.0)
     covered: set[tuple[str, int]] = set()
-    for dom, refs in domain_slices.items():
+    for dom, groups in domain_slices.items():
         targets = recorded.get(str(dom))
-        if not targets or not isinstance(refs, list) or not refs:
+        if not targets or not isinstance(groups, list) or not groups:
             return False
-        nlls = []
-        for ref in refs:
-            if (
-                not isinstance(ref, list)
-                or len(ref) != 2
-                or not isinstance(ref[0], str)
-                or type(ref[1]) is not int
-            ):
+        remaining = list(targets)
+        for group in groups:
+            if not isinstance(group, list) or not group:
                 return False
-            ident = (ref[0], ref[1])
-            nll = by_slice.get(ident)
-            if nll is None:
+            nlls = []
+            for ref in group:
+                if (
+                    not isinstance(ref, list)
+                    or len(ref) != 2
+                    or not isinstance(ref[0], str)
+                    or type(ref[1]) is not int
+                ):
+                    return False
+                ident = (ref[0], ref[1])
+                nll = by_slice.get(ident)
+                if nll is None:
+                    return False
+                covered.add(ident)
+                nlls.append(nll)
+            mean_bpb = (sum(nlls) / len(nlls)) / log2
+            match_idx = next(
+                (idx for idx, target in enumerate(remaining) if abs(mean_bpb - target) <= 1e-9),
+                None,
+            )
+            if match_idx is None:
                 return False
-            covered.add(ident)
-            nlls.append(nll)
-        mean_bpb = (sum(nlls) / len(nlls)) / log2
-        if not any(abs(mean_bpb - target) <= 1e-9 for target in targets):
-            return False
+            remaining.pop(match_idx)
 
     return covered == set(by_slice.keys())
 
@@ -303,6 +319,7 @@ def _restore(snapshot, stack, model, torch, device, *, ngram=None, code_hash_val
                 train_bytes=ngram_bytes,
                 max_order=order,
                 r=r_val,
+                strict=True,
             )
     if stack.router.is_proto:
         slot = point["fw_retain_eval"]["routed_expert"]

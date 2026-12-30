@@ -344,7 +344,12 @@ def test_t0_cache_warm_restore_gives_zero_order8_calls_in_after_t1(tmp_path, mon
             "probes_eval_shift",
             "synth_fact_eval",
         )
-        return {k: {"status": "MEASURED", "val": 1.0} for k in names}
+        pt = {k: {"status": "MEASURED", "val": 1.0} for k in names}
+        pt["fw_retain_eval"] = {
+            "status": "MEASURED",
+            "ngram_baseline_bpb": {"d": cold_res.ngram_baseline["d"] / math.log(2.0)},
+        }
+        return pt
 
     stack = _DummyStack()
     code_h = "deadbeef" * 8
@@ -754,6 +759,151 @@ def test_same_process_contract_mismatch_clears_imported_scalars(tmp_path, monkey
         order8_calls = 0
         call()
         assert order8_calls == 3, f"{label} mismatch reused stale imported scalars!"
+
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+
+
+def test_t0_cache_rejects_duplicate_extra_field_tamper_and_missing_baseline(tmp_path):
+    """Astra P1 regression: duplicate + extra-field entry cannot bypass validation,
+    and missing recorded baselines in point cannot bypass validation.
+    """
+    import copy
+    from types import SimpleNamespace
+    from tmt3.cl import t0_cache
+
+    torch = pytest.importorskip("torch")
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+
+    rng = np.random.default_rng(7711)
+    ngram_train = rng.integers(0, 256, size=8192, dtype=np.uint8).tobytes()
+    slices = [
+        CESlice(domain="d", data=rng.integers(0, 256, size=20_001, dtype=np.uint8).tobytes())
+        for _ in range(3)
+    ]
+    model = _FixedModel()
+    res = evaluate_ce(model, slices, ngram_train=ngram_train)
+    expected_nll = ce_ruler._cached_ngram_nll(slices[0].data, ngram_train)
+
+    names = [
+        "T1_eval", "T2_eval", "T3_eval", "fw_retain_eval",
+        "probes_eval", "probes_eval_shift", "synth_fact_eval",
+    ]
+    point = {k: {"status": "MEASURED", "val": 1.0} for k in names}
+    point["fw_retain_eval"] = {
+        "status": "MEASURED",
+        "ngram_baseline_bpb": {"d": res.ngram_baseline["d"] / math.log(2.0)},
+    }
+    stack = SimpleNamespace(
+        d_model=4,
+        _key_cache={},
+        key_cache_stats=lambda: {"rows": 0, "hits": 0, "misses": 0, "unique_computed": 0},
+        router=SimpleNamespace(is_proto=False),
+        set_label_policy=lambda _: None,
+    )
+    snap = t0_cache._snapshot(point, stack, ngram=ngram_train, code_hash_value="code-dup")
+
+    # 1. Duplicate + extra-field bypass attempt: tamper entry 0 to 0.25 and append
+    # original entry 0 with extra=True. Must be rejected and import 0 entries!
+    dup_snap = copy.deepcopy(snap)
+    orig0 = copy.deepcopy(dup_snap["ngram_cache"]["entries"][0])
+    dup_snap["ngram_cache"]["entries"][0]["nll"] = 0.25
+    dup_snap["ngram_cache"]["entries"].append({**orig0, "extra": True})
+    ce_ruler._clear_ngram_cache()
+    t0_cache._restore(
+        dup_snap, stack, object(), torch, torch.device("cpu"),
+        ngram=ngram_train, code_hash_value="code-dup",
+    )
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 0
+    assert ce_ruler._cached_ngram_nll(slices[0].data, ngram_train) == expected_nll
+
+    # 2. Missing recorded baselines in point must NOT bypass validation.
+    no_base_snap = copy.deepcopy(snap)
+    no_base_snap["point"]["fw_retain_eval"] = {"status": "MEASURED", "val": 1.0}
+    no_base_snap["ngram_cache"]["entries"][0]["nll"] = 0.25
+    ce_ruler._clear_ngram_cache()
+    t0_cache._restore(
+        no_base_snap, stack, object(), torch, torch.device("cpu"),
+        ngram=ngram_train, code_hash_value="code-dup",
+    )
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 0
+
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+
+
+def test_t0_cache_preserves_distinct_probes_with_identical_filename(monkeypatch):
+    """Astra P1 regression: distinct eval/probe.txt and eval_shift/probe.txt sharing
+    the same domain filename must both survive export and restore with 0 warm calls.
+    """
+    from types import SimpleNamespace
+    from tmt3.cl import t0_cache
+
+    torch = pytest.importorskip("torch")
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+
+    rng = np.random.default_rng(7712)
+    ngram_train = rng.integers(0, 256, size=8192, dtype=np.uint8).tobytes()
+    eval_probe_slices = [
+        CESlice(domain="probe.txt", data=rng.integers(0, 256, size=20_001, dtype=np.uint8).tobytes())
+        for _ in range(3)
+    ]
+    shift_probe_slices = [
+        CESlice(domain="probe.txt", data=rng.integers(0, 256, size=20_001, dtype=np.uint8).tobytes())
+        for _ in range(3)
+    ]
+    model = _FixedModel()
+    res_eval = evaluate_ce(model, eval_probe_slices, ngram_train=ngram_train)
+    res_shift = evaluate_ce(model, shift_probe_slices, ngram_train=ngram_train)
+
+    names = [
+        "T1_eval", "T2_eval", "T3_eval", "fw_retain_eval",
+        "probes_eval", "probes_eval_shift", "synth_fact_eval",
+    ]
+    point = {k: {"status": "MEASURED", "val": 1.0} for k in names}
+    point["probes_eval"] = {
+        "status": "MEASURED",
+        "ngram_baseline_bpb": {"probe.txt": res_eval.ngram_baseline["probe.txt"] / math.log(2.0)},
+    }
+    point["probes_eval_shift"] = {
+        "status": "MEASURED",
+        "ngram_baseline_bpb": {"probe.txt": res_shift.ngram_baseline["probe.txt"] / math.log(2.0)},
+    }
+    stack = SimpleNamespace(
+        d_model=4,
+        _key_cache={},
+        key_cache_stats=lambda: {"rows": 0, "hits": 0, "misses": 0, "unique_computed": 0},
+        router=SimpleNamespace(is_proto=False),
+        set_label_policy=lambda _: None,
+    )
+    snap = t0_cache._snapshot(point, stack, ngram=ngram_train, code_hash_value="code-probe")
+    assert len(snap["ngram_cache"]["entries"]) == 6
+    assert len(snap["ngram_cache"]["domain_slices"]["probe.txt"]) == 2
+
+    ce_ruler._clear_ngram_cache()
+    _clear_train_table_cache()
+    t0_cache._restore(
+        snap, stack, object(), torch, torch.device("cpu"),
+        ngram=ngram_train, code_hash_value="code-probe",
+    )
+    assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 6
+
+    calls = 0
+    orig = ce_ruler.order8_nll
+
+    def counted(data, *, train=None):
+        nonlocal calls
+        calls += 1
+        return orig(data, train=train)
+
+    monkeypatch.setattr(ce_ruler, "order8_nll", counted)
+    warm_eval = evaluate_ce(model, eval_probe_slices, ngram_train=ngram_train)
+    warm_shift = evaluate_ce(model, shift_probe_slices, ngram_train=ngram_train)
+    assert calls == 0
+    assert warm_eval.ngram_baseline["probe.txt"] == res_eval.ngram_baseline["probe.txt"]
+    assert warm_shift.ngram_baseline["probe.txt"] == res_shift.ngram_baseline["probe.txt"]
 
     ce_ruler._clear_ngram_cache()
     _clear_train_table_cache()
