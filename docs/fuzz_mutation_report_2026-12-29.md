@@ -38,12 +38,12 @@ The previous baseline had 60/60 survivors because test modules prepend repositor
 ## Validation and source safety
 
 - `tools/run_ast_mutants.py --self-test`: PASS (2 killed, 1 survived; import shadowing check PASS).
-- Six requested pytest files: **24 passed, 0 skipped, 0 failed**.
+- **Pytest breakdown:** `24 passed` on the 3 focused non-Hypothesis files (`test_eval_v2plus.py`: 13, `test_mutation_hardening.py`: 6, `test_run_ast_mutants_safety.py`: 5) on `rima`/`archlinux`; `27 passed` on the 3 Hypothesis fuzz files (`test_fuzz_moe_cl.py`: 11, `test_fuzz_caches_dispatch.py`: 4, `test_fuzz_tools_manifests.py`: 12); **`51 passed, 0 failed`** combined across all 6 files on `archlinux` (with `hypothesis` installed).
 - Bash 3.2-compatible temporary secret scan: PASS (`check_secrets: OK`). `tools/check_secrets.sh` was not modified.
 - `git diff -- src/` was empty; mutant edits ran only in `/tmp` copies.
 
 ## V1-PR63-67 safety follow-up
 
-PR #67 (`9ef0fcd`) adds AST mutant runner safety checks and mutation hardening tests. `tests/test_run_ast_mutants_safety.py` was included in the CPU-only verification. The six requested pytest files completed with **24 passed, 0 skipped, 0 failed**. `tools/run_ast_mutants.py --self-test` passed (2 killed, 1 survived, 0 timeout, 0 syntax errors; import shadowing check PASS). The post-hardening R1 recheck did not confirm 60/60 in this environment: the `ce_ruler.py` run reported **12 killed / 0 survived / 3 timeout / 0 syntax errors**, with `invalid=0`. The full four-module rerun was stopped after it exceeded the quick-run window; its completed router result was **13 killed / 0 survived / 2 timeout / 0 syntax errors**, and package was **15 / 0 / 0 / 0**. The existing cache result remains **15 / 0 / 0 / 0**.
+PR #67 (`9ef0fcd`) adds AST mutant runner safety checks and mutation hardening tests. `tests/test_run_ast_mutants_safety.py` was included in the CPU-only verification (`24 passed` across the 3 focused non-Hypothesis files on `rima`/`archlinux`: 13 eval + 6 hardening + 5 safety; `27 passed` across the 3 Hypothesis fuzz files; **`51 passed, 0 failed`** combined across all 6 files on `archlinux`). `tools/run_ast_mutants.py --self-test` passed (2 killed, 1 survived, 0 timeout, 0 syntax errors; import shadowing check PASS). The post-hardening R1 recheck did not confirm 60/60 in this environment: the `ce_ruler.py` run reported **12 killed / 0 survived / 3 timeout / 0 syntax errors**, with `invalid=0`. The full four-module rerun was stopped after it exceeded the quick-run window; its completed router result was **13 killed / 0 survived / 2 timeout / 0 syntax errors**, and package was **15 / 0 / 0 / 0**. The existing cache result remains **15 / 0 / 0 / 0**.
 
 `git diff 90d1e1b9..HEAD -- src/` was empty, and `bash tools/check_secrets.sh` passed.
