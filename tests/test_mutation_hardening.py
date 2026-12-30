@@ -88,6 +88,12 @@ def test_ce_ruler_boundaries_and_aggregation():
             ce.validate_ruler_config(count, 3)
     mean, se = ce._mean_se([1.0, 2.0, 3.0])
     assert mean == pytest.approx(2.0) and se > 0
+    table = ce.TableByteModel(
+        contexts=np.array([0], dtype=np.uint64),
+        table=np.zeros((1, ce.VOCAB), dtype=np.float64),
+    )
+    assert table.logprobs(b"").shape == (0, ce.VOCAB)
+    assert table.logprobs(b"a").shape == (1, ce.VOCAB)
 
 
 def test_ce_ruler_ngram_cache_exact_limit_and_accounting(monkeypatch):
@@ -158,13 +164,22 @@ def test_t0_cache_fingerprint_and_sdpa_getter_contract(tmp_path):
     class _Config:
         marker: int = 1
 
+    def _model_buffers(moe_val: float, layer_val: float):
+        return [
+            ("moe.hidden", torch.tensor([moe_val], dtype=torch.float32)),
+            ("layer.scale", torch.tensor([layer_val], dtype=torch.float32)),
+        ]
+
     stack = SimpleNamespace(
         config=_Config(), router=SimpleNamespace(config=_Config()),
-        named_parameters=lambda: [], named_buffers=lambda: [],
+        named_parameters=lambda: [],
+        named_buffers=lambda: [
+            ("moe.stack.hidden", torch.tensor([1.0], dtype=torch.float32))
+        ],
     )
     model = SimpleNamespace(
         training=False, named_parameters=lambda: [],
-        named_buffers=lambda: [("moe.hidden", np.asarray([1.0], dtype=np.float32))],
+        named_buffers=lambda: _model_buffers(1.0, 1.0),
     )
     corpus = SimpleNamespace(
         task_eval_bytes=lambda task: task.encode(), fw_retain_bytes=b"retain",
@@ -182,5 +197,15 @@ def test_t0_cache_fingerprint_and_sdpa_getter_contract(tmp_path):
         ruler_version="v", n_slices=3, substrate="s", arm="a", anchor_sha="anchor",
     )
     first = cache.fingerprint(**common)
-    model.named_buffers = lambda: [("moe.hidden", np.asarray([2.0], dtype=np.float32))]
+    # Excluded model-level MoE buffers do not invalidate the fingerprint.
+    model.named_buffers = lambda: _model_buffers(2.0, 1.0)
     assert cache.fingerprint(**common) == first
+    # Positive control: a non-MoE model buffer is included and verified.
+    model.named_buffers = lambda: _model_buffers(1.0, 2.0)
+    assert cache.fingerprint(**common) != first
+    # Positive control: stack MoE buffers are included even with moe.* names.
+    model.named_buffers = lambda: _model_buffers(1.0, 1.0)
+    stack.named_buffers = lambda: [
+        ("moe.stack.hidden", torch.tensor([2.0], dtype=torch.float32))
+    ]
+    assert cache.fingerprint(**common) != first

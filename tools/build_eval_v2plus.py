@@ -480,8 +480,8 @@ def build_manifest(
         str(name): bytes(blob) for name, blob in domain_blobs.items()
     }
     for label, blob in train.items():
-        if not isinstance(blob, (bytes, bytearray)):
-            raise TypeError(f"train blob {label!r} must be bytes")
+        if not blob:
+            raise ValueError(f"train blob {label!r} must not be empty")
     for name, blob in domains.items():
         if len(blob) < layout.total_bytes:
             raise LayoutError(

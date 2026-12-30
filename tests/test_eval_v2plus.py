@@ -179,6 +179,13 @@ def test_insufficient_domain_blob_rejected():
         b.build_manifest(train, short, seed=0)
 
 
+def test_empty_train_blob_rejected():
+    layout = b.plan_domain_layout()
+    domain = {"T1": _blob(30, "empty-train-domain", layout.total_bytes)}
+    with pytest.raises(ValueError, match="must not be empty"):
+        b.build_manifest({"train_0": b""}, domain, seed=0)
+
+
 def test_overlap_exact_against_train_and_between_slices_rejected():
     layout = b.plan_domain_layout()
     domain = _blob(5, "exact-domain", layout.total_bytes)
@@ -289,6 +296,7 @@ def test_determinism_across_seeds():
     train = {"train_0": _blob(18, "det-train", 65_537)}
     domain = {"T1": _blob(19, "det-domain", layout.total_bytes)}
     probe_hashes = {}
+    reference = None
     for seed in (0, 1, 7):
         first = b.build_manifest(train, domain, seed=seed)
         second = b.build_manifest(train, domain, seed=seed)
@@ -299,11 +307,17 @@ def test_determinism_across_seeds():
             second, sort_keys=True
         )
         probe_hashes[seed] = first["suites"]["e49"]["probe_sha256"]
-        # CE/routing offsets are seed-independent; only E49 probe bytes and
-        # manifest seed pins change.
-        assert first["suites"]["ce"]["n16"]["per_domain"]["T1"]["slices"] == (
-            second["suites"]["ce"]["n16"]["per_domain"]["T1"]["slices"]
-        )
+        # CE/routing offsets are seed-independent; compare genuinely distinct
+        # seeds rather than two manifests built with the same seed.
+        if reference is None:
+            reference = first
+        else:
+            assert first["seed"] != reference["seed"]
+            assert first["suites"]["ce"] == reference["suites"]["ce"]
+            assert (
+                first["suites"]["routing_stress"]
+                == reference["suites"]["routing_stress"]
+            )
     assert len(set(probe_hashes.values())) == 3
 
 

@@ -103,10 +103,11 @@ def _is_subpath(child: Path, parent: Path) -> bool:
 
 def _validate_workdir(workdir: Path, repo_root: Path) -> Path:
     resolved = workdir.resolve()
-    if _is_subpath(resolved, repo_root):
+    repo_resolved = repo_root.resolve()
+    if _is_subpath(resolved, repo_resolved) or _is_subpath(repo_resolved, resolved):
         raise ValueError(
-            f"Refusing to use --workdir inside git repository root: {resolved} "
-            f"(repo root: {repo_root})"
+            f"Refusing to use --workdir that is inside, equal to, or an ancestor of "
+            f"the git repository root: {resolved} (repo root: {repo_resolved})"
         )
     allowed_roots = [Path("/tmp").resolve(), Path(tempfile.gettempdir()).resolve()]
     if any(resolved == root for root in allowed_roots):
@@ -117,6 +118,57 @@ def _validate_workdir(workdir: Path, repo_root: Path) -> Path:
         raise ValueError(
             f"Refusing to use --workdir outside temp directories ({allowed_roots}): {resolved}"
         )
+    return resolved
+
+
+def _validate_module_path(
+    module_rel: str,
+    repo_root: Path,
+    mutant_src_root: Optional[Path] = None,
+) -> Tuple[Path, Optional[Path]]:
+    """Validate a module path cannot escape repo_root or the copied mutant tree."""
+    raw = Path(module_rel)
+    if not module_rel or raw.is_absolute() or ".." in raw.parts:
+        raise ValueError(f"Invalid module path (absolute or traversal): {module_rel!r}")
+
+    repo_resolved = repo_root.resolve()
+    repo_module = (repo_root / raw).resolve()
+    if repo_module == repo_resolved or not _is_subpath(repo_module, repo_resolved):
+        raise ValueError(
+            f"Module path escapes repo root: {module_rel!r} -> {repo_module} "
+            f"(repo root: {repo_resolved})"
+        )
+
+    mutant_file: Optional[Path] = None
+    if mutant_src_root is not None:
+        mutant_root_resolved = mutant_src_root.resolve()
+        rel = Path(*raw.parts[1:]) if raw.parts and raw.parts[0] == "src" else raw
+        mutant_file = (mutant_root_resolved / rel).resolve()
+        if mutant_file == mutant_root_resolved or not _is_subpath(
+            mutant_file, mutant_root_resolved
+        ):
+            raise ValueError(
+                f"Module path escapes copied mutant source root: {module_rel!r} -> "
+                f"{mutant_file} (mutant root: {mutant_root_resolved})"
+            )
+    return repo_module, mutant_file
+
+
+def _validate_output_path(output: str, repo_root: Path) -> Path:
+    """Validate --output resolves to a .json file outside repo src/."""
+    if not output or not output.strip():
+        raise ValueError("--output must not be empty")
+    raw = Path(output)
+    resolved = raw.resolve()
+    if raw.suffix.lower() != ".json" or resolved.suffix.lower() != ".json":
+        raise ValueError(
+            f"--output must resolve to a .json file (never .jsonl or .py): {raw}"
+        )
+    if resolved.exists() and resolved.is_dir():
+        raise ValueError(f"--output must be a file path, not a directory: {resolved}")
+    repo_src = (repo_root / "src").resolve()
+    if _is_subpath(resolved, repo_src):
+        raise ValueError(f"--output must not be inside repo src/: {resolved}")
     return resolved
 
 
@@ -392,6 +444,16 @@ def _run_mutant(
     cwd: Path,
     extra_pythonpath: Sequence[Path],
 ) -> MutantResult:
+    mutant_root_resolved = mutant_src_root.resolve()
+    mutant_resolved = mutant_file.resolve()
+    if mutant_resolved == mutant_root_resolved or not _is_subpath(
+        mutant_resolved, mutant_root_resolved
+    ):
+        raise ValueError(
+            f"Refusing to mutate file outside copied mutant source root: {mutant_file} "
+            f"(mutant root: {mutant_root_resolved})"
+        )
+
     try:
         mutated_src = apply_mutant_source(orig_source, site)
         compile(mutated_src, str(mutant_file), "exec")
@@ -408,74 +470,80 @@ def _run_mutant(
             detail=f"{type(exc).__name__}: {exc}",
         )
 
-    mutant_file.write_text(mutated_src, encoding="utf-8")
-    env = os.environ.copy()
-    hook_dir = _install_import_hook(mutant_src_root)
-    pp_parts = [str(hook_dir), str(mutant_src_root)] + [str(p) for p in extra_pythonpath]
-    if env.get("PYTHONPATH"):
-        pp_parts.append(env["PYTHONPATH"])
-    env["PYTHONPATH"] = os.pathsep.join(pp_parts)
-    env["TMT3_MUTANT_ROOT"] = str(mutant_src_root)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-
-    cmd = [python_exe, "-m", "pytest", "-q", "--no-header", "-x", *tests]
+    orig_bytes = mutant_file.read_bytes()
     try:
-        # Verify that even a legacy test-side sys.path.insert(0, repo/src) cannot
-        # redirect tmt3 imports away from the isolated mutant tree.
-        if (mutant_src_root / "tmt3").is_dir():
-            sanity = subprocess.run(
-                [python_exe, "-c", "import sys; sys.path.insert(0, %r); import tmt3.moe.router as m; print(m.__file__)" % str(_repo_root() / "src")],
-                cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, timeout=timeout_sec,
-            )
-            if sanity.returncode != 0 or not _is_subpath(Path(sanity.stdout.strip()), mutant_src_root):
-                return MutantResult(
-                    id=site.id, module=site.module, lineno=site.lineno, col=site.col,
-                    op=site.op, before=site.before, after=site.after, status="invalid",
-                    returncode=sanity.returncode,
-                    detail=f"mutant import shadowing sanity check failed: {sanity.stdout.strip()[:200]}",
-                )
+        mutant_file.write_text(mutated_src, encoding="utf-8")
+        hook_dir = _install_import_hook(mutant_src_root)
+        env = os.environ.copy()
+        pp_parts = [str(hook_dir), str(mutant_src_root)] + [str(p) for p in extra_pythonpath]
+        if env.get("PYTHONPATH"):
+            pp_parts.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(pp_parts)
+        env["TMT3_MUTANT_ROOT"] = str(mutant_src_root)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
 
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=timeout_sec,
-        )
-        if proc.returncode == 0:
-            status = "survived"
-        else:
-            status = "killed"
-        detail = (proc.stdout or "").strip().splitlines()[-1] if proc.stdout else ""
-        return MutantResult(
-            id=site.id,
-            module=site.module,
-            lineno=site.lineno,
-            col=site.col,
-            op=site.op,
-            before=site.before,
-            after=site.after,
-            status=status,
-            returncode=proc.returncode,
-            detail=detail[:240],
-        )
-    except subprocess.TimeoutExpired:
-        return MutantResult(
-            id=site.id,
-            module=site.module,
-            lineno=site.lineno,
-            col=site.col,
-            op=site.op,
-            before=site.before,
-            after=site.after,
-            status="timeout",
-            detail=f"exceeded {timeout_sec}s",
-        )
+        cmd = [python_exe, "-m", "pytest", "-q", "--no-header", "-x", *tests]
+        try:
+            # Verify that even a legacy test-side sys.path.insert(0, repo/src) cannot
+            # redirect tmt3 imports away from the isolated mutant tree.
+            if (mutant_src_root / "tmt3").is_dir():
+                sanity = subprocess.run(
+                    [python_exe, "-c", "import sys; sys.path.insert(0, %r); import tmt3.moe.router as m; print(m.__file__)" % str(_repo_root() / "src")],
+                    cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=timeout_sec,
+                )
+                if sanity.returncode != 0 or not _is_subpath(Path(sanity.stdout.strip()), mutant_src_root):
+                    return MutantResult(
+                        id=site.id, module=site.module, lineno=site.lineno, col=site.col,
+                        op=site.op, before=site.before, after=site.after, status="invalid",
+                        returncode=sanity.returncode,
+                        detail=f"mutant import shadowing sanity check failed: {sanity.stdout.strip()[:200]}",
+                    )
+
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cwd),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=timeout_sec,
+            )
+            if proc.returncode == 0:
+                status = "survived"
+            elif proc.returncode == 1:
+                status = "killed"
+            else:
+                # pytest 2/3/4/5: interrupted, internal error, usage error
+                # (e.g. missing test file), or no tests collected.
+                status = "invalid"
+            detail = (proc.stdout or "").strip().splitlines()[-1] if proc.stdout else ""
+            return MutantResult(
+                id=site.id,
+                module=site.module,
+                lineno=site.lineno,
+                col=site.col,
+                op=site.op,
+                before=site.before,
+                after=site.after,
+                status=status,
+                returncode=proc.returncode,
+                detail=detail[:240],
+            )
+        except subprocess.TimeoutExpired:
+            return MutantResult(
+                id=site.id,
+                module=site.module,
+                lineno=site.lineno,
+                col=site.col,
+                op=site.op,
+                before=site.before,
+                after=site.after,
+                status="timeout",
+                detail=f"exceeded {timeout_sec}s",
+            )
     finally:
-        mutant_file.write_text(orig_source, encoding="utf-8")
+        mutant_file.write_bytes(orig_bytes)
 
 
 def _summarize(results: Sequence[MutantResult]) -> Dict[str, object]:
@@ -671,25 +739,35 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
 
-    if args.output and args.output.lower().endswith(".jsonl"):
-        print("ERROR: --output must be a .json file, never .jsonl", file=sys.stderr)
-        return 2
+    repo_root = _repo_root()
+    out_path: Optional[Path] = None
+    if args.output:
+        try:
+            out_path = _validate_output_path(args.output, repo_root)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
 
     if args.self_test:
         return _run_self_test(args.python, args.timeout)
 
-    repo_root = _repo_root()
     modules = [m.strip() for m in args.modules.split(",") if m.strip()]
     extra_tests: List[str] = []
     for item in args.extra_tests:
         extra_tests.extend(t.strip() for t in item.split(",") if t.strip())
 
+    module_paths: Dict[str, Path] = {}
     all_sites: List[MutantSite] = []
     for mod in modules:
-        mod_path = repo_root / mod
+        try:
+            mod_path, _ = _validate_module_path(mod, repo_root)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
         if not mod_path.is_file():
             print(f"ERROR: module not found: {mod_path}", file=sys.stderr)
             return 2
+        module_paths[mod] = mod_path
         source = mod_path.read_text(encoding="utf-8")
         sites = discover_mutants(mod, source, args.max_per_module)
         all_sites.extend(sites)
@@ -707,10 +785,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"TOTAL: {len(all_sites)} mutants across {len(modules)} module(s)")
         return 0
 
-    workdir = _validate_workdir(Path(args.workdir), repo_root)
-    if workdir.exists():
-        shutil.rmtree(workdir)
-    workdir.mkdir(parents=True, exist_ok=True)
+    base_workdir = _validate_workdir(Path(args.workdir), repo_root)
+    base_workdir.mkdir(parents=True, exist_ok=True)
+    base_workdir = _validate_workdir(base_workdir, repo_root)
+    # Create a fresh, uniquely owned directory; never rmtree a caller-provided path.
+    workdir = _validate_workdir(
+        Path(tempfile.mkdtemp(prefix="run-", dir=str(base_workdir))), repo_root
+    )
     mutant_src_root = workdir / "src"
     shutil.copytree(repo_root / "src", mutant_src_root)
 
@@ -718,14 +799,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if _is_subpath(mutant_src_root, repo_root):
         raise RuntimeError(f"Safety check failed: {mutant_src_root} is inside {repo_root}")
 
-    results: List[MutantResult] = []
+    module_plan: List[Tuple[str, Path, Path]] = []
     for mod in modules:
-        mod_rel = Path(mod)
-        if mod_rel.parts and mod_rel.parts[0] == "src":
-            mutant_file = mutant_src_root / Path(*mod_rel.parts[1:])
-        else:
-            mutant_file = mutant_src_root / mod_rel
-        orig_source = (repo_root / mod).read_text(encoding="utf-8")
+        try:
+            _, mutant_file = _validate_module_path(mod, repo_root, mutant_src_root)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        assert mutant_file is not None
+        module_plan.append((mod, module_paths[mod], mutant_file))
+
+    results: List[MutantResult] = []
+    for mod, mod_path, mutant_file in module_plan:
+        orig_source = mod_path.read_text(encoding="utf-8")
         tests = list(DEFAULT_MODULE_TESTS.get(mod, [])) + extra_tests
         mod_sites = [s for s in all_sites if s.module == mod]
         if not tests:
@@ -761,8 +847,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"[{res.status}] {res.id}")
 
     report = _summarize(results)
-    if args.output:
-        out_path = Path(args.output)
+    if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(f"Wrote JSON report to {out_path}")
@@ -770,7 +855,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     s = report["summary"]
     print(
         f"SUMMARY: total={s['total']} killed={s['killed']} survived={s['survived']} "
-        f"timeout={s['timeout']} syntax_error={s['syntax_error']} kill_rate={s['kill_rate']}"
+        f"timeout={s['timeout']} syntax_error={s['syntax_error']} "
+        f"invalid={s['invalid']} kill_rate={s['kill_rate']}"
     )
     return 0
 
