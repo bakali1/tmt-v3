@@ -604,17 +604,86 @@ def _effective_train(s: CESlice, train_data: Any) -> bytes | None:
     return _as_bytes(train_data)
 
 
+def _maximal_common_span_length(
+    a: bytes, b: bytes, apos: int, bpos: int, w: int, cap: int
+) -> int:
+    """Longest common substring through the aligned window
+    ``a[apos:apos + w] == b[bpos:bpos + w]``.
+
+    Each side is extended byte by byte; ``cap`` bounds how far either side
+    may extend, which is all the caller needs to know whether the span
+    reaches ``k``.
+    """
+    left = 0
+    while (
+        left < cap
+        and apos - left > 0
+        and bpos - left > 0
+        and a[apos - left - 1] == b[bpos - left - 1]
+    ):
+        left += 1
+    right = 0
+    while (
+        right < cap
+        and apos + w + right < len(a)
+        and bpos + w + right < len(b)
+        and a[apos + w + right] == b[bpos + w + right]
+    ):
+        right += 1
+    return left + w + right
+
+
+def _has_interior_byte_overlap(
+    a: bytes, b: bytes, k: int = OVERLAP_ANCHOR_BYTES
+) -> bool:
+    """Return True if ``a`` and ``b`` share a common substring of length >= ``k``.
+
+    No boundary anchor is required: any common substring of length >= ``k``
+    contains a window of length ``w = max(1, k // 2)`` that starts at an
+    offset of ``a`` on the ``w``-stride (a span of length >= ``k`` cannot
+    dodge every ``w``-aligned window of length ``w`` inside it), so sampling
+    ``a``'s windows at step ``w`` and confirming the full span >= ``k``
+    gives 100% recall for overlaps >= ``k`` while random-byte matches stay
+    at (negligible) false positives: a stray ``w``-byte match only counts
+    once it extends to a common span of >= ``k`` bytes.
+    """
+    k = int(k)
+    if k <= 0 or len(a) < k or len(b) < k:
+        return False
+    w = max(1, k // 2)
+    n = len(a)
+    p = 0
+    while p + w <= n:
+        chunk = a[p:p + w]
+        idx = b.find(chunk)
+        while idx != -1:
+            if _maximal_common_span_length(a, b, p, idx, w, k) >= k:
+                return True
+            idx = b.find(chunk, idx + 1)
+        p += w
+    return False
+
+
 def _has_partial_byte_overlap(a: bytes, b: bytes, anchor: int = OVERLAP_ANCHOR_BYTES) -> bool:
-    """Return True if ``a`` and ``b`` share a boundary anchor of ``anchor`` bytes."""
+    """Return True if ``a`` and ``b`` share ``anchor`` bytes.
+
+    Boundary anchors (head/tail windows of ``anchor`` bytes) are checked
+    first; interior-only common windows of length >= ``anchor`` are caught
+    by :func:`_has_interior_byte_overlap`.
+    """
     k = min(int(anchor), len(a), len(b))
     if k <= 0:
         return False
-    return (
+    if (
         a[:k] in b
         or a[-k:] in b
         or b[:k] in a
         or b[-k:] in a
-    )
+    ):
+        return True
+    if len(a) >= int(anchor) and len(b) >= int(anchor):
+        return _has_interior_byte_overlap(a, b, int(anchor))
+    return False
 
 
 def _overlap_guard(
@@ -635,11 +704,17 @@ def _overlap_guard(
                 f"{s.domain!r}: overlapping slices make the SE dishonest")
         seen[data] = s.domain
         train = _effective_train(s, train_data)
-        if train is not None and data in train:
-            raise OverlapError(
-                f"slice {s.domain!r} is reachable from the training bytes: "
-                "reserving bytes you also train on measures memorization, "
-                "not generalization")
+        if train is not None:
+            if data in train:
+                raise OverlapError(
+                    f"slice {s.domain!r} is reachable from the training bytes: "
+                    "reserving bytes you also train on measures memorization, "
+                    "not generalization")
+            if _has_partial_byte_overlap(data, train):
+                raise OverlapError(
+                    f"slice {s.domain!r} has partial byte overlap with the "
+                    "training bytes: reserving bytes that overlap training "
+                    "data measures memorization, not generalization")
         if mode == SLICE_MODE_DISJOINT:
             has_span = s.start is not None and s.end is not None
             if has_span:

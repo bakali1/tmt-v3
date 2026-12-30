@@ -414,10 +414,10 @@ def _split(n: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
     return idx[:n_train], idx[n_train:]
 
 
-def _se_per_byte(p: float, n: int) -> float:
+def _se_per_byte(p: float, n: int, *, n_test: int | None = None) -> float:
     """SE of a per-byte rate over the test half."""
-    n_test = max(1, n - max(4, n // 2))
-    return float(math.sqrt(max(p * (1.0 - p), 0.0) / n_test))
+    denom = max(1, int(n_test)) if n_test is not None else max(1, n - max(4, n // 2))
+    return float(math.sqrt(max(p * (1.0 - p), 0.0) / denom))
 
 
 def coverage_report(targets: np.ndarray, train_rows: np.ndarray,
@@ -634,7 +634,7 @@ def make_fitted_cell(name: str, states: np.ndarray, targets: np.ndarray,
         "split_over": "board_facts",
         "per_byte": fit["per_byte"],
         "exact4": fit["exact4"],
-        "se_per_byte": _se_per_byte(fit["per_byte"], len(Y)),
+        "se_per_byte": _se_per_byte(fit["per_byte"], len(Y), n_test=fit["n_test"]),
         "lam": fit["lam"],
         "null_per_byte": null["per_byte"],
         "null_exact4": null["exact4"],
