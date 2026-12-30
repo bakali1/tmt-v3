@@ -467,7 +467,7 @@ def test_proto_assign_threshold_boundary_and_ties(device: torch.device) -> None:
 
 @pytest.mark.parametrize("device", _devices())
 def test_proto_assign_batch_invariant_reduction_order(device: torch.device) -> None:
-    """Regression: B=2 must match B=1 and pre-T1-C mv reduction order (slot 0)."""
+    """Regression: B=2 must match B=1 and pre-T1-C reference mv reduction order."""
     d = 32
     c0 = torch.zeros(d, device=device)
     c0[:4] = torch.tensor([1.0, 2.0, 1.0, 3.0], device=device)
@@ -484,7 +484,8 @@ def test_proto_assign_batch_invariant_reduction_order(device: torch.device) -> N
         )
         r1 = MoERouter(d, rc).to(device)
         r2 = MoERouter(d, rc).to(device)
-        for r in (r1, r2):
+        r_ref = MoERouter(d, rc).to(device)
+        for r in (r1, r2, r_ref):
             r.seed_centroid(0, c0, stage="s0", step=0, source="seed")
             r.seed_centroid(1, c1, stage="s0", step=0, source="seed")
 
@@ -495,12 +496,14 @@ def test_proto_assign_batch_invariant_reduction_order(device: torch.device) -> N
         }
         idx1 = r1.proto_assign(q.unsqueeze(0), update=update)
         idx2 = r2.proto_assign(q.unsqueeze(0).repeat(2, 1), update=update)
+        idx_ref = _reference_proto_assign(r_ref, q.unsqueeze(0), update=update)
+        expected = idx_ref.cpu().tolist()
         assert idx1.device == q.device
         assert idx2.device == q.device
-        assert idx1.cpu().tolist() == [[0]]
-        assert idx2.cpu().tolist() == [[0], [0]]
-        assert r1._last_proto_slots == [0]
-        assert r2._last_proto_slots == [0, 0]
+        assert idx1.cpu().tolist() == expected
+        assert idx2.cpu().tolist() == expected * 2
+        assert r1._last_proto_slots == [expected[0][0]]
+        assert r2._last_proto_slots == [expected[0][0], expected[0][0]]
         ptrs_after = {
             name: int(buf.data_ptr())
             for name, buf in r2.named_buffers()
