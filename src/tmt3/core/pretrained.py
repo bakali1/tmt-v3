@@ -440,6 +440,12 @@ if torch is not None:  # pragma: no branch - the classes exist iff torch does
         def from_dict(cls, raw: Mapping) -> "PretrainedConfig":
             hidden = int(raw["hidden_size"])
             heads = int(raw["num_attention_heads"])
+            if "head_dim" in raw:
+                head_dim = raw["head_dim"]
+                if head_dim is None:
+                    raise ValueError("head_dim must be a positive integer, got None")
+            else:
+                head_dim = None
             return cls(
                 vocab_size=int(raw["vocab_size"]),
                 hidden_size=hidden,
@@ -451,7 +457,7 @@ if torch is not None:  # pragma: no branch - the classes exist iff torch does
                 rms_norm_eps=float(raw.get("rms_norm_eps", 1e-6)),
                 rope_theta=float(raw.get("rope_theta", 10000.0)),
                 model_type=str(raw.get("model_type", "llama")),
-                head_dim=raw.get("head_dim"),
+                head_dim=head_dim,
             )
 
     class _RMSNorm(nn.Module):

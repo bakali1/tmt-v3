@@ -1118,15 +1118,51 @@ def _restore_resume_checkpoint(
             f"missing parameters {missing[:5]}{'...' if len(missing) > 5 else ''}, "
             f"unknown parameters {unknown[:5]}{'...' if len(unknown) > 5 else ''}"
         )
-    with torch.no_grad():
-        for name, param in named.items():
-            value = torch.from_numpy(np.array(payload.params[name]))
-            if tuple(value.shape) != tuple(param.shape):
+
+    extra = payload.extra_state
+    notes: list[str] = []
+
+    # Validate data_order first, before mutating anything: a malformed order
+    # must leave model weights, optimizer state, scaler, RNG and the order
+    # buffer untouched.
+    validated_order: list[int] | None = None
+    if "data_order" in extra:
+        raw_order = extra["data_order"]
+        if not isinstance(raw_order, (list, tuple)):
+            raise ValueError(
+                "resume checkpoint data_order must be a list or tuple of integer indices"
+            )
+        validated_order = []
+        for position, index in enumerate(raw_order):
+            if isinstance(index, (bool, np.bool_)) or not isinstance(
+                index, (int, np.integer)
+            ):
                 raise ValueError(
-                    f"resume parameter {name!r}: checkpoint shape "
-                    f"{tuple(value.shape)} != model shape {tuple(param.shape)}"
+                    f"resume checkpoint data_order[{position}] is not an integer: "
+                    f"{index!r}"
                 )
-            param.copy_(value.to(device=param.device, dtype=param.dtype))
+            value = int(index)
+            if value < 0:
+                raise ValueError(
+                    f"resume checkpoint data_order[{position}] = {value} is negative"
+                )
+            if n_train is not None and value >= n_train:
+                raise ValueError(
+                    f"resume checkpoint data_order[{position}] = {value} is out of "
+                    f"range for {n_train} training windows"
+                )
+            validated_order.append(value)
+
+    # Validate every model parameter shape before any mutation.
+    prepared_params: list[tuple[Any, Any]] = []
+    for name, param in named.items():
+        value = torch.from_numpy(np.array(payload.params[name]))
+        if tuple(value.shape) != tuple(param.shape):
+            raise ValueError(
+                f"resume parameter {name!r}: checkpoint shape "
+                f"{tuple(value.shape)} != model shape {tuple(param.shape)}"
+            )
+        prepared_params.append((param, value))
 
     group_fused = {
         id(p): bool(group.get("fused", False))
@@ -1153,8 +1189,17 @@ def _restore_resume_checkpoint(
                 f"resume optimizer state {key!r} has unknown state key {state_key!r}"
             )
         array = np.asarray(value)
+        if (
+            array.dtype == np.bool_
+            or not np.issubdtype(array.dtype, np.number)
+            or np.issubdtype(array.dtype, np.complexfloating)
+        ):
+            raise ValueError(
+                f"resume optimizer state {key!r}: expected a real numeric array, "
+                f"got dtype {array.dtype}"
+            )
         if state_key == "step":
-            if array.size != 1:
+            if array.ndim != 0:
                 raise ValueError(
                     f"resume optimizer state {key!r}: step must be a scalar, got "
                     f"shape {tuple(array.shape)}"
@@ -1165,16 +1210,39 @@ def _restore_resume_checkpoint(
                 f"{tuple(array.shape)} != model shape {tuple(param.shape)}"
             )
         parsed_optimizer.setdefault(name, {})[state_key] = array
-    for name, states in parsed_optimizer.items():
+    if not payload.optimizer:
+        raise ValueError("resume checkpoint holds no optimizer state")
+    optimizer_param_names: list[str] = []
+    param_name_by_id = {id(param): name for name, param in named.items()}
+    for group in optimizer.param_groups:
+        for param in group["params"]:
+            name = param_name_by_id.get(id(param))
+            if name is None:
+                raise ValueError(
+                    "resume optimizer state: optimizer parameter is not a model parameter"
+                )
+            if name not in optimizer_param_names:
+                optimizer_param_names.append(name)
+    for name in optimizer_param_names:
+        states = parsed_optimizer.get(name)
+        if states is None:
+            raise ValueError(
+                f"resume optimizer state for parameter {name!r} is missing "
+                f"{sorted(expected_state_keys)}"
+            )
         missing_state = sorted(expected_state_keys - set(states))
         if missing_state:
             raise ValueError(
                 f"resume optimizer state for parameter {name!r} is missing "
                 f"{missing_state}"
             )
-    restored_optimizer = 0
-    for name, states in parsed_optimizer.items():
+    # Stage every converted tensor before touching optimizer.state, so any
+    # validation/conversion error leaves the optimizer untouched.
+    staged_state: list[tuple[Any, dict[str, Any]]] = []
+    for name in optimizer_param_names:
+        states = parsed_optimizer[name]
         param = named[name]
+        converted: dict[str, Any] = {}
         for state_key, array in states.items():
             if state_key == "step":
                 # Fused AdamW requires step scalars on param.device; non-fused
@@ -1184,20 +1252,28 @@ def _restore_resume_checkpoint(
                     if group_fused.get(id(param))
                     else torch.device("cpu")
                 )
-                state_value = torch.tensor(
+                converted[state_key] = torch.tensor(
                     float(array.reshape(-1)[0]), dtype=torch.float32, device=step_device
                 )
             else:
-                state_value = torch.from_numpy(array.copy()).to(
+                converted[state_key] = torch.from_numpy(array.copy()).to(
                     device=param.device, dtype=param.dtype
                 )
-            optimizer.state.setdefault(param, {})[state_key] = state_value
+        staged_state.append((param, converted))
+
+    # Everything validated: apply weights, optimizer state, then extras.
+    with torch.no_grad():
+        for param, value in prepared_params:
+            param.copy_(value.to(device=param.device, dtype=param.dtype))
+    restored_optimizer = 0
+    for param, converted in staged_state:
+        target = optimizer.state.setdefault(param, {})
+        for state_key, state_value in converted.items():
+            target[state_key] = state_value
             restored_optimizer += 1
     if not restored_optimizer:
         raise ValueError("resume checkpoint holds no optimizer state")
 
-    extra = payload.extra_state
-    notes: list[str] = []
     if scaler is not None and extra.get("grad_scaler"):
         scaler.load_state_dict(extra["grad_scaler"])
     elif scaler is not None:
@@ -1217,32 +1293,7 @@ def _restore_resume_checkpoint(
                 torch.cuda.set_rng_state(
                     torch.from_numpy(np.asarray(extra[key], dtype=np.uint8)), index
                 )
-    if "data_order" in extra:
-        raw_order = extra["data_order"]
-        if isinstance(raw_order, (str, bytes)) or not hasattr(raw_order, "__iter__"):
-            raise ValueError(
-                "resume checkpoint data_order must be a sequence of integer indices"
-            )
-        validated_order: list[int] = []
-        for position, index in enumerate(raw_order):
-            if isinstance(index, (bool, np.bool_)) or not isinstance(
-                index, (int, np.integer)
-            ):
-                raise ValueError(
-                    f"resume checkpoint data_order[{position}] is not an integer: "
-                    f"{index!r}"
-                )
-            value = int(index)
-            if value < 0:
-                raise ValueError(
-                    f"resume checkpoint data_order[{position}] = {value} is negative"
-                )
-            if n_train is not None and value >= n_train:
-                raise ValueError(
-                    f"resume checkpoint data_order[{position}] = {value} is out of "
-                    f"range for {n_train} training windows"
-                )
-            validated_order.append(value)
+    if validated_order is not None:
         order[:] = validated_order
     else:
         notes.append("data-order buffer not in checkpoint (a fresh epoch starts)")
@@ -1506,6 +1557,7 @@ def train_arm(
 
     def optimizer_state() -> dict[str, np.ndarray]:
         state: dict[str, np.ndarray] = {}
+        populated: set[str] = set()
         for group in optimizer.param_groups:
             for param in group["params"]:
                 name = param_names[id(param)]
@@ -1514,6 +1566,21 @@ def train_arm(
                         state[f"{name}.{key}"] = value.detach().cpu().numpy()
                     else:
                         state[f"{name}.{key}"] = np.asarray(value)
+                    populated.add(name)
+        if state:
+            # AdamW creates state lazily, so a parameter that never received a
+            # gradient has no entry. Record its zero initial state (the same
+            # state a lazy first step would create, at step 0) so every
+            # optimizer parameter has a complete entry for strict resumes.
+            for group in optimizer.param_groups:
+                for param in group["params"]:
+                    name = param_names[id(param)]
+                    if name in populated:
+                        continue
+                    zeros = np.zeros_like(param.detach().cpu().numpy())
+                    state[f"{name}.step"] = np.asarray(0.0, dtype=np.float32)
+                    state[f"{name}.exp_avg"] = zeros
+                    state[f"{name}.exp_avg_sq"] = zeros.copy()
         return state
 
     def promote(step: int, *, final: bool):

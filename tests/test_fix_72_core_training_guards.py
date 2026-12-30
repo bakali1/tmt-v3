@@ -66,7 +66,7 @@ def test_w2_16_fused_linear_bias_backward_calls_autocast_off(monkeypatch):
         seen_devices.append(device)
         return nullcontext()
 
-    monkeypatch.setattr(_triton_tmt0, "transpose_2d", lambda w: w.t())
+    monkeypatch.setattr(_triton_tmt0, "transpose_2d", lambda w: w.t(), raising=False)
     monkeypatch.setattr(window_attn, "_autocast_off", _spy_autocast_off)
     x = torch.randn(2, 3, 8, requires_grad=True)
     weight = torch.randn(5, 8, requires_grad=True)
@@ -137,6 +137,21 @@ def test_w2_11_pretrained_config_omitted_head_dim_fallback():
     cfg = pretrained.PretrainedConfig.from_dict(raw)
     assert cfg.head_dim == 16
     assert "head_dim" not in cfg.to_dict()
+
+
+@requires_torch
+def test_w2_11_pretrained_config_rejects_explicit_none_head_dim():
+    raw = {
+        "vocab_size": 128,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "head_dim": None,
+    }
+    with pytest.raises(ValueError, match="head_dim"):
+        pretrained.PretrainedConfig.from_dict(raw)
 
 
 @requires_torch
@@ -228,3 +243,113 @@ def test_w2_12_restore_resume_rejects_bad_data_order(bad_order):
         pretrain._restore_resume_checkpoint(
             payload, model=model, optimizer=optimizer, scaler=None, rng=rng, order=order, n_train=3
         )
+
+
+def _seed_optimizer_state(optimizer, param, shape):
+    optimizer.state[param] = {
+        "step": torch.tensor(7.0, dtype=torch.float32),
+        "exp_avg": torch.ones(shape, dtype=torch.float32),
+        "exp_avg_sq": torch.full(shape, 2.0, dtype=torch.float32),
+    }
+
+
+def _snapshot_optimizer_state(optimizer):
+    return {
+        param: {key: value.detach().clone() for key, value in state.items()}
+        for param, state in optimizer.state.items()
+    }
+
+
+def _assert_optimizer_state_equal(optimizer, snapshot):
+    assert set(optimizer.state) == set(snapshot)
+    for param, expected in snapshot.items():
+        actual = optimizer.state[param]
+        assert set(actual) == set(expected)
+        for key, value in expected.items():
+            assert torch.equal(actual[key], value)
+
+
+@requires_torch
+@pytest.mark.parametrize("bad_order", [[-1], [3], [False], ["1"]])
+def test_w2_12_invalid_data_order_leaves_optimizer_state_unchanged(bad_order):
+    model, optimizer, rng, order, params, base_opt = _make_dummy_resume_env()
+    _seed_optimizer_state(optimizer, model.weight, (3, 4))
+    before = _snapshot_optimizer_state(optimizer)
+    weight_before = model.weight.detach().clone()
+    payload = _fake_payload(params, base_opt, {"data_order": bad_order})
+    with pytest.raises(ValueError, match="data_order"):
+        pretrain._restore_resume_checkpoint(
+            payload, model=model, optimizer=optimizer, scaler=None, rng=rng, order=order, n_train=3
+        )
+    _assert_optimizer_state_equal(optimizer, before)
+    assert torch.equal(model.weight.detach(), weight_before)
+    assert order == [0, 1, 2]
+
+
+@requires_torch
+@pytest.mark.parametrize(
+    "bad_opt_update",
+    [
+        {"weight.exp_avg_sq": "bad"},
+        {"weight.exp_avg": "bad"},
+        {"weight.exp_avg_sq": np.array("bad", dtype=object)},
+    ],
+    ids=["string-sq", "string-avg", "object-sq"],
+)
+def test_w2_12_invalid_optimizer_dtype_leaves_state_unchanged(bad_opt_update):
+    model, optimizer, rng, order, params, base_opt = _make_dummy_resume_env()
+    bad_opt = {**base_opt, **bad_opt_update}
+    _seed_optimizer_state(optimizer, model.weight, (3, 4))
+    before = _snapshot_optimizer_state(optimizer)
+    payload = _fake_payload(params, bad_opt, {"data_order": [0, 1, 2]})
+    with pytest.raises((ValueError, TypeError), match="resume optimizer state"):
+        pretrain._restore_resume_checkpoint(
+            payload, model=model, optimizer=optimizer, scaler=None, rng=rng, order=order, n_train=3
+        )
+    _assert_optimizer_state_equal(optimizer, before)
+
+
+@requires_torch
+def test_w2_12_missing_bias_optimizer_state_rejected():
+    model = torch.nn.Linear(4, 3, bias=True)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    rng = np.random.default_rng(0)
+    order = [0, 1, 2]
+    params = {
+        name: param.detach().cpu().numpy().copy()
+        for name, param in model.named_parameters()
+    }
+    opt_state = {
+        "weight.step": np.array(1.0, dtype=np.float32),
+        "weight.exp_avg": np.zeros((3, 4), dtype=np.float32),
+        "weight.exp_avg_sq": np.zeros((3, 4), dtype=np.float32),
+    }
+    payload = _fake_payload(params, opt_state, {"data_order": [0, 1, 2]})
+    with pytest.raises(ValueError, match="resume optimizer state"):
+        pretrain._restore_resume_checkpoint(
+            payload, model=model, optimizer=optimizer, scaler=None, rng=rng, order=order, n_train=3
+        )
+    assert optimizer.state == {}
+
+
+@requires_torch
+@pytest.mark.parametrize(
+    "make_bad_order",
+    [
+        lambda: {0: 0, 1: 1},
+        lambda: {0, 1},
+        lambda: (index for index in (0, 1)),
+        lambda: iter([0, 1]),
+    ],
+    ids=["dict", "set", "generator", "iterator"],
+)
+def test_w2_12_rejects_non_sequence_data_order(make_bad_order):
+    model, optimizer, rng, order, params, base_opt = _make_dummy_resume_env()
+    _seed_optimizer_state(optimizer, model.weight, (3, 4))
+    before = _snapshot_optimizer_state(optimizer)
+    payload = _fake_payload(params, base_opt, {"data_order": make_bad_order()})
+    with pytest.raises(ValueError, match="data_order"):
+        pretrain._restore_resume_checkpoint(
+            payload, model=model, optimizer=optimizer, scaler=None, rng=rng, order=order, n_train=3
+        )
+    _assert_optimizer_state_equal(optimizer, before)
