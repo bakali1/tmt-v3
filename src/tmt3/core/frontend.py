@@ -111,7 +111,8 @@ if torch is not None:
         def logits(self, hidden):
             """``[..., seq, d_model]`` hidden states -> vocabulary logits (tied)."""
             if (
-                hidden.is_cuda
+                not getattr(self.head, "_forward_hooks", None)
+                and hidden.is_cuda
                 and hidden.dtype == torch.float32
                 and not torch.is_autocast_enabled()
                 and torch.is_grad_enabled()

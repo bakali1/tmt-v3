@@ -545,6 +545,7 @@ class DeltaBlock:
                 pass
         if (
             t is not None
+            and not getattr(lin, "_forward_hooks", None)
             and x.is_cuda
             and x.dtype == t.float32
             and lin.weight.is_cuda
