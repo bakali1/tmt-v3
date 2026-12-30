@@ -3663,10 +3663,18 @@ def run_cl_eval(args) -> dict[str, Any]:
                         keys, stage=stage_name, step=global_step, source=micro_sources
                     )
                 stack.set_labels(torch.from_numpy(labels[lo:hi]))
-                loss = _forward_loss(
-                    forward_model, inputs[lo:hi], targets[lo:hi], device, use_amp,
-                    x_tensor=ids if is_proto else None,
-                )
+                if is_proto:
+                    loss = _forward_loss(
+                        forward_model, inputs[lo:hi], targets[lo:hi], device,
+                        use_amp, x_tensor=ids,
+                    )
+                else:
+                    # Keep the historical five-argument call for wrappers and
+                    # monkeypatches that implement the original signature.
+                    loss = _forward_loss(
+                        forward_model, inputs[lo:hi], targets[lo:hi], device,
+                        use_amp,
+                    )
                 if not bool(torch.isfinite(loss).item()):
                     finite = False
                     break

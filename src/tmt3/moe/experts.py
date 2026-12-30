@@ -51,6 +51,22 @@ from tmt3.moe import router as router_mod
 from tmt3.train import pretrain
 
 
+class _ParityCache(dict[tuple[int, int], float]):
+    """Two-part parity keys with read compatibility for shape-qualified keys."""
+
+    def __init__(self, shapes: dict[tuple[int, int], tuple[int, ...]]):
+        super().__init__()
+        self._shapes = shapes
+
+    def __getitem__(self, key):
+        if isinstance(key, tuple) and len(key) == 3:
+            base_key = (key[0], key[1])
+            if self._shapes.get(key, self._shapes.get(base_key)) != key[2]:
+                raise KeyError(key)
+            key = key if dict.__contains__(self, key) else base_key
+        return super().__getitem__(key)
+
+
 def _torch():
     torch = pretrain.torch
     if torch is None:
@@ -715,10 +731,14 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         self._key_cache_stats: dict[str, int] = {
             "rows": 0, "hits": 0, "misses": 0, "unique_computed": 0,
         }
-        self._early_exit_parity: dict[tuple[int, int], float] = {}
-        self._early_exit_parity_fp16: dict[tuple[int, int], float] = {}
         self._early_exit_parity_shapes: dict[tuple[int, int], tuple[int, ...]] = {}
         self._early_exit_parity_fp16_shapes: dict[tuple[int, int], tuple[int, ...]] = {}
+        self._early_exit_parity: dict[tuple[int, int], float] = _ParityCache(
+            self._early_exit_parity_shapes
+        )
+        self._early_exit_parity_fp16: dict[tuple[int, int], float] = _ParityCache(
+            self._early_exit_parity_fp16_shapes
+        )
         self._early_exit_parity_model_ref = None
         self._early_exit_parity_model_fallback = None
 
@@ -1321,6 +1341,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         )
         if current is not model:
             self._early_exit_parity.clear()
+            self._early_exit_parity_shapes.clear()
             try:
                 self._early_exit_parity_model_ref = weakref.ref(model)
                 self._early_exit_parity_model_fallback = None
@@ -1362,6 +1383,8 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             )
         parity_cache[key] = diff
         shape_cache[key] = shape
+        parity_cache.setdefault(base_key, diff)
+        shape_cache.setdefault(base_key, shape)
         return diff
 
     def key_cache_stats(self) -> dict[str, int]:
