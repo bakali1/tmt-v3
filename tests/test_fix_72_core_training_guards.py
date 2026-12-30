@@ -46,8 +46,9 @@ def test_w2_09_window_attention_forward_allows_non_ring_cache():
     attn = window_attn.WindowAttention(d_model=16, n_heads=2, window=4)
     cache = window_attn.WindowKVCache(k=None, v=None, pos=0, ring=False)
     x = torch.randn(1, 2, 16)
-    out = attn.forward(x, kv_cache=cache)
+    out, new_cache = attn.forward(x, kv_cache=cache)
     assert out.shape == (1, 2, 16)
+    assert isinstance(new_cache, window_attn.WindowKVCache) and not new_cache.ring
 
 
 # ---------------------------------------------------------------------------
