@@ -132,3 +132,26 @@
 
 - **Non-torch pytest:** `111 passed, 1 skipped in 1.53s` (`tests/test_phase5_package_contract.py tests/test_p5_o1_reserve_het.py`).
 - **Cleanup:** `v1-pr63-r2-astra` released; all `/tmp/v1_pr63_r2_*` scratch dirs removed cleanly.
+
+## Round-3 Final Certification: Draft PR `#63` (`V1-PR63-R3` @ `94d9d620`) — **`CERTIFIED`**
+
+**Scope:** PR `#63` (`origin/wip/phase5-package-prep` @ `94d9d620c08d11b71f8dc559419ffebf96886d63`, delta vs R2 `2cc2b970`: `2 files, +136/-37`).  
+**Verifier:** `codex/gpt-6.3-astra` (medium, `archlinux`).  
+**Merge-tree check (`git merge-tree --write-tree`):** **`8/8 CLEAN`** vs `origin/main` (`3ff68a86`) and `#61, #62, #64, #65, #66, #67, #74`.
+
+| Check | File:Line (`94d9d620`) | Prior R2 | R3 Verdict | Evidence |
+|---|---|---|---|---|
+| Exact weight slot coverage | `package.py:865-884` | FAIL | **PASS** | All 4 invalid mappings (`["0","2"]`, `["0","01"]`, `["0","1","2"]`, `["experts/0/a","experts/0/b"]`) raised `PackageError`. |
+| Duplicate, missing, noncanonical & bool keys | `package.py:751-763,870-884` | Partial | **PASS** | Independent adversarial probes rejected every case. |
+| JSON round-trip | `package.py:899-912` | PASS | **PASS** | Validated round-trip equals original. |
+| Bounded-memory rejection | `package.py:841-860` | FAIL | **PASS** | `10**8` experts, 1 UID, 4 MiB address-space limit -> `PackageError` in **`21.35 µs`**. |
+| Oversized digits | `package.py:751-762` | FAIL | **PASS** | 5,000-digit keys rejected with `PackageError`. |
+| Lone surrogates | `package.py:720-725,771` | FAIL | **PASS** | UID and weight-key `"\ud800"` probes rejected with `PackageError`. |
+| Unknown fields | `package.py:816-820` | FAIL | **PASS** | Extra top-level field rejected with `PackageError`. |
+| Manifest save/load | `package.py:928-981` | PASS | **PASS** | Atomic round-trip, corruption, and interrupted-write tests passed. |
+| Scalar AdamW | `package.py:1063-1068` | PASS | **PASS** | Zero-dimensional `()` shape preserved. |
+| Moment digest | `package.py:1023-1070` | PASS | **PASS** | Collision and content-completeness regression tests passed. |
+| Exact Fraction budget | `package.py:1185,1211` | PASS | **PASS** | Rational boundary regression passed. |
+
+- **Non-torch pytest:** **`120 passed, 1 skipped in 1.61s`** (`tests/test_phase5_package_contract.py tests/test_p5_o1_reserve_het.py`; skip is `test_p5_o1_reserve_het.py:165` needing PyTorch).
+- **Cleanup:** `v1-pr63-r3-astra` released; temporary archive removed cleanly.
