@@ -26,6 +26,7 @@ from __future__ import annotations
 import math
 import os
 import sys
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -100,6 +101,21 @@ def _autocast_active(t) -> bool:
         except Exception:  # noqa: BLE001 - older/newer signature mismatch
             continue
     return False
+
+
+def _autocast_off(device):
+    """Disable autocast for the enclosed ops (no-op outside an AMP region).
+
+    Keeping the backward GEMMs in FP32 matches the forward's dtype contract
+    under torch.compile's ``backward_pass_autocast='same_as_forward'`` replay.
+    """
+    t = torch
+    if t is None or device is None:
+        return nullcontext()
+    try:
+        return t.autocast(device_type=device.type, enabled=False)
+    except (TypeError, RuntimeError):
+        return nullcontext()
 
 
 @dataclass
@@ -231,9 +247,10 @@ if torch is not None:
             x2, weight = ctx.saved_tensors
             n_dim = ctx.n
             go2 = grad_out.contiguous().reshape(-1, n_dim)
-            gx = torch.mm(go2, weight) if ctx.needs_input_grad[0] else None
-            gw = torch.mm(go2.t(), x2) if ctx.needs_input_grad[1] else None
-            gb = go2.sum(dim=0) if ctx.needs_input_grad[2] else None
+            with _autocast_off(grad_out.device):
+                gx = torch.mm(go2, weight) if ctx.needs_input_grad[0] else None
+                gw = torch.mm(go2.t(), x2) if ctx.needs_input_grad[1] else None
+                gb = go2.sum(dim=0) if ctx.needs_input_grad[2] else None
             if gx is not None:
                 gx = gx.reshape(ctx.x_shape)
             return gx, gw, gb
@@ -776,6 +793,11 @@ class WindowAttention:
         else:
             if not isinstance(kv_cache, WindowKVCache):
                 raise TypeError(f"kv_cache must be a WindowKVCache, got {type(kv_cache)!r}")
+            if getattr(kv_cache, "ring", False):
+                raise ValueError(
+                    "WindowAttention.forward does not support ring caches; "
+                    "use forward_ring_ with a ring workspace or pass a ring=False cache"
+                )
             past_k, past_v = kv_cache.k, kv_cache.v
             offset = int(kv_cache.pos)
             if past_k is not None:
