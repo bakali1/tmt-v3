@@ -17,6 +17,9 @@ from typing import NamedTuple
 
 import numpy as np
 
+from tmt3.eval import ce_ruler
+from tmt3.eval.ngram import MAX_ORDER, R
+
 
 class Key(NamedTuple):
     anchor_hash: str
@@ -136,15 +139,26 @@ def _complete(point):
                for group in groups)
 
 
-def _snapshot(point, stack):
+def _snapshot(point, stack, *, ngram=None, code_hash_value=None):
     # A later training batch can share a routing window with T0. Preserve
     # the original batched key values exactly, without pickle or raw inputs.
     keys = [(layer, digest.hex(), v.numpy().tobytes().hex())
             for (layer, digest), v in stack._key_cache.items()]
-    return dict(point=point, keys=keys, stats=stack.key_cache_stats())
+    snap = dict(point=point, keys=keys, stats=stack.key_cache_stats())
+    if ngram is not None and code_hash_value is not None:
+        ngram_bytes = bytes(ngram)
+        snap["ngram_cache"] = {
+            "ngram_sha256": _sha(ngram_bytes),
+            "ngram_len": len(ngram_bytes),
+            "order": MAX_ORDER,
+            "r": float(R),
+            "code_hash": code_hash_value,
+            "entries": ce_ruler.export_ngram_cache(ngram_bytes),
+        }
+    return snap
 
 
-def _restore(snapshot, stack, model, torch, device):
+def _restore(snapshot, stack, model, torch, device, *, ngram=None, code_hash_value=None):
     point = snapshot["point"]
     keys = {(layer, bytes.fromhex(digest)): torch.from_numpy(
         np.frombuffer(bytes.fromhex(data), dtype=np.float32).copy())
@@ -152,6 +166,37 @@ def _restore(snapshot, stack, model, torch, device):
     stats = snapshot["stats"]
     if not _complete(point) or any(v.shape != (stack.d_model,) for v in keys.values()):
         raise ValueError("invalid T0 snapshot")
+    ngram_cache = snapshot.get("ngram_cache")
+    if (
+        isinstance(ngram_cache, dict)
+        and ngram is not None
+        and code_hash_value is not None
+    ):
+        ngram_bytes = bytes(ngram)
+        expected_sha = _sha(ngram_bytes)
+        expected_len = len(ngram_bytes)
+        ngram_len = ngram_cache.get("ngram_len")
+        order = ngram_cache.get("order")
+        r_val = ngram_cache.get("r")
+        entries = ngram_cache.get("entries")
+        if (
+            ngram_cache.get("ngram_sha256") == expected_sha
+            and type(ngram_len) is int
+            and ngram_len == expected_len
+            and type(order) is int
+            and order == MAX_ORDER
+            and isinstance(r_val, (int, float))
+            and not isinstance(r_val, bool)
+            and float(r_val) == float(R)
+            and ngram_cache.get("code_hash") == code_hash_value
+            and isinstance(entries, list)
+        ):
+            ce_ruler.import_ngram_cache(
+                entries,
+                train_bytes=ngram_bytes,
+                max_order=order,
+                r=float(r_val),
+            )
     if stack.router.is_proto:
         slot = point["fw_retain_eval"]["routed_expert"]
         stack.router._proto_idx = torch.tensor([[slot]], dtype=torch.long, device=device)
@@ -175,14 +220,32 @@ def evaluate(compute, *, root, anchor_hash, slice_mode, prefix_len, **inputs):
         guard = fingerprint(**inputs)
         snapshot = read(path, key, guard)
         if snapshot is not None:
-            return _restore(snapshot, stack, inputs["model"], inputs["torch"], inputs["device"])
+            return _restore(
+                snapshot,
+                stack,
+                inputs["model"],
+                inputs["torch"],
+                inputs["device"],
+                ngram=inputs.get("ngram"),
+                code_hash_value=key.code_hash,
+            )
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
         return compute()
 
     point = compute()
     try:
         if _complete(point) and guard == fingerprint(**inputs):
-            publish(path, key, guard, _snapshot(point, stack))
+            publish(
+                path,
+                key,
+                guard,
+                _snapshot(
+                    point,
+                    stack,
+                    ngram=inputs.get("ngram"),
+                    code_hash_value=key.code_hash,
+                ),
+            )
     except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
         pass  # Cache failure must never suppress a measured result.
     return point

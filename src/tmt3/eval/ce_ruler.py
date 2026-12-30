@@ -69,7 +69,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from .ngram import order8_nll
+from .ngram import MAX_ORDER, R, order8_nll
 
 #: the ruler's floor: >= 3 disjoint slices ...
 MIN_SLICES = 3
@@ -104,30 +104,229 @@ CHECKPOINT_FORMAT = "tmt3.ce_checkpoint.v1"
 _NGRAM_CACHE_LIMIT_BYTES = 32 * 1024 * 1024
 _NGRAM_CACHE: OrderedDict[tuple[bytes, bytes | None], float] = OrderedDict()
 _NGRAM_CACHE_BYTES = 0
+# Secondary hash-keyed scalar cache populated from validated persisted T0
+# snapshots (SHA-256 + length + float64 only; never raw corpus bytes).
+_NGRAM_HASH_CACHE_MAX_ENTRIES = 1024
+_NGRAM_HASH_CACHE: OrderedDict[
+    tuple[str, int, str, int, int, float], float
+] = OrderedDict()
+_NGRAM_MAX_NLL = -math.log(1e-300)
+_NGRAM_CACHE_ENTRY_KEYS = frozenset({
+    "slice_sha256",
+    "slice_len",
+    "train_sha256",
+    "train_len",
+    "order",
+    "r",
+    "nll",
+})
+
+
+def _sha256_hex(buf: bytes) -> str:
+    return hashlib.sha256(buf).hexdigest()
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) != 64:
+        return False
+    return all(ch in "0123456789abcdef" for ch in value)
+
+
+def _is_exact_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _train_identity(train: bytes | None) -> tuple[str, int]:
+    if train is None:
+        return "", -1
+    return _sha256_hex(train), len(train)
+
+
+def _store_ngram_cache(key: tuple[bytes, bytes | None], value: float) -> None:
+    global _NGRAM_CACHE_BYTES
+    size = len(key[0]) + (len(key[1]) if key[1] is not None else 0)
+    if size > _NGRAM_CACHE_LIMIT_BYTES:
+        return
+    if key in _NGRAM_CACHE:
+        _NGRAM_CACHE[key] = value
+        _NGRAM_CACHE.move_to_end(key)
+        return
+    while (
+        _NGRAM_CACHE
+        and _NGRAM_CACHE_BYTES + size > _NGRAM_CACHE_LIMIT_BYTES
+    ):
+        old_key, _ = _NGRAM_CACHE.popitem(last=False)
+        _NGRAM_CACHE_BYTES -= len(old_key[0]) + (
+            len(old_key[1]) if old_key[1] is not None else 0
+        )
+    _NGRAM_CACHE[key] = value
+    _NGRAM_CACHE_BYTES += size
 
 
 def _cached_ngram_nll(data: bytes, train: bytes | None) -> float:
     """Exact bounded memoization for frozen training-table n-gram scores."""
-    global _NGRAM_CACHE_BYTES
     key = (data, train)
     cached = _NGRAM_CACHE.get(key)
     if cached is not None:
         _NGRAM_CACHE.move_to_end(key)
         return cached
+    if _NGRAM_HASH_CACHE:
+        train_sha, train_len = _train_identity(train)
+        hash_key = (
+            _sha256_hex(data),
+            len(data),
+            train_sha,
+            train_len,
+            MAX_ORDER,
+            float(R),
+        )
+        hash_cached = _NGRAM_HASH_CACHE.get(hash_key)
+        if hash_cached is not None:
+            _NGRAM_HASH_CACHE.move_to_end(hash_key)
+            val = float(hash_cached)
+            _store_ngram_cache(key, val)
+            return val
     result = order8_nll(data, train=train)
-    size = len(data) + (len(train) if train is not None else 0)
-    if size <= _NGRAM_CACHE_LIMIT_BYTES:
-        while (
-            _NGRAM_CACHE
-            and _NGRAM_CACHE_BYTES + size > _NGRAM_CACHE_LIMIT_BYTES
-        ):
-            old_key, _ = _NGRAM_CACHE.popitem(last=False)
-            _NGRAM_CACHE_BYTES -= len(old_key[0]) + (
-                len(old_key[1]) if old_key[1] is not None else 0
-            )
-        _NGRAM_CACHE[key] = result
-        _NGRAM_CACHE_BYTES += size
+    _store_ngram_cache(key, result)
     return result
+
+
+def export_ngram_cache(train_bytes: bytes | None) -> list[dict[str, Any]]:
+    """Export cached n-gram scalars for ``train_bytes`` without raw bytes.
+
+    Each entry carries only SHA-256 digests, byte lengths, ``order``, ``r``,
+    and the finite float64 ``nll`` score (ADR-0016).
+    """
+    train = None if train_bytes is None else _as_bytes(train_bytes)
+    target_sha, target_len = _train_identity(train)
+    target_r = float(R)
+    entries: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+
+    for (data, entry_train), val in _NGRAM_CACHE.items():
+        if entry_train != train:
+            continue
+        if not _is_finite_number(val):
+            continue
+        nll = float(val)
+        if not (0.0 <= nll <= _NGRAM_MAX_NLL):
+            continue
+        slice_sha = _sha256_hex(data)
+        slice_len = len(data)
+        ident = (slice_sha, slice_len)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        entries.append({
+            "slice_sha256": slice_sha,
+            "slice_len": slice_len,
+            "train_sha256": target_sha,
+            "train_len": target_len,
+            "order": MAX_ORDER,
+            "r": target_r,
+            "nll": nll,
+        })
+
+    for (s_sha, s_len, t_sha, t_len, order, r_val), val in _NGRAM_HASH_CACHE.items():
+        if (t_sha, t_len, order, r_val) != (target_sha, target_len, MAX_ORDER, target_r):
+            continue
+        if not _is_finite_number(val):
+            continue
+        nll = float(val)
+        if not (0.0 <= nll <= _NGRAM_MAX_NLL):
+            continue
+        ident = (s_sha, s_len)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        entries.append({
+            "slice_sha256": s_sha,
+            "slice_len": s_len,
+            "train_sha256": target_sha,
+            "train_len": target_len,
+            "order": MAX_ORDER,
+            "r": target_r,
+            "nll": nll,
+        })
+
+    return entries
+
+
+def import_ngram_cache(
+    entries: Any,
+    *,
+    train_bytes: bytes | None,
+    max_order: int,
+    r: float,
+) -> int:
+    """Validate and load persisted n-gram scalars into ``_NGRAM_HASH_CACHE``.
+
+    Invalid or mismatched entries are strictly rejected/ignored without
+    raising. Returns the count of valid entries imported.
+    """
+    if not _is_exact_int(max_order) or max_order != MAX_ORDER:
+        return 0
+    if not _is_finite_number(r) or float(r) != float(R):
+        return 0
+    if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes, bytearray)):
+        return 0
+
+    train = None if train_bytes is None else _as_bytes(train_bytes)
+    expected_train_sha, expected_train_len = _train_identity(train)
+    expected_r = float(R)
+    imported = 0
+
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        if frozenset(entry.keys()) != _NGRAM_CACHE_ENTRY_KEYS:
+            continue
+        s_sha = entry["slice_sha256"]
+        s_len = entry["slice_len"]
+        t_sha = entry["train_sha256"]
+        t_len = entry["train_len"]
+        order = entry["order"]
+        r_val = entry["r"]
+        nll_val = entry["nll"]
+
+        if not _is_sha256_hex(s_sha):
+            continue
+        if not _is_exact_int(s_len) or s_len < 2:
+            continue
+        if expected_train_len >= 0:
+            if not _is_sha256_hex(t_sha) or t_sha != expected_train_sha:
+                continue
+        else:
+            if t_sha != "":
+                continue
+        if not _is_exact_int(t_len) or t_len != expected_train_len:
+            continue
+        if not _is_exact_int(order) or order != MAX_ORDER:
+            continue
+        if not _is_finite_number(r_val) or float(r_val) != expected_r:
+            continue
+        if not _is_finite_number(nll_val):
+            continue
+        nll = float(nll_val)
+        if not (0.0 <= nll <= _NGRAM_MAX_NLL):
+            continue
+
+        hash_key = (s_sha, s_len, expected_train_sha, expected_train_len, MAX_ORDER, expected_r)
+        _NGRAM_HASH_CACHE[hash_key] = nll
+        _NGRAM_HASH_CACHE.move_to_end(hash_key)
+        while len(_NGRAM_HASH_CACHE) > _NGRAM_HASH_CACHE_MAX_ENTRIES:
+            _NGRAM_HASH_CACHE.popitem(last=False)
+        imported += 1
+
+    return imported
 
 
 def _clear_ngram_cache() -> None:
@@ -135,6 +334,7 @@ def _clear_ngram_cache() -> None:
     global _NGRAM_CACHE_BYTES
     _NGRAM_CACHE.clear()
     _NGRAM_CACHE_BYTES = 0
+    _NGRAM_HASH_CACHE.clear()
 
 
 class CheckpointError(ValueError):
