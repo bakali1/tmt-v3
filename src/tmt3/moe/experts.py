@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 from tmt3.cl import lora as lora_mod
+from tmt3.cl.prefix_routing import pool_prefix_hidden_fp32, slice_prefix_ids
 from tmt3.moe import router as router_mod
 from tmt3.train import pretrain
 
@@ -1377,6 +1378,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
 
     def frozen_split(
         self, model, ids, layer: int, *, lower_trunk=None, lower_trunk_fp16: bool = False,
+        prefix_len: int | None = None,
     ):
         """Return (keys, residual) only for a reusable frozen ArmModel prefix."""
         from tmt3.core.pretrained import forward_lower_trunk
@@ -1426,7 +1428,8 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 forward_lower_trunk(model, ids, layer) if lower_trunk is None
                 else lower_trunk(ids)
             )
-            return hidden.mean(dim=1).float(), hidden.detach()
+            # Causal windows let routing reuse the full, fixed-shape residual.
+            return pool_prefix_hidden_fp32(hidden, prefix_len), hidden.detach()
 
     def _early_exit_keys(self, model, ids, layer: int, *, autocast_fp16: bool = False):
         torch = _torch()
@@ -1523,7 +1526,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
 
     def extract_keys(
         self, model, ids, *, layer: int | None = None, raw_inputs=None,
-        autocast_fp16: bool = False,
+        autocast_fp16: bool = False, prefix_len: int | None = None,
     ):
         """Pooled frozen-base hidden state at ``proto_layer`` (no adapters).
 
@@ -1571,6 +1574,9 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 rows = ids.detach()
                 if rows.dim() == 1:
                     rows = rows.unsqueeze(0)
+                rows = slice_prefix_ids(rows, prefix_len)
+                if raw_inputs is not None and prefix_len is not None:
+                    raw_inputs = slice_prefix_ids(raw_inputs, prefix_len)
                 row_count = int(rows.shape[0])
                 cache_precision = bool(autocast_fp16)
                 cache = self._key_cache_fp16 if cache_precision else self._key_cache
