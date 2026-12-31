@@ -1694,6 +1694,8 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             raise RuntimeError("Adapter-MoE hooks are already attached")
         hooks: list[Any] = []
 
+        from tmt3.core.window_attn import AdditiveQKVHook
+
         def embed_hook(module, inputs, output):
             if not self._adapters_enabled:
                 return None
@@ -1807,7 +1809,11 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                     delta = delta.to(output.dtype)
                 return output + delta
 
-            return hook
+            return AdditiveQKVHook(
+                hook,
+                params=(qa, qb, ka, kb, va, vb, sqa, sqb, ska, skb, sva, svb),
+                owner=self,
+            )
 
         def mixed_delta_hook(expert_block, target):
             def hook(module, inputs, output):
@@ -1859,7 +1865,11 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                     delta = delta.to(output.dtype)
                 return output + delta
 
-            return hook
+            return AdditiveQKVHook(
+                hook,
+                params=tuple(expert_block.parameters()),
+                owner=self,
+            )
 
         targets = set(self.config.targets)
         for offset, index in enumerate(range(self.split_layer, len(model.blocks))):
