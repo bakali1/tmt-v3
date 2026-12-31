@@ -592,6 +592,103 @@ def _can_use_efficient_window(x, seq_len: int, window: int) -> bool:
         return False
 
 
+_KNOWN_ADDITIVE_QKV_HOOKS = frozenset(
+    {
+        (
+            "tmt3.moe.experts",
+            "ExpertStack.attach_hooks.<locals>.qkv_delta_hook.<locals>.hook",
+        ),
+        (
+            "tmt3.moe.experts",
+            "ExpertStack.attach_hooks.<locals>.mixed_qkv_hook.<locals>.hook",
+        ),
+    }
+)
+
+
+def _is_additive_qkv_hook(hook: Any) -> bool:
+    """Return True if ``hook`` is proven additive and bias-independent."""
+    if bool(getattr(hook, "_tmt3_additive_qkv", False)):
+        return True
+    mod = getattr(hook, "__module__", "")
+    qual = getattr(hook, "__qualname__", "")
+    if (mod, qual) in _KNOWN_ADDITIVE_QKV_HOOKS:
+        return True
+    if mod == "tmt3.cl.lora" and qual.endswith(".qkv_hook"):
+        return True
+    return False
+
+
+def _qkv_hook_trainable(hook: Any) -> bool:
+    """Return True if an active additive QKV hook can require gradients."""
+    t = torch
+    if t is None:
+        return False
+    override = getattr(hook, "_tmt3_hook_trainable", None)
+    if override is not None:
+        return bool(override()) if callable(override) else bool(override)
+    trainable = False
+    for cell in getattr(hook, "__closure__", None) or ():
+        try:
+            val = cell.cell_contents
+        except ValueError:
+            continue
+        if hasattr(val, "_adapters_enabled") and not val._adapters_enabled:
+            return False
+        if isinstance(val, t.Tensor):
+            if val.requires_grad:
+                trainable = True
+        elif isinstance(val, t.nn.Module):
+            if any(p.requires_grad for p in val.parameters()):
+                trainable = True
+    if not trainable:
+        for container in (
+            getattr(hook, "__defaults__", None) or (),
+            (getattr(hook, "__kwdefaults__", None) or {}).values(),
+        ):
+            for val in container:
+                if isinstance(val, t.Tensor) and val.requires_grad:
+                    trainable = True
+                    break
+            if trainable:
+                break
+    return trainable
+
+
+def _classify_qkv_hooks(lin: Any) -> tuple[bool, bool, bool]:
+    """Inspect hooks on ``self.qkv``.
+
+    Returns ``(can_fuse, has_hooks, has_trainable_hook)``.
+    Any pre-hook, kwargs-hook, or unrecognized forward hook disables fusion.
+    """
+    if getattr(lin, "_forward_pre_hooks", None) or getattr(
+        lin, "_forward_hooks_with_kwargs", None
+    ):
+        return False, True, False
+    hooks = getattr(lin, "_forward_hooks", None)
+    if not hooks:
+        return True, False, False
+    has_trainable = False
+    for hook in hooks.values():
+        if not _is_additive_qkv_hook(hook):
+            return False, True, False
+        if _qkv_hook_trainable(hook):
+            has_trainable = True
+    return True, True, has_trainable
+
+
+def _apply_forward_hooks(mod: Any, x: Any, y: Any) -> Any:
+    """Invoke registered forward hooks on ``mod`` with input ``(x,)`` and base output ``y``."""
+    hooks = getattr(mod, "_forward_hooks", None)
+    if not hooks:
+        return y
+    for hook in hooks.values():
+        res = hook(mod, (x,), y)
+        if res is not None:
+            y = res
+    return y
+
+
 class WindowAttention:
     """Multi-head causal sliding-window attention with RoPE and bounded KV."""
 
@@ -726,38 +823,12 @@ class WindowAttention:
 
         use_fast_layout = False
         use_amp_fused = False
+        qkv_can_fuse = False
+        qkv_has_hooks = False
+        qkv_hook_trainable = False
         if (
-            not getattr(self.qkv, "_forward_hooks", None)
-            and not getattr(self.o, "_forward_hooks", None)
-            and kv_cache is None
+            kv_cache is None
             and torch.is_grad_enabled()
-            and (x.requires_grad or self.qkv.weight.requires_grad)
-            and _autocast_active(torch)
-            and x.is_cuda
-            and x.dtype == torch.float32
-            and self.qkv.weight.is_cuda
-            and self.qkv.bias is not None
-            and self.qkv.bias.is_cuda
-            and self.qkv.weight.dtype == torch.float32
-            and dh <= 128
-            and dh % 8 == 0
-        ):
-            try:
-                major, minor = torch.cuda.get_device_capability(x.device)
-                use_amp_fused = (
-                    (major, minor) >= (7, 5)
-                    and _TRITON_WINDOW_AVAILABLE
-                    and _QKVBiasRoPELayout is not None
-                )
-            except Exception:  # noqa: BLE001
-                use_amp_fused = False
-        if (
-            not getattr(self.qkv, "_forward_hooks", None)
-            and not getattr(self.o, "_forward_hooks", None)
-            and kv_cache is None
-            and torch.is_grad_enabled()
-            and (x.requires_grad or self.qkv.weight.requires_grad)
-            and not _autocast_active(torch)
             and x.is_cuda
             and x.dtype == torch.float32
             and self.qkv.weight.is_cuda
@@ -765,15 +836,41 @@ class WindowAttention:
             and self.qkv.bias.is_cuda
             and self.qkv.weight.dtype == torch.float32
         ):
-            try:
-                use_fast_layout = (
-                    _TRITON_WINDOW_AVAILABLE and _QKVBiasRoPELayout is not None
-                )
-            except Exception:  # noqa: BLE001
-                use_fast_layout = False
+            qkv_can_fuse, qkv_has_hooks, qkv_hook_trainable = _classify_qkv_hooks(
+                self.qkv
+            )
+            needs_grad = (
+                x.requires_grad
+                or self.qkv.weight.requires_grad
+                or qkv_hook_trainable
+            )
+            if qkv_can_fuse and needs_grad:
+                if _autocast_active(torch):
+                    if dh <= 128 and dh % 8 == 0:
+                        try:
+                            major, minor = torch.cuda.get_device_capability(x.device)
+                            use_amp_fused = (
+                                (major, minor) >= (7, 5)
+                                and _TRITON_WINDOW_AVAILABLE
+                                and _QKVBiasRoPELayout is not None
+                            )
+                        except Exception:  # noqa: BLE001
+                            use_amp_fused = False
+                else:
+                    try:
+                        use_fast_layout = (
+                            _TRITON_WINDOW_AVAILABLE and _QKVBiasRoPELayout is not None
+                        )
+                    except Exception:  # noqa: BLE001
+                        use_fast_layout = False
 
         if use_fast_layout:
-            qkv = _FusedLinearBias.apply(x, self.qkv.weight, None)
+            if x.requires_grad or self.qkv.weight.requires_grad:
+                qkv = _FusedLinearBias.apply(x, self.qkv.weight, None)
+            else:
+                qkv = t.nn.functional.linear(x, self.qkv.weight, None)
+            if qkv_has_hooks:
+                qkv = _apply_forward_hooks(self.qkv, x, qkv)
             cos, sin = self._rope_tables(seq, device=x.device)
             q, k, v = _QKVBiasRoPELayout.apply(qkv, self.qkv.bias, cos, sin)
         elif use_amp_fused:
@@ -781,6 +878,8 @@ class WindowAttention:
             # exact fp32 interleaved RoPE and writes contiguous [B, T, H, D]
             # (the memory-efficient attention kernel's canonical BMHK layout).
             qkv = t.nn.functional.linear(x, self.qkv.weight, None)
+            if qkv_has_hooks:
+                qkv = _apply_forward_hooks(self.qkv, x, qkv)
             cos, sin = self._rope_tables(seq, device=x.device)
             q, k, v = _QKVBiasRoPELayout.apply(qkv, self.qkv.bias, cos, sin)
         else:
