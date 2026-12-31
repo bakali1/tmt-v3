@@ -308,6 +308,70 @@ class ArmLogprobs:
         out[0] = -math.log(self.vocab)  # row 0 is never scored by the ruler
         return out
 
+    def _eval_batch_safety(self) -> tuple[bool, str]:
+        """Return ``(safe_for_cross_doc_batching, reason)`` for the attached model.
+
+        Cross-document batching and length-sorting are only mathematically
+        identical to ``B=1`` when routing is invariant to document grouping
+        and ordering:
+        - dense/base models or plain LoRA (no attached ``moe`` ExpertStack),
+        - ``ExpertStack`` with ``routing='proto'`` and an explicitly pinned
+          single-slot ``_proto_idx`` (``_proto_idx_pinned=True`` and ``[1, 1]``), or
+        - dropless, no-warmup non-proto ``ExpertStack`` with a single expert or
+          an explicit single-slot ``_label_policy``.
+        """
+        moe = getattr(self.model, "moe", None)
+        if moe is None:
+            return True, "no_moe"
+        router = getattr(moe, "router", None)
+        if router is None:
+            return True, "no_router"
+        cfg = getattr(router, "config", None)
+        if bool(getattr(router, "is_proto", False)):
+            idx = getattr(router, "_proto_idx", None)
+            pinned = bool(getattr(router, "_proto_idx_pinned", False))
+            if (
+                pinned
+                and idx is not None
+                and hasattr(idx, "shape")
+                and int(idx.shape[0]) == 1
+            ):
+                return True, "proto_pinned_slot"
+            return False, "proto_unpinned_or_per_doc"
+        if cfg is not None:
+            if getattr(cfg, "capacity_factor", None) is not None:
+                return False, "capacity_limited"
+            if int(getattr(cfg, "warmup_steps", 0) or 0) > 0:
+                return False, "warmup_round_robin"
+        if int(getattr(moe, "n_experts", 1) or 1) <= 1:
+            return True, "single_expert"
+        if getattr(moe, "_label_policy", None) is not None:
+            return True, "label_policy_pinned"
+        return False, "unpinned_non_proto_moe"
+
+    def _per_doc_proto_routes(self, n_items: int):
+        """Return ``(router, saved_idx, saved_pinned, mode)`` for unpinned multi-doc proto eval.
+
+        ``mode`` is:
+        - ``'slice'`` when a precomputed per-doc ``[N, 1]`` tensor matches ``n_items``
+          (each doc gets ``saved_idx[orig_idx:orig_idx+1]`` without length-sorting),
+        - ``'clear'`` when a stale unpinned singleton ``[1, 1]`` is present with
+          ``n_items > 1`` (cleared per batch so docs do not inherit a stale slot),
+        - ``None`` otherwise (leave ``router._proto_idx`` untouched).
+        """
+        moe = getattr(self.model, "moe", None)
+        router = getattr(moe, "router", None) if moe is not None else None
+        if router is None or not bool(getattr(router, "is_proto", False)):
+            return None, None, False, None
+        idx = getattr(router, "_proto_idx", None)
+        pinned = bool(getattr(router, "_proto_idx_pinned", False))
+        if not pinned and idx is not None and hasattr(idx, "shape") and n_items > 1:
+            if int(idx.shape[0]) == n_items:
+                return router, idx, pinned, "slice"
+            if int(idx.shape[0]) == 1:
+                return router, idx, pinned, "clear"
+        return None, None, False, None
+
     def logprobs_batch(
         self,
         items: Sequence[bytes],
@@ -334,61 +398,83 @@ class ArmLogprobs:
             p = None if prefixes is None else prefixes[idx]
             resolved.append(self._resolve_combined(data, query=q, prefix=p))
 
-        order = sorted(range(n_items), key=lambda i: len(resolved[i][1]))
-        eff_bsz = batch_size if batch_size is not None else self.batch_size
-        if eff_bsz is None:
-            eff_bsz = n_items if n_items <= 32 else 32
-        eff_bsz = max(1, int(eff_bsz))
+        safe_batch, _reason = self._eval_batch_safety()
+        per_doc_router, saved_proto_idx, saved_proto_pinned, proto_mode = (
+            (None, None, False, None) if safe_batch else self._per_doc_proto_routes(n_items)
+        )
+        if safe_batch:
+            order = sorted(range(n_items), key=lambda i: len(resolved[i][1]))
+            eff_bsz = batch_size if batch_size is not None else self.batch_size
+            if eff_bsz is None:
+                eff_bsz = n_items if n_items <= 32 else 32
+            eff_bsz = max(1, int(eff_bsz))
+        else:
+            # Preserve original document order and run B=1 so per-document
+            # routes, capacity limits, warmup round-robin, and unpinned proto
+            # state never misalign or cross-contaminate across documents.
+            order = list(range(n_items))
+            eff_bsz = 1
 
         results: list[np.ndarray | None] = [None] * n_items
-        for b_start in range(0, n_items, eff_bsz):
-            chunk_idxs = order[b_start : b_start + eff_bsz]
-            comb_chunk = [resolved[i][1] for i in chunk_idxs]
-            if len(comb_chunk) == 1:
-                orig_idx = chunk_idxs[0]
-                pref, _comb = resolved[orig_idx]
-                full = self._logprobs_combined(comb_chunk[0])
-                results[orig_idx] = full[len(pref) :] if pref else full
-                continue
+        try:
+            if per_doc_router is not None and proto_mode == "clear":
+                per_doc_router._proto_idx = None
+                per_doc_router._proto_idx_pinned = False
+            for b_start in range(0, n_items, eff_bsz):
+                chunk_idxs = order[b_start : b_start + eff_bsz]
+                comb_chunk = [resolved[i][1] for i in chunk_idxs]
+                if len(comb_chunk) == 1:
+                    orig_idx = chunk_idxs[0]
+                    pref, _comb = resolved[orig_idx]
+                    if per_doc_router is not None and proto_mode == "slice" and saved_proto_idx is not None:
+                        per_doc_router._proto_idx = saved_proto_idx[orig_idx : orig_idx + 1]
+                        per_doc_router._proto_idx_pinned = False
+                    full = self._logprobs_combined(comb_chunk[0])
+                    results[orig_idx] = full[len(pref) :] if pref else full
+                    continue
 
-            token_ids, lengths, max_len = self._pad_token_batch(comb_chunk)
-            bsz = len(comb_chunk)
-            if max_len == 0:
-                for orig_idx in chunk_idxs:
-                    results[orig_idx] = np.full((0, self.vocab), -np.inf, dtype=np.float64)
-                continue
-            out_t = torch.full(
-                (bsz, max_len, self.vocab),
-                float("-inf"),
-                dtype=torch.float32,
-                device=self.device,
-            )
-            self._caches = [None] * len(self.model.blocks)
-            carry = None
-            for start in range(0, max_len, self.block):
-                stop = min(start + self.block, max_len)
-                ids = token_ids[:, start:stop]
-                with torch.no_grad(), torch.autocast(
-                    device_type=self.device.type,
-                    dtype=torch.float16,
-                    enabled=self.amp,
-                ):
-                    logits = self._forward(ids)
-                logp = torch.log_softmax(logits.float(), dim=-1)
-                if carry is not None:
-                    out_t[:, start] = carry
-                if stop - start > 1:
-                    out_t[:, start + 1 : stop] = logp[:, : stop - start - 1]
-                carry = logp[:, -1]
-            # Single device->host transfer per batch.
-            out_np = out_t.cpu().numpy().astype(np.float64, copy=False)
-            for row, orig_idx in enumerate(chunk_idxs):
-                pref, comb = resolved[orig_idx]
-                length = len(comb)
-                arr = out_np[row, :length].copy() if length > 0 else np.full((0, self.vocab), -np.inf, dtype=np.float64)
-                if length > 0:
-                    arr[0] = -math.log(self.vocab)
-                results[orig_idx] = arr[len(pref) :] if pref else arr
+                token_ids, lengths, max_len = self._pad_token_batch(comb_chunk)
+                bsz = len(comb_chunk)
+                if max_len == 0:
+                    for orig_idx in chunk_idxs:
+                        results[orig_idx] = np.full((0, self.vocab), -np.inf, dtype=np.float64)
+                    continue
+                out_t = torch.full(
+                    (bsz, max_len, self.vocab),
+                    float("-inf"),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                self._caches = [None] * len(self.model.blocks)
+                carry = None
+                for start in range(0, max_len, self.block):
+                    stop = min(start + self.block, max_len)
+                    ids = token_ids[:, start:stop]
+                    with torch.no_grad(), torch.autocast(
+                        device_type=self.device.type,
+                        dtype=torch.float16,
+                        enabled=self.amp,
+                    ):
+                        logits = self._forward(ids)
+                    logp = torch.log_softmax(logits.float(), dim=-1)
+                    if carry is not None:
+                        out_t[:, start] = carry
+                    if stop - start > 1:
+                        out_t[:, start + 1 : stop] = logp[:, : stop - start - 1]
+                    carry = logp[:, -1]
+                # Single device->host transfer per batch.
+                out_np = out_t.cpu().numpy().astype(np.float64, copy=False)
+                for row, orig_idx in enumerate(chunk_idxs):
+                    pref, comb = resolved[orig_idx]
+                    length = len(comb)
+                    arr = out_np[row, :length].copy() if length > 0 else np.full((0, self.vocab), -np.inf, dtype=np.float64)
+                    if length > 0:
+                        arr[0] = -math.log(self.vocab)
+                    results[orig_idx] = arr[len(pref) :] if pref else arr
+        finally:
+            if per_doc_router is not None:
+                per_doc_router._proto_idx = saved_proto_idx
+                per_doc_router._proto_idx_pinned = saved_proto_pinned
         return [r for r in results if r is not None]
 
     def slice_nll_batch(
@@ -432,78 +518,101 @@ class ArmLogprobs:
                 )
             resolved.append((eff_start, comb))
 
-        order = sorted(range(n_items), key=lambda i: len(resolved[i][1]))
-        eff_bsz = batch_size if batch_size is not None else self.batch_size
-        if eff_bsz is None:
-            eff_bsz = n_items if n_items <= 32 else 32
-        eff_bsz = max(1, int(eff_bsz))
+        safe_batch, _reason = self._eval_batch_safety()
+        per_doc_router, saved_proto_idx, saved_proto_pinned, proto_mode = (
+            (None, None, False, None) if safe_batch else self._per_doc_proto_routes(n_items)
+        )
+        if safe_batch:
+            order = sorted(range(n_items), key=lambda i: len(resolved[i][1]))
+            eff_bsz = batch_size if batch_size is not None else self.batch_size
+            if eff_bsz is None:
+                eff_bsz = n_items if n_items <= 32 else 32
+            eff_bsz = max(1, int(eff_bsz))
+        else:
+            # Preserve original document order and run B=1 so per-document
+            # routes, capacity limits, warmup round-robin, and unpinned proto
+            # state never misalign or cross-contaminate across documents.
+            order = list(range(n_items))
+            eff_bsz = 1
 
         results: list[float] = [0.0] * n_items
         row0_lp = -math.log(self.vocab)
         zero_f64 = torch.zeros((), dtype=torch.float64, device=self.device)
         true_bool = torch.ones((), dtype=torch.bool, device=self.device)
 
-        for b_start in range(0, n_items, eff_bsz):
-            chunk_idxs = order[b_start : b_start + eff_bsz]
-            comb_chunk = [resolved[i][1] for i in chunk_idxs]
-            eff_starts_list = [resolved[i][0] for i in chunk_idxs]
-            token_ids, lengths_list, max_len = self._pad_token_batch(comb_chunk)
-            bsz = len(comb_chunk)
+        try:
+            if per_doc_router is not None and proto_mode == "clear":
+                per_doc_router._proto_idx = None
+                per_doc_router._proto_idx_pinned = False
+            for b_start in range(0, n_items, eff_bsz):
+                chunk_idxs = order[b_start : b_start + eff_bsz]
+                if per_doc_router is not None and proto_mode == "slice" and saved_proto_idx is not None:
+                    orig_idx = chunk_idxs[0]
+                    per_doc_router._proto_idx = saved_proto_idx[orig_idx : orig_idx + 1]
+                    per_doc_router._proto_idx_pinned = False
+                comb_chunk = [resolved[i][1] for i in chunk_idxs]
+                eff_starts_list = [resolved[i][0] for i in chunk_idxs]
+                token_ids, lengths_list, max_len = self._pad_token_batch(comb_chunk)
+                bsz = len(comb_chunk)
 
-            lengths_t = torch.tensor(lengths_list, dtype=torch.long, device=self.device)
-            starts_t = torch.tensor(eff_starts_list, dtype=torch.long, device=self.device)
-            nll_sum = torch.zeros((bsz,), dtype=torch.float64, device=self.device)
-            all_finite = torch.ones((bsz,), dtype=torch.bool, device=self.device)
+                lengths_t = torch.tensor(lengths_list, dtype=torch.long, device=self.device)
+                starts_t = torch.tensor(eff_starts_list, dtype=torch.long, device=self.device)
+                nll_sum = torch.zeros((bsz,), dtype=torch.float64, device=self.device)
+                all_finite = torch.ones((bsz,), dtype=torch.bool, device=self.device)
 
-            self._caches = [None] * len(self.model.blocks)
-            carry = None
-            for start in range(0, max_len, self.block):
-                stop = min(start + self.block, max_len)
-                ids = token_ids[:, start:stop]
-                with torch.no_grad(), torch.autocast(
-                    device_type=self.device.type,
-                    dtype=torch.float16,
-                    enabled=self.amp,
-                ):
-                    logits = self._forward(ids)
-                logp = torch.log_softmax(logits.float(), dim=-1)
-                if start == 0:
-                    mask0 = (starts_t == 0) & (lengths_t > 0)
-                    nll_sum = nll_sum - torch.where(
-                        mask0,
-                        torch.full((bsz,), row0_lp, dtype=torch.float64, device=self.device),
-                        zero_f64,
-                    )
-                elif carry is not None:
-                    c_targets = token_ids[:, start : start + 1]
-                    c_lp = carry.gather(-1, c_targets).squeeze(-1)
-                    c_mask = (start >= starts_t) & (start < lengths_t)
-                    nll_sum = nll_sum - torch.where(c_mask, c_lp.double(), zero_f64)
-                    all_finite = all_finite & torch.where(
-                        c_mask, torch.isfinite(c_lp), true_bool
-                    )
-                if stop - start > 1:
-                    body_targets = token_ids[:, start + 1 : stop]
-                    body_lp = logp[:, : stop - start - 1, :].gather(
-                        -1, body_targets.unsqueeze(-1)
-                    ).squeeze(-1)
-                    pos = torch.arange(start + 1, stop, device=self.device)
-                    b_mask = (pos[None, :] >= starts_t[:, None]) & (pos[None, :] < lengths_t[:, None])
-                    nll_sum = nll_sum - torch.where(b_mask, body_lp.double(), zero_f64).sum(dim=1)
-                    all_finite = all_finite & torch.where(
-                        b_mask, torch.isfinite(body_lp), true_bool
-                    ).all(dim=1)
-                if stop < max_len:
-                    carry = logp[:, -1, :]
+                self._caches = [None] * len(self.model.blocks)
+                carry = None
+                for start in range(0, max_len, self.block):
+                    stop = min(start + self.block, max_len)
+                    ids = token_ids[:, start:stop]
+                    with torch.no_grad(), torch.autocast(
+                        device_type=self.device.type,
+                        dtype=torch.float16,
+                        enabled=self.amp,
+                    ):
+                        logits = self._forward(ids)
+                    logp = torch.log_softmax(logits.float(), dim=-1)
+                    if start == 0:
+                        mask0 = (starts_t == 0) & (lengths_t > 0)
+                        nll_sum = nll_sum - torch.where(
+                            mask0,
+                            torch.full((bsz,), row0_lp, dtype=torch.float64, device=self.device),
+                            zero_f64,
+                        )
+                    elif carry is not None:
+                        c_targets = token_ids[:, start : start + 1]
+                        c_lp = carry.gather(-1, c_targets).squeeze(-1)
+                        c_mask = (start >= starts_t) & (start < lengths_t)
+                        nll_sum = nll_sum - torch.where(c_mask, c_lp.double(), zero_f64)
+                        all_finite = all_finite & torch.where(
+                            c_mask, torch.isfinite(c_lp), true_bool
+                        )
+                    if stop - start > 1:
+                        body_targets = token_ids[:, start + 1 : stop]
+                        body_lp = logp[:, : stop - start - 1, :].gather(
+                            -1, body_targets.unsqueeze(-1)
+                        ).squeeze(-1)
+                        pos = torch.arange(start + 1, stop, device=self.device)
+                        b_mask = (pos[None, :] >= starts_t[:, None]) & (pos[None, :] < lengths_t[:, None])
+                        nll_sum = nll_sum - torch.where(b_mask, body_lp.double(), zero_f64).sum(dim=1)
+                        all_finite = all_finite & torch.where(
+                            b_mask, torch.isfinite(body_lp), true_bool
+                        ).all(dim=1)
+                    if stop < max_len:
+                        carry = logp[:, -1, :]
 
-            # Single device->host sync per batch.
-            sums_cpu = nll_sum.cpu().tolist()
-            finite_cpu = all_finite.cpu().tolist()
-            for row, orig_idx in enumerate(chunk_idxs):
-                if not finite_cpu[row]:
-                    raise ValueError("non-finite log-probability while scoring a span")
-                count = lengths_list[row] - eff_starts_list[row]
-                results[orig_idx] = float(sums_cpu[row] / count)
+                # Single device->host sync per batch.
+                sums_cpu = nll_sum.cpu().tolist()
+                finite_cpu = all_finite.cpu().tolist()
+                for row, orig_idx in enumerate(chunk_idxs):
+                    if not finite_cpu[row]:
+                        raise ValueError("non-finite log-probability while scoring a span")
+                    count = lengths_list[row] - eff_starts_list[row]
+                    results[orig_idx] = float(sums_cpu[row] / count)
+        finally:
+            if per_doc_router is not None:
+                per_doc_router._proto_idx = saved_proto_idx
+                per_doc_router._proto_idx_pinned = saved_proto_pinned
         return results
 
     def logprobs(

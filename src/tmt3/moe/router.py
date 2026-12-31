@@ -281,6 +281,7 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                 "proto_mean", torch.zeros(self.d_model, dtype=torch.float32)
             )
             self._proto_idx = None
+            self._proto_idx_pinned = False
             self._last_proto_slots: list[int] = []
             self.proto_claim_log: list[dict[str, Any]] = []
             self._proto_streak = 0
@@ -304,6 +305,7 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                 "cosine_bias", torch.zeros(self.config.n_experts, dtype=torch.float32)
             )
             self._proto_idx = None
+            self._proto_idx_pinned = False
             self._last_proto_slots: list[int] = []
         else:
             self.proj = torch.nn.Linear(self.d_model, self.config.n_experts, bias=True)
@@ -311,6 +313,7 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
             self.proj.bias.param_role = "router"
             self.cosine_weight = None
             self._proto_idx = None
+            self._proto_idx_pinned = False
             self._last_proto_slots: list[int] = []
         self.register_buffer(
             "active_mask",
@@ -441,6 +444,7 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
             if bsz == 0:
                 idx = torch.empty((0, 1), dtype=torch.long, device=orig_device)
                 self._proto_idx = idx
+                self._proto_idx_pinned = False
                 self._last_proto_slots = []
                 return idx
 
@@ -503,6 +507,7 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                     out_eval, dtype=torch.long, device=orig_device
                 ).reshape(-1, 1)
                 self._proto_idx = idx.detach()
+                self._proto_idx_pinned = False
                 self._last_proto_slots = list(out_eval)
                 return idx
 
@@ -728,6 +733,7 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
                 self.proto_claim_log.extend(new_claims)
         idx = torch.tensor(out, dtype=torch.long, device=orig_device).reshape(-1, 1)
         self._proto_idx = idx.detach()
+        self._proto_idx_pinned = False
         self._last_proto_slots = list(out)
         return idx
 
@@ -786,6 +792,7 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
             if reset_mean and hasattr(self, "proto_mean"):
                 self.proto_mean.zero_()
         self._proto_idx = None
+        self._proto_idx_pinned = False
         self.proto_claim_log = []
         self._proto_streak = 0
         self._proto_pending.clear()
@@ -831,13 +838,31 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
             "centroid_data_ptrs": [int(self.proto_centroids.data_ptr())],
         }
 
+    def pin_proto_slot(self, slot: int, *, device=None) -> None:
+        """Explicitly pin a single proto slot for uniform batched evaluation."""
+        torch = _torch()
+        target_device = self.proto_centroids.device if device is None else device
+        self._proto_idx = torch.tensor(
+            [[int(slot)]], dtype=torch.long, device=target_device
+        )
+        self._proto_idx_pinned = True
+
+    def clear_proto_pin(self) -> None:
+        """Clear any explicit single-slot proto pin."""
+        self._proto_idx_pinned = False
+
     def _route_proto(self, pooled) -> RouterOutput:
         torch = _torch()
         bsz = int(pooled.shape[0])
         idx = self._proto_idx
-        if idx is not None and int(idx.shape[0]) == 1 and bsz > 1:
-            # Broadcast an intentionally pinned single-slot route [1, 1] -> [B, 1]
-            # for batched chunk/query evaluation without copying or mutating state.
+        if (
+            idx is not None
+            and int(idx.shape[0]) == 1
+            and bsz > 1
+            and bool(getattr(self, "_proto_idx_pinned", False))
+        ):
+            # Broadcast only an explicitly pinned single-slot route [1, 1] -> [B, 1]
+            # for uniform batched chunk/query evaluation without copying.
             idx = idx.expand(bsz, -1)
         elif idx is None or int(idx.shape[0]) != bsz:
             # Fallback for a bare forward (no host assignment yet): nearest

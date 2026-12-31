@@ -472,11 +472,17 @@ def _make_proto_arm_model_and_stack(seed: int = 123, n_experts: int = 4):
             seed=seed,
         ),
     )
-    # Give every expert distinct non-zero LoRA weights so any misroute alters NLL.
+    # Give every expert distinct non-zero LoRA A and B weights so any misroute alters NLL.
+    nonzero_a = 0
+    nonzero_b = 0
     with torch.no_grad():
         for name, param in stack.named_parameters():
-            if "lora_" in name:
+            if name.endswith("_A"):
                 param.normal_(0.0, 0.25)
+                nonzero_a += int(param.count_nonzero().item())
+            elif name.endswith("_B"):
+                param.normal_(0.0, 0.25)
+                nonzero_b += int(param.count_nonzero().item())
         # Seed filled orthonormal-ish centroids with distinct directions.
         centroids = torch.randn(n_experts, cfg.d_model)
         centroids = torch.nn.functional.normalize(centroids, dim=-1)
@@ -484,6 +490,8 @@ def _make_proto_arm_model_and_stack(seed: int = 123, n_experts: int = 4):
         stack.router.proto_filled.fill_(True)
         stack.router.proto_counts.fill_(1)
         stack.router.active_mask.fill_(True)
+    assert nonzero_a > 0, "expected nonzero *_A LoRA weights in ExpertStack fixture"
+    assert nonzero_b > 0, "expected nonzero *_B LoRA weights in ExpertStack fixture"
     model.eval()
     return model, stack
 
@@ -511,7 +519,7 @@ def test_real_expertstack_proto_pinned_batch_zero_misroutes_and_no_cache_contami
     slices = {"dom": rng.integers(0, 128, size=blob_len, dtype=np.uint8).tobytes()}
     ngram_train = rng.integers(128, 256, size=1024, dtype=np.uint8).tobytes()
     pinned_slot = 2
-    stack.router._proto_idx = torch.tensor([[pinned_slot]], dtype=torch.long)
+    stack.router.pin_proto_slot(pinned_slot)
 
     ref_adapter = cl_eval.ArmLogprobs(model, block=256, device=torch.device("cpu"), batch_size=1)
     batched_adapter = cl_eval.ArmLogprobs(model, block=256, device=torch.device("cpu"), batch_size=3)
@@ -557,7 +565,7 @@ def test_real_expertstack_proto_pinned_batch_zero_misroutes_and_no_cache_contami
         )
     assert len(queries) == 256
 
-    stack.router._proto_idx = torch.tensor([[pinned_slot]], dtype=torch.long)
+    stack.router.pin_proto_slot(pinned_slot)
     ref_synth = cl_eval.score_synth_fact_eval(ref_adapter, cards, queries, check_overlap=False, batch_size=1)
 
     observed_routes.clear()
@@ -635,7 +643,7 @@ def test_real_expertstack_unpinned_grouped_batch_zero_flips_and_parity():
     flips = 0
     for slot, idxs in by_slot.items():
         observed_slots.clear()
-        stack.router._proto_idx = torch.tensor([[slot]], dtype=torch.long)
+        stack.router.pin_proto_slot(slot)
         combined = [prompts[i].encode("utf-8") + b" " + golds[i].encode("utf-8") for i in idxs]
         offsets = [len(prompts[i].encode("utf-8")) + 1 for i in idxs]
         vals = adapter.slice_nll_batch(combined, start_offsets=offsets, batch_size=8)
@@ -707,15 +715,195 @@ def test_lazy_backend_compiler_failed_falls_back_cleanly_to_eager(monkeypatch):
         comp2._forward(ids)
 
 
+def test_real_expertstack_per_doc_route_alignment_and_no_stale_broadcast():
+    """Regression for P1 #1: per-doc [B, 1] routes must not misalign on length-sort,
+    and an unpinned stale singleton [1, 1] _proto_idx must NOT broadcast across docs.
+    """
+    model, stack = _make_proto_arm_model_and_stack(seed=97, n_experts=4)
+    # Explicitly assert nonzero *_B weights are active in this test.
+    b_nonzero = sum(
+        int(p.count_nonzero().item())
+        for n, p in stack.named_parameters()
+        if n.endswith("_B")
+    )
+    assert b_nonzero > 0
+
+    # Variable-length docs so length-sorting would reorder indices [0, 1, 2, 3].
+    items = [
+        b"A" * 60,   # longest -> would move to end if sorted
+        b"B" * 12,   # shortest -> would move to start if sorted
+        b"C" * 44,
+        b"D" * 24,
+    ]
+    per_doc_slots = [3, 0, 2, 1]
+    start_offsets = [4, 4, 4, 4]
+
+    batched_adapter = cl_eval.ArmLogprobs(model, block=16, device=torch.device("cpu"), batch_size=4)
+    ref_adapter = cl_eval.ArmLogprobs(model, block=16, device=torch.device("cpu"), batch_size=1)
+
+    # Scalar B=1 reference with exact per-doc slot.
+    ref_nlls = []
+    ref_lps = []
+    for item, off, slot in zip(items, start_offsets, per_doc_slots):
+        stack.router.pin_proto_slot(slot)
+        ref_nlls.append(ref_adapter.score_span_ce(item[:off], item[off:]))
+        ref_lps.append(ref_adapter.logprobs(item))
+
+    # 1. Per-doc [N, 1] unpinned _proto_idx through slice_nll_batch & logprobs_batch.
+    stack.router._proto_idx = torch.tensor(per_doc_slots, dtype=torch.long).reshape(-1, 1)
+    stack.router.clear_proto_pin()
+    got_nlls = batched_adapter.slice_nll_batch(items, start_offsets=start_offsets, batch_size=4)
+    got_lps = batched_adapter.logprobs_batch(items, batch_size=4)
+    max_nll_diff = max(abs(a - b) for a, b in zip(got_nlls, ref_nlls))
+    max_lp_diff = max(float(np.max(np.abs(a - b))) for a, b in zip(got_lps, ref_lps))
+    assert max_nll_diff <= 1e-5, f"per-doc route misalignment NLL diff={max_nll_diff}"
+    assert max_lp_diff <= 1e-5, f"per-doc route misalignment logprob diff={max_lp_diff}"
+
+    # Original [N, 1] _proto_idx must be restored cleanly.
+    assert tuple(stack.router._proto_idx.shape) == (len(items), 1)
+    assert stack.router._proto_idx.reshape(-1).tolist() == per_doc_slots
+
+    # 2. Stale unpinned singleton [1, 1] _proto_idx must NOT broadcast across B>1 docs.
+    stale_slot = 2
+    stack.router._proto_idx = torch.tensor([[stale_slot]], dtype=torch.long)
+    stack.router.clear_proto_pin()
+    assert batched_adapter._eval_batch_safety()[0] is False
+
+    # Router-level check: bare forward with B=4 must use nearest centroid, NOT broadcast stale slot 2.
+    pooled = torch.randn(4, stack.d_model)
+    out = stack.router._route_proto(pooled)
+    keys = stack.router._normalize(pooled.detach())
+    expected_nearest = (keys @ stack.router.proto_centroids.T).argmax(dim=-1, keepdim=True)
+    assert torch.equal(out.top_idx, expected_nearest)
+
+    # Adapter-level check: slice_nll_batch under stale unpinned [1, 1] matches B=1 nearest-centroid ref.
+    stack.router._proto_idx = None
+    stack.router.clear_proto_pin()
+    nearest_ref_nlls = [ref_adapter.score_span_ce(item[:off], item[off:]) for item, off in zip(items, start_offsets)]
+    stack.router._proto_idx = torch.tensor([[stale_slot]], dtype=torch.long)
+    stack.router.clear_proto_pin()
+    stale_got_nlls = batched_adapter.slice_nll_batch(items, start_offsets=start_offsets, batch_size=4)
+    stale_diff = max(abs(a - b) for a, b in zip(stale_got_nlls, nearest_ref_nlls))
+    # Verify stale [1, 1] stayed unbatched and did not force all docs to stale_slot.
+    assert stale_diff <= 1e-5, f"stale singleton broadcast diff={stale_diff}"
+
+
+def test_b2_warmup_and_b3_capacity_stay_at_batch_size_1():
+    """Regression for P1 #3: B2 warmup and B3 capacity-limited arms must run at B=1
+    (zero dropped contributions, Delta == 0.0), while safe modes allow batching.
+    """
+    from tmt3.moe import experts as moe_experts
+    from tmt3.train import pretrain
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("run_phase4b_moe", Path("tools/run_phase4b_moe.py"))
+    assert spec is not None and spec.loader is not None
+    p4b = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(p4b)
+
+    cuda_dev = SimpleNamespace(type="cuda")
+    cpu_dev = SimpleNamespace(type="cpu")
+
+    def _make_nonproto_stack(routing, *, n_experts, warmup_steps, capacity_factor, seed):
+        torch.manual_seed(seed)
+        mcfg = pretrain.PretrainConfig(
+            arm="window", d_model=32, n_layers=1, d_ff=64, window=16, seq_len=32, seed=seed
+        )
+        m = pretrain.ArmModel(mcfg)
+        st = moe_experts.attach_adapter_moe(
+            m,
+            moe_experts.ExpertConfig(
+                n_experts=n_experts,
+                max_experts=n_experts,
+                rank=8,
+                alpha=16.0,
+                top_k=1,
+                routing=routing,
+                warmup_steps=warmup_steps,
+                aux_alpha=0.0,
+                capacity_factor=capacity_factor,
+                seed=seed,
+            ),
+        )
+        with torch.no_grad():
+            for name, param in st.named_parameters():
+                if name.endswith(("_A", "_B")):
+                    param.normal_(0.0, 0.25)
+        m.eval()
+        return m, st
+
+    # B2-style warmup + capacity-limited model.
+    b2_model, b2_stack = _make_nonproto_stack(
+        "learned", n_experts=4, warmup_steps=100, capacity_factor=1.25, seed=101
+    )
+    b2_cfg = SimpleNamespace(batch_size=8, arm_norm="B2")
+    assert p4b._safe_eval_batch_size(b2_cfg, b2_stack, cuda_dev) == 1
+    assert p4b._safe_eval_batch_size(b2_cfg, b2_stack, cpu_dev) == 1
+
+    # B3-style capacity-limited model.
+    b3_model, b3_stack = _make_nonproto_stack(
+        "learned", n_experts=4, warmup_steps=50, capacity_factor=1.25, seed=102
+    )
+    b3_cfg = SimpleNamespace(batch_size=8, arm_norm="B3")
+    assert p4b._safe_eval_batch_size(b3_cfg, b3_stack, cuda_dev) == 1
+    assert p4b._safe_eval_batch_size(b3_cfg, b3_stack, cpu_dev) == 1
+
+    # Safe modes allow batch_size > 1 on CUDA (and B=1 on CPU for #78 parity).
+    _, b0_stack = _make_nonproto_stack(
+        "oracle", n_experts=4, warmup_steps=0, capacity_factor=None, seed=103
+    )
+    b0_cfg = SimpleNamespace(batch_size=8, arm_norm="B0")
+    assert p4b._safe_eval_batch_size(b0_cfg, b0_stack, cuda_dev) == 8
+    assert p4b._safe_eval_batch_size(b0_cfg, b0_stack, cpu_dev) == 1
+
+    _, b1_stack = _make_nonproto_stack(
+        "learned", n_experts=1, warmup_steps=0, capacity_factor=None, seed=104
+    )
+    b1_cfg = SimpleNamespace(batch_size=8, arm_norm="B1")
+    assert p4b._safe_eval_batch_size(b1_cfg, b1_stack, cuda_dev) == 8
+
+    _, proto_stack = _make_proto_arm_model_and_stack(seed=105, n_experts=4)
+    proto_cfg = SimpleNamespace(batch_size=8, arm_norm="B4_PROTO")
+    assert p4b._safe_eval_batch_size(proto_cfg, proto_stack, cuda_dev) == 8
+
+    # End-to-end ArmLogprobs check: B2 and B3 stay strictly at B=1, dropped_fraction == 0.0, Delta == 0.0.
+    items = [b"x" * 20, b"y" * 12, b"z" * 28, b"w" * 16]
+    offsets = [4, 4, 4, 4]
+    for arm_name, model, stack in (("B2", b2_model, b2_stack), ("B3", b3_model, b3_stack)):
+        observed_drops: list[float] = []
+        observed_bsz: list[int] = []
+        orig_route = stack.router.route
+
+        def recording_route(pooled, *, _orig=orig_route, _d=observed_drops, _b=observed_bsz, **kw):
+            out = _orig(pooled, **kw)
+            _b.append(int(pooled.shape[0]))
+            _d.append(float(out.dropped_fraction.item()))
+            return out
+
+        stack.router.route = recording_route
+        ref = cl_eval.ArmLogprobs(model, block=16, device=torch.device("cpu"), batch_size=1)
+        bat = cl_eval.ArmLogprobs(model, block=16, device=torch.device("cpu"), batch_size=4)
+        assert bat._eval_batch_safety()[0] is False
+        ref_vals = [ref.score_span_ce(it[:off], it[off:]) for it, off in zip(items, offsets)]
+        observed_drops.clear()
+        observed_bsz.clear()
+        bat_vals = bat.slice_nll_batch(items, start_offsets=offsets, batch_size=4)
+        assert max(observed_bsz) == 1, f"{arm_name} ran with batch size > 1: {observed_bsz}"
+        assert max(observed_drops) == 0.0, f"{arm_name} dropped contributions: {observed_drops}"
+        max_diff = max(abs(a - b) for a, b in zip(bat_vals, ref_vals))
+        assert max_diff == 0.0, f"{arm_name} expected exact 0.0 diff, got {max_diff}"
+
+
 def test_phase4b_evaluate_stage_moe_wires_batch_size_and_compile():
     """Smoke-check that tools/run_phase4b_moe.py passes batch_size and compile to ArmLogprobs."""
     from pathlib import Path
     src_p4b = Path("tools/run_phase4b_moe.py").read_text(encoding="utf-8")
-    assert 'eval_batch_size = max(1, int(cfg.batch_size)) if device.type == "cuda" else 1' in src_p4b
+    assert "eval_batch_size = _safe_eval_batch_size(cfg, stack, device)" in src_p4b
     assert "compile=bool(cfg.compile)" in src_p4b
     assert "batch_size=eval_batch_size" in src_p4b
 
     src_p35 = Path("tools/run_phase35_upcycle.py").read_text(encoding="utf-8")
-    assert 'eval_batch_size = max(1, int(args.batch_size)) if device.type == "cuda" else 1' in src_p35
+    assert "eval_batch_size = phase4b._safe_eval_batch_size(p4b_cfg, stack, device)" in src_p35
     assert "compile=eval_compile" in src_p35
     assert "batch_size=eval_batch_size" in src_p35
