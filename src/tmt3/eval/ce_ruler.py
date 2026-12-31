@@ -105,10 +105,18 @@ MAX_CONTEXT = 8
 CHECKPOINT_FORMAT = "tmt3.ce_checkpoint.v1"
 # Repeated CL stages score identical immutable slices against the same frozen
 # order-8 training bytes. Retain exact scalar results under a strict byte
-# budget; model logits and overlap validation are never cached.
+# budget; model logits are never cached.
 _NGRAM_CACHE_LIMIT_BYTES = 32 * 1024 * 1024
 _NGRAM_CACHE: OrderedDict[tuple[bytes, bytes | None], float] = OrderedDict()
 _NGRAM_CACHE_BYTES = 0
+# In-process memoization for verified-clean overlap guard checks (#82).
+# Keyed by immutable SHA-256 digests + slice metadata + mode + thresholds.
+# ONLY clean (non-overlapping) results are cached; overlapping bytes ALWAYS
+# raise OverlapError. Model logits are never cached here.
+_OVERLAP_CLEAN_CACHE_MAX = 256
+_OVERLAP_CLEAN_CACHE: OrderedDict[tuple[Any, ...], bool] = OrderedDict()
+_OVERLAP_CACHE_HITS = 0
+_OVERLAP_CACHE_MISSES = 0
 # Secondary hash-keyed scalar caches (SHA-256 + length + float64 only;
 # never raw corpus bytes, ADR-0016):
 # - _NGRAM_SCALAR_CACHE records computed/hit scalars for export_ngram_cache so
@@ -479,6 +487,14 @@ def _clear_ngram_cache() -> None:
     _NGRAM_SCALAR_CACHE.clear()
     _NGRAM_SCALAR_DOMAIN_KEYS.clear()
     _NGRAM_CACHE_HAS_IMPORTED = False
+
+
+def _clear_overlap_cache() -> None:
+    """Clear memoized verified-clean overlap guard checks."""
+    global _OVERLAP_CACHE_HITS, _OVERLAP_CACHE_MISSES
+    _OVERLAP_CLEAN_CACHE.clear()
+    _OVERLAP_CACHE_HITS = 0
+    _OVERLAP_CACHE_MISSES = 0
 
 
 class CheckpointError(ValueError):
@@ -1044,25 +1060,90 @@ def _overlap_guard(
     *,
     slice_mode: str = DEFAULT_SLICE_MODE,
 ) -> None:
+    global _OVERLAP_CACHE_HITS, _OVERLAP_CACHE_MISSES
     mode = _validate_slice_mode(slice_mode)
+    boundary = int(OVERLAP_ANCHOR_BYTES)
+    interior = int(INTERIOR_OVERLAP_BYTES)
+
+    # Pre-resolve bytes and immutable SHA-256 digests once per unique input so
+    # repeated clean evaluations over the same frozen slice/train set skip
+    # redundant substring scans while guaranteeing overlapping inputs always
+    # raise OverlapError.
+    global_train_bytes: bytes | None = None
+    global_train_id: tuple[str, int] = ("", -1)
+    if train_data is not None and not isinstance(train_data, Mapping):
+        global_train_bytes = _as_bytes(train_data)
+        global_train_id = (_sha256_hex(global_train_bytes), len(global_train_bytes))
+    mapping_train_ids: dict[str, tuple[str, int]] = {}
+
+    prepared: list[tuple[CESlice, bytes, bytes | None]] = []
+    slice_keys: list[tuple[Any, ...]] = []
+    for s in sl:
+        data = _as_bytes(s.data)
+        if s.train is not None:
+            train = _as_bytes(s.train)
+            eff_id = (_sha256_hex(train), len(train))
+        elif train_data is None:
+            train = None
+            eff_id = ("", -1)
+        elif isinstance(train_data, Mapping):
+            raw = train_data.get(s.domain)
+            if raw is None:
+                train = None
+                eff_id = ("", -1)
+            else:
+                train = _as_bytes(raw)
+                eff_id = mapping_train_ids.get(s.domain)
+                if eff_id is None:
+                    eff_id = (_sha256_hex(train), len(train))
+                    mapping_train_ids[s.domain] = eff_id
+        else:
+            train = global_train_bytes
+            eff_id = global_train_id
+        prepared.append((s, data, train))
+        slice_keys.append((
+            _sha256_hex(data),
+            len(data),
+            eff_id[0],
+            eff_id[1],
+            s.domain,
+            s.source_id,
+            s.start,
+            s.end,
+        ))
+
+    # Key includes (train_data_sha256, tuple(slice_sha256s...), slice_mode,
+    # boundary=128, interior=512).
+    cache_key = (
+        global_train_id[0],
+        global_train_id[1],
+        tuple(slice_keys),
+        mode,
+        boundary,
+        interior,
+    )
+    if cache_key in _OVERLAP_CLEAN_CACHE:
+        _OVERLAP_CLEAN_CACHE.move_to_end(cache_key)
+        _OVERLAP_CACHE_HITS += 1
+        return
+    _OVERLAP_CACHE_MISSES += 1
+
     seen: dict[bytes, str] = {}
     span_groups: dict[tuple[str, str], list[tuple[int, int, str]]] = {}
     raw_entries: list[tuple[CESlice, bytes]] = []
-    for s in sl:
-        data = _as_bytes(s.data)
+    for s, data, train in prepared:
         if data in seen:
             raise OverlapError(
                 f"identical held-out slices in domains {seen[data]!r} and "
                 f"{s.domain!r}: overlapping slices make the SE dishonest")
         seen[data] = s.domain
-        train = _effective_train(s, train_data)
         if train is not None:
             if data in train:
                 raise OverlapError(
                     f"slice {s.domain!r} is reachable from the training bytes: "
                     "reserving bytes you also train on measures memorization, "
                     "not generalization")
-            if _has_partial_byte_overlap(data, train):
+            if _has_partial_byte_overlap(data, train, anchor=boundary, interior=interior):
                 raise OverlapError(
                     f"slice {s.domain!r} has partial byte overlap with the "
                     "training bytes: reserving bytes that overlap training "
@@ -1122,12 +1203,18 @@ def _overlap_guard(
                     == (sb.domain, sb.source_id or sb.domain)
                 ):
                     continue
-                if _has_partial_byte_overlap(da, db):
+                if _has_partial_byte_overlap(da, db, anchor=boundary, interior=interior):
                     raise OverlapError(
                         f"partial byte overlap detected between held-out slices "
                         f"{sa.domain!r} and {sb.domain!r}: overlapping slices "
                         "make the SE dishonest"
                     )
+
+    # Record ONLY verified-clean checks.
+    _OVERLAP_CLEAN_CACHE[cache_key] = True
+    _OVERLAP_CLEAN_CACHE.move_to_end(cache_key)
+    while len(_OVERLAP_CLEAN_CACHE) > _OVERLAP_CLEAN_CACHE_MAX:
+        _OVERLAP_CLEAN_CACHE.popitem(last=False)
 
 
 def _mean_se(values: list[float]) -> tuple[float, float]:

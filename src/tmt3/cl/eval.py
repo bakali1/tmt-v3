@@ -95,6 +95,9 @@ class ArmLogprobs:
         vocab: int = 256,
         retrieval=None,
         retrieval_query_bytes: int = 512,
+        compile: bool = False,
+        compile_kwargs: Mapping[str, Any] | None = None,
+        batch_size: int | None = None,
     ) -> None:
         self.model = model
         self.block = int(block)
@@ -103,6 +106,13 @@ class ArmLogprobs:
         self.vocab = int(vocab)
         self.retrieval = retrieval
         self.retrieval_query_bytes = int(retrieval_query_bytes)
+        self.compile = bool(compile)
+        self.compile_kwargs = dict(compile_kwargs or {})
+        self.batch_size = None if batch_size is None else max(1, int(batch_size))
+        self._compiled_forward: Any = None
+        self._compile_attempted: bool = False
+        self._compile_active: bool = False
+        self._compile_fallback_reason: str | None = None
         self._caches: list[Any] = []
         # The CL evaluator reuses one adapter while visiting the same eval
         # slices at each stage. Keep only prepared byte-id tensors here: model
@@ -142,9 +152,10 @@ class ArmLogprobs:
             self._token_tensor_bytes += size
         return tensor
 
-    def _forward(self, ids):
+    def _forward_with_caches(self, ids, caches):
         model = self.model
         x = model.frontend.embed(ids)
+        new_caches = []
         for index, (holder, norm, mlp_norm, mlp) in enumerate(
             zip(model.blocks, model.norms, model.mlp_norms, model.mlps)
         ):
@@ -153,23 +164,91 @@ class ArmLogprobs:
                     "cached eval is exact for window layers only; got "
                     f"{holder.kind!r} at layer {index}"
                 )
-            out, self._caches[index] = holder.block.forward(
-                norm(x), self._caches[index]
-            )
+            out, next_cache = holder.block.forward(norm(x), caches[index])
+            new_caches.append(next_cache)
             x = x + out
             x = x + mlp(mlp_norm(x))
-        return model.frontend.logits(model.final_norm(x))
+        return model.frontend.logits(model.final_norm(x)), new_caches
+
+    def _get_forward_fn(self):
+        """Return optional compiled forward with clean eager fallback."""
+        if not self._compile_attempted:
+            self._compile_attempted = True
+            torch = pretrain.torch
+            if (
+                self.compile
+                and torch is not None
+                and hasattr(torch, "compile")
+                and getattr(self.device, "type", "cpu") != "cpu"
+            ):
+                try:
+                    self._compiled_forward = torch.compile(
+                        self._forward_with_caches, **self.compile_kwargs
+                    )
+                    self._compile_active = True
+                except Exception as exc:  # noqa: BLE001 - clean eager fallback
+                    self._compiled_forward = None
+                    self._compile_active = False
+                    self._compile_fallback_reason = repr(exc)
+            elif self.compile and getattr(self.device, "type", "cpu") == "cpu":
+                self._compile_fallback_reason = "cpu_eager_fallback"
+            elif self.compile:
+                self._compile_fallback_reason = "torch_compile_unavailable"
+        return self._compiled_forward if self._compiled_forward is not None else self._forward_with_caches
+
+    def _forward(self, ids):
+        fn = self._get_forward_fn()
+        logits, self._caches = fn(ids, self._caches)
+        return logits
+
+    def _resolve_combined(
+        self,
+        data: bytes,
+        *,
+        query: str | bytes | None = None,
+        prefix: bytes | None = None,
+    ) -> tuple[bytes, bytes]:
+        raw = bytes(data)
+        if prefix is None:
+            resolved_prefix = b""
+            if self.retrieval is not None:
+                q = query if query is not None else raw[: self.retrieval_query_bytes]
+                resolved_prefix = self.retrieval.prefix_for(q).prefix_bytes
+        else:
+            resolved_prefix = bytes(prefix)
+            if self.retrieval is not None:
+                q = query if query is not None else raw[: self.retrieval_query_bytes]
+                resolved_prefix = self.retrieval.prefix_for(q).prefix_bytes + resolved_prefix
+        return resolved_prefix, resolved_prefix + raw
+
+    def _pad_token_batch(self, combined_list: Sequence[bytes]):
+        """Pack variable-length byte sequences into one right-padded device tensor."""
+        torch = pretrain.torch
+        lengths = [len(c) for c in combined_list]
+        max_len = max(lengths) if lengths else 0
+        bsz = len(combined_list)
+        if bsz == 1:
+            return self._token_tensor(combined_list[0])[None], lengths, max_len
+        arr = np.zeros((bsz, max_len), dtype=np.int64)
+        for i, c in enumerate(combined_list):
+            if c:
+                arr[i, : len(c)] = np.frombuffer(c, dtype=np.uint8)
+        return torch.from_numpy(arr).to(self.device), lengths, max_len
 
     def _logprobs_combined(self, combined: bytes) -> np.ndarray:
         torch = pretrain.torch
         if torch is None:  # pragma: no cover - callers gate on torch first
             raise RuntimeError("external eval needs torch")
-        buf = np.frombuffer(combined, dtype=np.uint8)
-        n = int(buf.size)
-        out = np.full((n, self.vocab), -np.inf, dtype=np.float64)
+        n = len(combined)
         if n == 0:
-            return out
-        out[0] = -math.log(self.vocab)  # row 0 is never scored by the ruler
+            return np.full((0, self.vocab), -np.inf, dtype=np.float64)
+        # Keep per-block log_softmax on-device and transfer once at the end.
+        out_t = torch.full(
+            (n, self.vocab),
+            float("-inf"),
+            dtype=torch.float32,
+            device=self.device,
+        )
         self._caches = [None] * len(self.model.blocks)
         carry = None
         token_ids = self._token_tensor(combined)
@@ -182,12 +261,213 @@ class ArmLogprobs:
                 enabled=self.amp,
             ):
                 logits = self._forward(ids)
-            logp = torch.log_softmax(logits[0].float(), dim=-1).cpu().numpy()
+            logp = torch.log_softmax(logits[0].float(), dim=-1)
             if carry is not None:
-                out[start] = carry
-            out[start + 1 : stop] = logp[: stop - start - 1]
+                out_t[start] = carry
+            if stop - start > 1:
+                out_t[start + 1 : stop] = logp[: stop - start - 1]
             carry = logp[-1]
+        out = out_t.cpu().numpy().astype(np.float64, copy=False)
+        out[0] = -math.log(self.vocab)  # row 0 is never scored by the ruler
         return out
+
+    def logprobs_batch(
+        self,
+        items: Sequence[bytes],
+        *,
+        queries: Sequence[str | bytes | None] | None = None,
+        prefixes: Sequence[bytes | None] | None = None,
+        batch_size: int | None = None,
+    ) -> list[np.ndarray]:
+        """Batched teacher-forced log-probabilities with exact A4 prefix semantics."""
+        torch = pretrain.torch
+        if torch is None:  # pragma: no cover - callers gate on torch first
+            raise RuntimeError("external eval needs torch")
+        n_items = len(items)
+        if n_items == 0:
+            return []
+        if queries is not None and len(queries) != n_items:
+            raise ValueError("queries length must match items length")
+        if prefixes is not None and len(prefixes) != n_items:
+            raise ValueError("prefixes length must match items length")
+
+        resolved: list[tuple[bytes, bytes]] = []
+        for idx, data in enumerate(items):
+            q = None if queries is None else queries[idx]
+            p = None if prefixes is None else prefixes[idx]
+            resolved.append(self._resolve_combined(data, query=q, prefix=p))
+
+        order = sorted(range(n_items), key=lambda i: len(resolved[i][1]))
+        eff_bsz = batch_size if batch_size is not None else self.batch_size
+        if eff_bsz is None:
+            eff_bsz = n_items if n_items <= 32 else 32
+        eff_bsz = max(1, int(eff_bsz))
+
+        results: list[np.ndarray | None] = [None] * n_items
+        for b_start in range(0, n_items, eff_bsz):
+            chunk_idxs = order[b_start : b_start + eff_bsz]
+            comb_chunk = [resolved[i][1] for i in chunk_idxs]
+            if len(comb_chunk) == 1:
+                orig_idx = chunk_idxs[0]
+                pref, _comb = resolved[orig_idx]
+                full = self._logprobs_combined(comb_chunk[0])
+                results[orig_idx] = full[len(pref) :] if pref else full
+                continue
+
+            token_ids, lengths, max_len = self._pad_token_batch(comb_chunk)
+            bsz = len(comb_chunk)
+            if max_len == 0:
+                for orig_idx in chunk_idxs:
+                    results[orig_idx] = np.full((0, self.vocab), -np.inf, dtype=np.float64)
+                continue
+            out_t = torch.full(
+                (bsz, max_len, self.vocab),
+                float("-inf"),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            self._caches = [None] * len(self.model.blocks)
+            carry = None
+            for start in range(0, max_len, self.block):
+                stop = min(start + self.block, max_len)
+                ids = token_ids[:, start:stop]
+                with torch.no_grad(), torch.autocast(
+                    device_type=self.device.type,
+                    dtype=torch.float16,
+                    enabled=self.amp,
+                ):
+                    logits = self._forward(ids)
+                logp = torch.log_softmax(logits.float(), dim=-1)
+                if carry is not None:
+                    out_t[:, start] = carry
+                if stop - start > 1:
+                    out_t[:, start + 1 : stop] = logp[:, : stop - start - 1]
+                carry = logp[:, -1]
+            # Single device->host transfer per batch.
+            out_np = out_t.cpu().numpy().astype(np.float64, copy=False)
+            for row, orig_idx in enumerate(chunk_idxs):
+                pref, comb = resolved[orig_idx]
+                length = len(comb)
+                arr = out_np[row, :length].copy() if length > 0 else np.full((0, self.vocab), -np.inf, dtype=np.float64)
+                if length > 0:
+                    arr[0] = -math.log(self.vocab)
+                results[orig_idx] = arr[len(pref) :] if pref else arr
+        return [r for r in results if r is not None]
+
+    def slice_nll_batch(
+        self,
+        items: Sequence[bytes],
+        *,
+        queries: Sequence[str | bytes | None] | None = None,
+        prefixes: Sequence[bytes | None] | None = None,
+        start_offsets: Sequence[int] | None = None,
+        batch_size: int | None = None,
+    ) -> list[float]:
+        """Direct on-device batched teacher-forced NLL (nats/byte).
+
+        Avoids materializing ``(N, vocab)`` CPU arrays and eliminates per-block
+        ``.cpu().numpy()`` syncs by gathering target-byte log-probabilities and
+        accumulating in float64 on-device, transferring once per batch.
+        """
+        torch = pretrain.torch
+        if torch is None:  # pragma: no cover - callers gate on torch first
+            raise RuntimeError("external eval needs torch")
+        n_items = len(items)
+        if n_items == 0:
+            return []
+        if queries is not None and len(queries) != n_items:
+            raise ValueError("queries length must match items length")
+        if prefixes is not None and len(prefixes) != n_items:
+            raise ValueError("prefixes length must match items length")
+        if start_offsets is not None and len(start_offsets) != n_items:
+            raise ValueError("start_offsets length must match items length")
+
+        resolved: list[tuple[int, bytes]] = []
+        for idx, data in enumerate(items):
+            q = None if queries is None else queries[idx]
+            p = None if prefixes is None else prefixes[idx]
+            ret_prefix, comb = self._resolve_combined(data, query=q, prefix=p)
+            rel_start = 0 if start_offsets is None else int(start_offsets[idx])
+            eff_start = len(ret_prefix) + rel_start
+            if eff_start < 0 or eff_start >= len(comb):
+                raise ValueError(
+                    f"item {idx}: scored start offset {eff_start} out of range for length {len(comb)}"
+                )
+            resolved.append((eff_start, comb))
+
+        order = sorted(range(n_items), key=lambda i: len(resolved[i][1]))
+        eff_bsz = batch_size if batch_size is not None else self.batch_size
+        if eff_bsz is None:
+            eff_bsz = n_items if n_items <= 32 else 32
+        eff_bsz = max(1, int(eff_bsz))
+
+        results: list[float] = [0.0] * n_items
+        row0_lp = -math.log(self.vocab)
+        zero_f64 = torch.zeros((), dtype=torch.float64, device=self.device)
+        true_bool = torch.ones((), dtype=torch.bool, device=self.device)
+
+        for b_start in range(0, n_items, eff_bsz):
+            chunk_idxs = order[b_start : b_start + eff_bsz]
+            comb_chunk = [resolved[i][1] for i in chunk_idxs]
+            eff_starts_list = [resolved[i][0] for i in chunk_idxs]
+            token_ids, lengths_list, max_len = self._pad_token_batch(comb_chunk)
+            bsz = len(comb_chunk)
+
+            lengths_t = torch.tensor(lengths_list, dtype=torch.long, device=self.device)
+            starts_t = torch.tensor(eff_starts_list, dtype=torch.long, device=self.device)
+            nll_sum = torch.zeros((bsz,), dtype=torch.float64, device=self.device)
+            all_finite = torch.ones((bsz,), dtype=torch.bool, device=self.device)
+
+            self._caches = [None] * len(self.model.blocks)
+            carry = None
+            for start in range(0, max_len, self.block):
+                stop = min(start + self.block, max_len)
+                ids = token_ids[:, start:stop]
+                with torch.no_grad(), torch.autocast(
+                    device_type=self.device.type,
+                    dtype=torch.float16,
+                    enabled=self.amp,
+                ):
+                    logits = self._forward(ids)
+                logp = torch.log_softmax(logits.float(), dim=-1)
+                if start == 0:
+                    mask0 = (starts_t == 0) & (lengths_t > 0)
+                    nll_sum = nll_sum - torch.where(
+                        mask0,
+                        torch.full((bsz,), row0_lp, dtype=torch.float64, device=self.device),
+                        zero_f64,
+                    )
+                elif carry is not None:
+                    c_targets = token_ids[:, start : start + 1]
+                    c_lp = carry.gather(-1, c_targets).squeeze(-1)
+                    c_mask = (start >= starts_t) & (start < lengths_t)
+                    nll_sum = nll_sum - torch.where(c_mask, c_lp.double(), zero_f64)
+                    all_finite = all_finite & torch.where(
+                        c_mask, torch.isfinite(c_lp), true_bool
+                    )
+                if stop - start > 1:
+                    body_targets = token_ids[:, start + 1 : stop]
+                    body_lp = logp[:, : stop - start - 1, :].gather(
+                        -1, body_targets.unsqueeze(-1)
+                    ).squeeze(-1)
+                    pos = torch.arange(start + 1, stop, device=self.device)
+                    b_mask = (pos[None, :] >= starts_t[:, None]) & (pos[None, :] < lengths_t[:, None])
+                    nll_sum = nll_sum - torch.where(b_mask, body_lp.double(), zero_f64).sum(dim=1)
+                    all_finite = all_finite & torch.where(
+                        b_mask, torch.isfinite(body_lp), true_bool
+                    ).all(dim=1)
+                if stop < max_len:
+                    carry = logp[:, -1, :]
+
+            # Single device->host sync per batch.
+            sums_cpu = nll_sum.cpu().tolist()
+            finite_cpu = all_finite.cpu().tolist()
+            for row, orig_idx in enumerate(chunk_idxs):
+                if not finite_cpu[row]:
+                    raise ValueError("non-finite log-probability while scoring a span")
+                count = lengths_list[row] - eff_starts_list[row]
+                results[orig_idx] = float(sums_cpu[row] / count)
+        return results
 
     def logprobs(
         self,
@@ -203,23 +483,13 @@ class ArmLogprobs:
         and prepended to the model input; the returned rows still align one to
         one with ``data``.
         """
-        raw = bytes(data)
-        if prefix is None:
-            prefix = b""
-            if self.retrieval is not None:
-                if query is None:
-                    query = raw[: self.retrieval_query_bytes]
-                prefix = self.retrieval.prefix_for(query).prefix_bytes
-        else:
-            prefix = bytes(prefix)
-            if self.retrieval is not None:
-                q = query if query is not None else raw[: self.retrieval_query_bytes]
-                prefix = self.retrieval.prefix_for(q).prefix_bytes + prefix
-        combined = prefix + raw
+        resolved_prefix, combined = self._resolve_combined(
+            data, query=query, prefix=prefix
+        )
         full = self._logprobs_combined(combined)
-        if not prefix:
+        if not resolved_prefix:
             return full
-        return full[len(prefix) :]
+        return full[len(resolved_prefix) :]
 
     def score_span_ce(
         self,
@@ -234,14 +504,11 @@ class ArmLogprobs:
         if not span:
             raise ValueError("cannot score an empty span")
         combined = prefix + span
-        lp = self.logprobs(combined, query=query)
-        start = len(prefix)
-        positions = np.arange(start, len(combined))
-        targets = np.frombuffer(span, dtype=np.uint8)
-        vals = lp[positions, targets]
-        if not np.all(np.isfinite(vals)):
-            raise ValueError("non-finite log-probability while scoring a span")
-        return float(-vals.mean())
+        return self.slice_nll_batch(
+            [combined],
+            queries=[query],
+            start_offsets=[len(prefix)],
+        )[0]
 
 
 # ---------------------------------------------------------------------------
@@ -258,6 +525,7 @@ def evaluate_ce_sets(
     max_eval_bytes: int | None = DEFAULT_MAX_EVAL_BYTES,
     slice_mode: str = ce_ruler.DEFAULT_SLICE_MODE,
     ruler_version: int = 2,
+    batch_size: int | None = None,
 ) -> dict[str, Any]:
     """Score bounded held-out domain blobs through ``tmt3.eval.ce_ruler``.
 
@@ -295,16 +563,92 @@ def evaluate_ce_sets(
             "n_slices": int(n_slices),
             "scored_bytes": int(n_slices * slice_bytes),
         }
-    result = ce_ruler.evaluate_ce(
-        adapter,
-        bounded,
-        train_data=train_data,
-        ngram_train=ngram_train,
-        n_slices=n_slices,
-        slice_bytes=slice_bytes,
-        slice_mode=mode,
-        ruler_version=ruler_version,
-    )
+    raw_adapter: ArmLogprobs | None = None
+    cache_adapter: Any = None
+    if isinstance(adapter, ArmLogprobs):
+        raw_adapter = adapter
+    elif (
+        hasattr(adapter, "base")
+        and isinstance(adapter.base, ArmLogprobs)
+        and hasattr(adapter, "cache")
+        and hasattr(adapter, "stack")
+        and hasattr(adapter, "model")
+    ):
+        raw_adapter = adapter.base
+        cache_adapter = adapter
+
+    if raw_adapter is not None:
+        sl = ce_ruler._expand_slices(
+            bounded, n_slices=n_slices, slice_bytes=slice_bytes, slice_mode=mode
+        )
+        ce_ruler._validate_slices(sl, ruler_version=ruler_version, n_slices=n_slices)
+        ce_ruler._overlap_guard(sl, train_data, slice_mode=mode)
+        baseline_train = ngram_train if ngram_train is not None else train_data
+        slice_bytes_list = [ce_ruler._as_bytes(s.data) for s in sl]
+        eff_bsz = (
+            batch_size
+            if batch_size is not None
+            else (raw_adapter.batch_size if raw_adapter.batch_size is not None else 1)
+        )
+        slice_nlls = raw_adapter.slice_nll_batch(
+            slice_bytes_list,
+            start_offsets=[1] * len(sl),
+            # Default B=1 preserves exact FP32 GEMM bitwise parity with
+            # StageEvalCache scalar reuse in unpinned per-query diagnostics
+            # (#78); pass batch_size=... or ArmLogprobs(batch_size=...) to batch.
+            batch_size=eff_bsz,
+        )
+        if cache_adapter is not None and getattr(raw_adapter, "retrieval", None) is None:
+            for data, nll in zip(slice_bytes_list, slice_nlls):
+                if len(data) >= 2 and math.isfinite(float(nll)):
+                    cache_adapter.cache.store_slice_ce(
+                        cache_adapter.stack,
+                        cache_adapter.model,
+                        raw_adapter,
+                        data,
+                        float(nll),
+                    )
+        per_domain_ces: dict[str, list[float]] = {}
+        per_domain_ng: dict[str, list[float]] = {}
+        domain_refs_by_train: dict[bytes | None, dict[str, list[tuple[str, int]]]] = {}
+        n_bytes = 0
+        for s, data, nll in zip(sl, slice_bytes_list, slice_nlls):
+            eff_train = ce_ruler._effective_train(s, baseline_train)
+            per_domain_ces.setdefault(s.domain, []).append(float(nll))
+            per_domain_ng.setdefault(s.domain, []).append(
+                ce_ruler._cached_ngram_nll(data, eff_train)
+            )
+            domain_refs_by_train.setdefault(eff_train, {}).setdefault(
+                s.domain, []
+            ).append((ce_ruler._sha256_hex(data), len(data)))
+            n_bytes += len(data) - 1
+        for eff_train, dom_refs in domain_refs_by_train.items():
+            ce_ruler._record_ngram_domain_slices(dom_refs, eff_train)
+        nats, se, per_domain, per_domain_se = ce_ruler._aggregate(per_domain_ces)
+        ngram_baseline = {d: float(np.mean(v)) for d, v in per_domain_ng.items()}
+        result = ce_ruler.CEResult(
+            nats_per_byte=nats,
+            se=se,
+            per_domain=per_domain,
+            ngram_baseline=ngram_baseline,
+            per_domain_se=per_domain_se,
+            previous={},
+            n_slices=len(sl),
+            n_bytes=n_bytes,
+            slice_mode=mode,
+            ruler_version=ruler_version,
+        )
+    else:
+        result = ce_ruler.evaluate_ce(
+            adapter,
+            bounded,
+            train_data=train_data,
+            ngram_train=ngram_train,
+            n_slices=n_slices,
+            slice_bytes=slice_bytes,
+            slice_mode=mode,
+            ruler_version=ruler_version,
+        )
     per_domain_bpb = {d: bpb_from_nats(v) for d, v in result.per_domain.items()}
     per_domain_se_bpb = {
         d: bpb_from_nats(v) for d, v in result.per_domain_se.items()
@@ -386,6 +730,7 @@ def score_synth_fact_eval(
     *,
     train_data: bytes | None = None,
     check_overlap: bool = True,
+    batch_size: int | None = None,
 ) -> dict[str, Any]:
     """Exact-span CE over held-out synthetic facts, broken down by kind/domain.
 
@@ -403,24 +748,60 @@ def score_synth_fact_eval(
                 )
 
     records: list[dict[str, Any]] = []
-    for query in queries:
-        domain = getattr(query, "domain", "")
-        if not domain and query.fid in cards:
-            domain = cards[query.fid].domain
-        context = query.prompt.encode("utf-8") + b" "
-        gold = query.gold.encode("utf-8")
-        nll = adapter.score_span_ce(context, gold, query=query.prompt)
-        records.append(
-            {
-                "qid": query.qid,
-                "fid": query.fid,
-                "kind": query.kind,
-                "domain": domain,
-                "n_bytes": len(gold),
-                "nats_per_byte": nll,
-                "bpb": bpb_from_nats(nll),
-            }
+    if queries and isinstance(adapter, ArmLogprobs):
+        combined_list: list[bytes] = []
+        start_offsets: list[int] = []
+        query_strs: list[str] = []
+        meta: list[tuple[Any, str, int]] = []
+        for query in queries:
+            domain = getattr(query, "domain", "")
+            if not domain and query.fid in cards:
+                domain = cards[query.fid].domain
+            context = query.prompt.encode("utf-8") + b" "
+            gold = query.gold.encode("utf-8")
+            if not gold:
+                raise ValueError("cannot score an empty span")
+            combined_list.append(context + gold)
+            start_offsets.append(len(context))
+            query_strs.append(query.prompt)
+            meta.append((query, domain, len(gold)))
+        nlls = adapter.slice_nll_batch(
+            combined_list,
+            queries=query_strs,
+            start_offsets=start_offsets,
+            batch_size=batch_size,
         )
+        for (query, domain, n_bytes), nll in zip(meta, nlls):
+            records.append(
+                {
+                    "qid": query.qid,
+                    "fid": query.fid,
+                    "kind": query.kind,
+                    "domain": domain,
+                    "n_bytes": n_bytes,
+                    "nats_per_byte": nll,
+                    "bpb": bpb_from_nats(nll),
+                }
+            )
+    else:
+        for query in queries:
+            domain = getattr(query, "domain", "")
+            if not domain and query.fid in cards:
+                domain = cards[query.fid].domain
+            context = query.prompt.encode("utf-8") + b" "
+            gold = query.gold.encode("utf-8")
+            nll = adapter.score_span_ce(context, gold, query=query.prompt)
+            records.append(
+                {
+                    "qid": query.qid,
+                    "fid": query.fid,
+                    "kind": query.kind,
+                    "domain": domain,
+                    "n_bytes": len(gold),
+                    "nats_per_byte": nll,
+                    "bpb": bpb_from_nats(nll),
+                }
+            )
     overall = _synth_group_summary(records)
     by_kind = {
         kind: _synth_group_summary([r for r in records if r["kind"] == kind])
