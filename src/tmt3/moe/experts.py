@@ -406,7 +406,14 @@ class _MixedRankBlockExperts(
                 scales[pos] = float(self.scales[int(expert)])
             lookup_name = f"_lookup_r{rank}"
             scales_name = f"_scales_r{rank}"
-            # A stale stage hint must fail indexing instead of selecting row -1.
+            # On CPU reject a bad manual hint synchronously. On CUDA keep
+            # the lookup's -1 (a valid final row) and poison its scale so
+            # misuse cannot corrupt the device context or silently misroute.
+            self.register_buffer(
+                f"_stage_scales_r{rank}",
+                torch.cat((scales, scales.new_full((1,), float("nan")))),
+                persistent=False,
+            )
             self.register_buffer(
                 f"_stage_lookup_r{rank}",
                 lookup.masked_fill(lookup < 0, len(experts)),
@@ -584,14 +591,17 @@ class _MixedRankBlockExperts(
     def set_active_experts(self, experts: Sequence[int] | None) -> None:
         """Declare all possible routes (including replay) before a stage.
 
-        Call on each mixed block in stack.blocks with host IDs. Pass None
-        to clear. ExpertStack supplies only tensor routes, and frozen experts
-        can still be routed, so the default cannot infer this from gradients.
+        Pass host IDs or None to clear. Frozen experts can still be routed,
+        so ExpertStack uses actual assignments, never gradient masks.
         Dynamo specializes on rank, never the specific subset of expert IDs.
         """
         ranks = set()
         for expert in () if experts is None else experts:
-            if not isinstance(expert, int) or not 0 <= expert < self.n_experts:
+            if (
+                isinstance(expert, bool)
+                or not isinstance(expert, int)
+                or not 0 <= expert < self.n_experts
+            ):
                 raise ValueError(f"invalid stage expert {expert!r}")
             ranks.add(self.ranks[expert])
         self._active_rank_hint = ranks.pop() if len(ranks) == 1 else None
@@ -603,8 +613,12 @@ class _MixedRankBlockExperts(
             group = self._groups_by_rank[rank]
             a = group["params"][f"{target}_A"]
             b = group["params"][f"{target}_B"]
-            scales = getattr(self, group["scales_name"])
-            mapped = getattr(self, f"_stage_lookup_r{rank}")[top_idx]
+            if top_idx.is_cuda:
+                scales = getattr(self, f"_stage_scales_r{rank}")
+                mapped = getattr(self, group["lookup_name"])[top_idx]
+            else:
+                scales = getattr(self, group["scales_name"])
+                mapped = getattr(self, f"_stage_lookup_r{rank}")[top_idx]
             # Preserve zero (rather than absent) gradients for unused groups
             # without reading parameter values or padding the contraction.
             for group in self._groups:
@@ -736,6 +750,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         self.register_buffer("_shared_w", torch.ones((1, 1), dtype=torch.float32), persistent=False)
         self._labels: Any = None
         self._label_policy: int | None = None
+        self._hinted_proto_idx: Any = None
         self._top_idx: Any = None
         self._top_weights: Any = None
         self._aux_loss: Any = None
@@ -940,6 +955,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
 
     # -- expert lifecycle ---------------------------------------------------
     def activate_expert(self, expert_id: int, *, task: str | None = None) -> None:
+        self._set_dispatch_hint()
         if not 0 <= int(expert_id) < self.n_experts:
             raise IndexError(f"expert {expert_id} outside [0, {self.n_experts})")
         with _torch().no_grad():
@@ -951,6 +967,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             meta["task_history"].append(task)
 
     def deactivate_expert(self, expert_id: int) -> None:
+        self._set_dispatch_hint()
         if int(expert_id) == 0:
             raise ValueError("the shared expert 0 cannot be deactivated")
         with _torch().no_grad():
@@ -1050,6 +1067,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             }
 
     def hotswap_router_(self, state_dict: Mapping[str, Any]) -> None:
+        self._set_dispatch_hint()
         torch = _torch()
         named = {
             f"router.{name}": p for name, p in self.router.named_parameters()
@@ -1144,6 +1162,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         explicitly deactivated (metadata status becomes ``inactive``) instead
         of leaving a stale active expert behind after loading a package.
         """
+        self._set_dispatch_hint()
         torch = _torch()
         tensor = values.detach() if isinstance(values, torch.Tensor) else torch.as_tensor(values)
         tensor = tensor.reshape(-1)
@@ -1205,6 +1224,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         self, state: Mapping[str, Any], *, strict_device: bool = True
     ) -> list[str]:
         """Restore every ``proto_*`` router buffer in place (data_ptr stable)."""
+        self._set_dispatch_hint()
         if not getattr(self.router, "is_proto", False):
             if state:
                 raise ValueError("proto state given but the router is not proto")
@@ -1253,8 +1273,17 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         return restored
 
     # -- routing inputs -----------------------------------------------------
+    def _set_dispatch_hint(self, experts: Sequence[int] | None = None) -> None:
+        self._hinted_proto_idx = None
+        if self._slots is not None:
+            experts = None  # SlotManager remaps logical IDs before gathering.
+        if isinstance(self.blocks[0], _MixedRankBlockExperts):
+            for block in self.blocks:
+                block.set_active_experts(experts)
+
     def prepare_batch(self, num_docs: int) -> None:
         """Pre-allocate the label buffer for a fixed document batch size."""
+        self._set_dispatch_hint()
         torch = _torch()
         if self._labels is None or int(self._labels.numel()) != int(num_docs):
             self._labels = torch.full(
@@ -1262,6 +1291,14 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             )
 
     def set_labels(self, labels) -> None:
+        if labels is None:
+            self._set_dispatch_hint()
+            self._labels = None
+            return
+        # Phase 3.5 supplies labels after proto_assign. Proto ignores them,
+        # and a non-proto scalar policy takes precedence over batch labels.
+        if not self.router.is_proto and self._label_policy is None:
+            self._set_dispatch_hint()
         torch = _torch()
         tensor = torch.as_tensor(labels, dtype=torch.long, device=self.active_mask.device).reshape(-1)
         if self._labels is not None and int(self._labels.numel()) == int(tensor.numel()):
@@ -1277,21 +1314,24 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         The policy is a scalar applied to the whole forward, so an oracle eval
         of one eval set never needs a per-document label tensor.
         """
-        self._label_policy = None if int(expert_id) < 0 else int(expert_id)
+        expert = int(expert_id)
+        if expert >= self.n_experts:
+            raise IndexError(f"expert {expert_id} outside [0, {self.n_experts})")
+        self._label_policy = None if expert < 0 else expert
         if self._label_policy is None:
-            # A free-routing eval must not inherit the last supervised batch's
-            # per-document labels when its batch geometry differs.
+            # Free eval must not inherit the previous supervised batch.
             self._labels = None
-        if self._label_policy is not None and not 0 <= self._label_policy < self.n_experts:
-            raise IndexError(
-                f"expert {expert_id} outside [0, {self.n_experts})"
-            )
+        # Proto bypasses labels. Top-k > 1 includes zero-weight rows that
+        # are still gathered even when the first choice is forced.
+        pinned = expert >= 0 and not self.router.is_proto and self.router.config.top_k == 1
+        self._set_dispatch_hint([expert] if pinned else None)
 
     def set_step(self, step: int) -> None:
         with _torch().no_grad():
             self._step.fill_(float(step))
 
     def set_routing_mode(self, mode: str) -> None:
+        self._set_dispatch_hint()
         if mode not in router_mod.ROUTER_MODES:
             raise ValueError(f"unknown routing mode {mode!r}")
         self.router.config = router_mod.RouterConfig(
@@ -1563,6 +1603,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 model.train()
 
     def set_proto_mean(self, mean) -> None:
+        self._set_dispatch_hint()
         if not getattr(self.router, "is_proto", False):
             raise ValueError("set_proto_mean() requires a proto router")
         self.router.set_proto_mean(mean)
@@ -1571,19 +1612,33 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
         self, keys, *, update: bool = True,
         stage: Any = None, step: Any = None, source: Any = None,
     ):
-        return self.router.proto_assign(
+        self._set_dispatch_hint()
+        idx = self.router.proto_assign(
             keys, update=update, stage=stage, step=step, source=source
         )
+
+        if update and isinstance(self.blocks[0], _MixedRankBlockExperts):
+            # Host assignments include replay and any locked winners. Eval
+            # may overwrite _proto_idx directly, so leave it unspecialized.
+            self._set_dispatch_hint(self.router._last_proto_slots)
+            if self.blocks[0]._active_rank_hint is not None:
+                self._hinted_proto_idx = self.router._proto_idx
+                # The router's detached view aliases idx. Keep the certified
+                # tensor private even if the caller edits the returned IDs.
+                return idx.clone()
+        return idx
 
     def seed_proto_centroid(
         self, slot: int, key, *, stage: Any = None, step: Any = None,
         source: Any = "spawn_seed",
     ) -> None:
+        self._set_dispatch_hint()
         self.router.seed_centroid(
             slot, key, stage=stage, step=step, source=source
         )
 
     def end_proto_stage(self, stage: Any = None) -> None:
+        self._set_dispatch_hint()
         if getattr(self.router, "is_proto", False):
             self.router.end_stage(stage)
 
@@ -1596,6 +1651,11 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             # Proto routing is decided host-side from frozen-base keys; the
             # compiled forward only reads the resulting static index tensor.
             output = self.router.route(pooled)
+            # A different batch size uses nearest-centroid fallback. Direct
+            # eval overrides also replace the tensor. Identity requires no
+            # device read and Dynamo guards the alias on graph reuse.
+            if self._hinted_proto_idx is not None and output.top_idx is not self._hinted_proto_idx:
+                self._set_dispatch_hint()
         else:
             labels = self._labels
             if self._label_policy is not None:
@@ -2118,6 +2178,7 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
                 "slot_count < K is not supported for mixed-rank expert stacks "
                 f"(slots={slots}, K={self.n_experts})"
             )
+        self._set_dispatch_hint()
         self._slots = SlotManager(self, slots)
         return self._slots
 
