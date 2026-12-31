@@ -3480,9 +3480,18 @@ def run_cl_eval(args) -> dict[str, Any]:
         task: None for task in TASK_ORDER
     }
     eval_amp = bool(args.precision == "fp16-amp" and device.type == "cuda")
+    # Enable batched eval on CUDA (Gate 2); keep B=1 on CPU for bitwise FP32
+    # GEMM parity with scalar StageEvalCache reuse in CPU tests (#78).
+    eval_batch_size = max(1, int(args.batch_size)) if device.type == "cuda" else 1
+    eval_compile = bool(args.compile)
     unpinned_adapter = (
         cl_eval.ArmLogprobs(
-            model, block=max(seq_len, 256), device=device, amp=eval_amp
+            model,
+            block=max(seq_len, 256),
+            device=device,
+            amp=eval_amp,
+            compile=eval_compile,
+            batch_size=eval_batch_size,
         )
         if is_proto
         else None

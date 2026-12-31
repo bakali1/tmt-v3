@@ -1600,7 +1600,17 @@ def _evaluate_stage_moe_impl(
         )
     amp = bool(cfg.precision == "fp16-amp" and device.type == "cuda")
     eval_block = max(int(cfg.seq_len), 256)
-    adapter = cl_eval.ArmLogprobs(model, block=eval_block, device=device, amp=amp)
+    # Enable batched eval on CUDA (Gate 2); keep B=1 on CPU for bitwise FP32
+    # GEMM parity with scalar StageEvalCache reuse in CPU tests (#78).
+    eval_batch_size = max(1, int(cfg.batch_size)) if device.type == "cuda" else 1
+    adapter = cl_eval.ArmLogprobs(
+        model,
+        block=eval_block,
+        device=device,
+        amp=amp,
+        compile=bool(cfg.compile),
+        batch_size=eval_batch_size,
+    )
     if stage_eval_cache is not None:
         from tmt3.cl.eval_dedup import StageCECacheAdapter
         adapter = StageCECacheAdapter(adapter, stage_eval_cache, stack, model)

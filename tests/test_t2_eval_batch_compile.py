@@ -439,3 +439,283 @@ def test_per_slice_nll_sha256_and_stage_eval_cache_compatibility():
     assert len(ce_ruler._IMPORTED_NGRAM_HASH_CACHE) == 0
     ce_ruler._clear_ngram_cache()
     ce_ruler._clear_overlap_cache()
+
+
+def _make_proto_arm_model_and_stack(seed: int = 123, n_experts: int = 4):
+    """Build a tiny real ArmModel + proto-routed ExpertStack with distinct experts."""
+    from tmt3.moe import experts as moe_experts
+    from tmt3.train import pretrain
+
+    torch.manual_seed(seed)
+    cfg = pretrain.PretrainConfig(
+        arm="window",
+        d_model=32,
+        n_layers=2,
+        d_ff=64,
+        window=16,
+        seq_len=32,
+        seed=seed,
+    )
+    model = pretrain.ArmModel(cfg)
+    stack = moe_experts.attach_adapter_moe(
+        model,
+        moe_experts.ExpertConfig(
+            n_experts=n_experts,
+            max_experts=n_experts,
+            rank=8,
+            alpha=16.0,
+            top_k=1,
+            routing="proto",
+            warmup_steps=0,
+            aux_alpha=0.0,
+            capacity_factor=None,
+            seed=seed,
+        ),
+    )
+    # Give every expert distinct non-zero LoRA weights so any misroute alters NLL.
+    with torch.no_grad():
+        for name, param in stack.named_parameters():
+            if "lora_" in name:
+                param.normal_(0.0, 0.25)
+        # Seed filled orthonormal-ish centroids with distinct directions.
+        centroids = torch.randn(n_experts, cfg.d_model)
+        centroids = torch.nn.functional.normalize(centroids, dim=-1)
+        stack.router.proto_centroids.copy_(centroids)
+        stack.router.proto_filled.fill_(True)
+        stack.router.proto_counts.fill_(1)
+        stack.router.active_mask.fill_(True)
+    model.eval()
+    return model, stack
+
+
+def test_real_expertstack_proto_pinned_batch_zero_misroutes_and_no_cache_contamination():
+    """Regression for P1 #1 & P1 #2: [1, 1] pinned _proto_idx must broadcast to [B, 1]."""
+    ce_ruler._clear_ngram_cache()
+    ce_ruler._clear_overlap_cache()
+    model, stack = _make_proto_arm_model_and_stack(seed=71, n_experts=4)
+    rng = np.random.default_rng(707)
+
+    # Record every actual route chosen inside _route_proto.
+    observed_routes: list[int] = []
+    orig_route_proto = stack.router._route_proto
+
+    def recording_route_proto(pooled):
+        out = orig_route_proto(pooled)
+        observed_routes.extend(int(v) for v in out.top_idx.reshape(-1).tolist())
+        return out
+
+    stack.router._route_proto = recording_route_proto
+
+    # 1. Pinned B=3 CE blocks (3 slices x 20,001 bytes with block=256 => 237 block rows).
+    blob_len = ce_ruler.min_disjoint_bytes(3, 20_000)
+    slices = {"dom": rng.integers(0, 128, size=blob_len, dtype=np.uint8).tobytes()}
+    ngram_train = rng.integers(128, 256, size=1024, dtype=np.uint8).tobytes()
+    pinned_slot = 2
+    stack.router._proto_idx = torch.tensor([[pinned_slot]], dtype=torch.long)
+
+    ref_adapter = cl_eval.ArmLogprobs(model, block=256, device=torch.device("cpu"), batch_size=1)
+    batched_adapter = cl_eval.ArmLogprobs(model, block=256, device=torch.device("cpu"), batch_size=3)
+
+    # Reference B=1 CE.
+    ref_cache = StageEvalCache()
+    ref_wrapped = StageCECacheAdapter(ref_adapter, ref_cache, stack, model)
+    ref_res = cl_eval.evaluate_ce_sets(
+        ref_wrapped, slices, ngram_train=ngram_train, n_slices=3, slice_bytes=20_000, max_eval_bytes=blob_len
+    )
+
+    # Batched B=3 CE with StageEvalCache.
+    observed_routes.clear()
+    bat_cache = StageEvalCache()
+    bat_wrapped = StageCECacheAdapter(batched_adapter, bat_cache, stack, model)
+    bat_res = cl_eval.evaluate_ce_sets(
+        bat_wrapped, slices, ngram_train=ngram_train, n_slices=3, slice_bytes=20_000, max_eval_bytes=blob_len
+    )
+    wrong_ce_routes = sum(1 for r in observed_routes if r != pinned_slot)
+    assert len(observed_routes) > 0
+    assert wrong_ce_routes == 0, f"expected 0 wrong CE routes, got {wrong_ce_routes}/{len(observed_routes)}"
+    assert abs(bat_res["nats_per_byte"] - ref_res["nats_per_byte"]) <= 1e-5
+
+    # Verify cached slice CE matches B=1 reference (zero cache contamination).
+    assert len(bat_cache._slice_ce) == 3
+    for key, bat_nll in bat_cache._slice_ce.items():
+        assert key in ref_cache._slice_ce
+        assert abs(bat_nll - ref_cache._slice_ce[key]) <= 1e-5
+
+    # 2. Pinned 256 synth queries scored with StageCECacheAdapter wrapping ArmLogprobs.
+    cards = {}
+    queries = []
+    for i in range(128):
+        fid = f"c_{i}"
+        dom = ("T1", "T2", "T3")[i % 3]
+        secret = f"tok{i}_{int(rng.integers(10, 99))}"
+        cards[fid] = SimpleNamespace(fid=fid, domain=dom, text=f"Card {i} secret {secret}.")
+        queries.append(
+            SimpleNamespace(qid=f"q_{i}_0", fid=fid, kind="exact_span", domain=dom, prompt=f"Secret {i}?", gold=secret)
+        )
+        queries.append(
+            SimpleNamespace(qid=f"q_{i}_1", fid=fid, kind="generation", domain=dom, prompt=f"Recall {i}.", gold=f"is {secret}")
+        )
+    assert len(queries) == 256
+
+    stack.router._proto_idx = torch.tensor([[pinned_slot]], dtype=torch.long)
+    ref_synth = cl_eval.score_synth_fact_eval(ref_adapter, cards, queries, check_overlap=False, batch_size=1)
+
+    observed_routes.clear()
+    bat_synth_cache = StageEvalCache()
+    bat_synth_wrapped = StageCECacheAdapter(batched_adapter, bat_synth_cache, stack, model)
+    bat_synth = cl_eval.score_synth_fact_eval(bat_synth_wrapped, cards, queries, check_overlap=False, batch_size=32)
+
+    wrong_synth_routes = sum(1 for r in observed_routes if r != pinned_slot)
+    assert len(observed_routes) > 0
+    assert wrong_synth_routes == 0, f"expected 0 wrong synth routes, got {wrong_synth_routes}/{len(observed_routes)}"
+    max_synth_diff = max(
+        abs(a["nats_per_byte"] - b["nats_per_byte"])
+        for a, b in zip(bat_synth["per_query"], ref_synth["per_query"])
+    )
+    assert max_synth_diff <= 1e-5, f"pinned synth max NLL error={max_synth_diff}"
+    # Verify StageEvalCache span cache was populated and hits on second call.
+    assert len(bat_synth_cache._span_ce) == 256
+    bat_synth_2 = cl_eval.score_synth_fact_eval(bat_synth_wrapped, cards, queries, check_overlap=False, batch_size=32)
+    assert bat_synth_cache.span_hits == 256
+    assert bat_synth_2["nats_per_byte"] == bat_synth["nats_per_byte"]
+
+
+def test_real_expertstack_incompatible_proto_idx_not_broadcast():
+    """M != 1 and M != B must NOT be silently broadcast."""
+    model, stack = _make_proto_arm_model_and_stack(seed=73, n_experts=4)
+    # Set centroids to distinct values and force _proto_idx shape [2, 1] with pooled B=3.
+    stack.router._proto_idx = torch.tensor([[3], [3]], dtype=torch.long)
+    pooled = torch.randn(3, stack.d_model)
+    out = stack.router._route_proto(pooled)
+    assert tuple(out.top_idx.shape) == (3, 1)
+    # Compute expected nearest filled slot (should NOT be forced to 3 unless argmax happens to be 3).
+    keys = stack.router._normalize(pooled.detach())
+    expected = (keys @ stack.router.proto_centroids.T).argmax(dim=-1, keepdim=True)
+    assert torch.equal(out.top_idx, expected)
+
+
+def test_real_expertstack_unpinned_grouped_batch_zero_flips_and_parity():
+    """Unpinned multi-doc synth queries grouped by assigned slot match B=1 with 0 flips."""
+    model, stack = _make_proto_arm_model_and_stack(seed=83, n_experts=4)
+    rng = np.random.default_rng(808)
+    prompts = [f"Query {i} payload " + ("x" * (i % 13)) for i in range(64)]
+    golds = [f"ans_{i}_{int(rng.integers(100, 999))}" for i in range(64)]
+
+    adapter = cl_eval.ArmLogprobs(model, block=16, device=torch.device("cpu"), batch_size=16)
+
+    # Scalar B=1 unpinned reference.
+    ref_slots: list[int] = []
+    ref_nlls: list[float] = []
+    for p, g in zip(prompts, golds):
+        ctx = p.encode("utf-8") + b" "
+        gb = g.encode("utf-8")
+        ids = torch.from_numpy(np.frombuffer(ctx, dtype=np.uint8).astype(np.int64))[None]
+        with torch.no_grad():
+            key = stack.extract_keys(model, ids)
+            slot = int(stack.proto_assign(key, update=False).reshape(-1)[0].item())
+        stack.router._proto_idx = torch.tensor([[slot]], dtype=torch.long)
+        ref_slots.append(slot)
+        ref_nlls.append(adapter.score_span_ce(ctx, gb, query=p))
+
+    # Batched per-slot grouped scoring with pinned [1, 1] route per slot.
+    observed_slots: list[int] = []
+    orig_route_proto = stack.router._route_proto
+
+    def rec(pooled):
+        out = orig_route_proto(pooled)
+        observed_slots.extend(int(v) for v in out.top_idx.reshape(-1).tolist())
+        return out
+
+    stack.router._route_proto = rec
+    by_slot: dict[int, list[int]] = {}
+    for i, slot in enumerate(ref_slots):
+        by_slot.setdefault(slot, []).append(i)
+
+    bat_nlls = [0.0] * len(prompts)
+    flips = 0
+    for slot, idxs in by_slot.items():
+        observed_slots.clear()
+        stack.router._proto_idx = torch.tensor([[slot]], dtype=torch.long)
+        combined = [prompts[i].encode("utf-8") + b" " + golds[i].encode("utf-8") for i in idxs]
+        offsets = [len(prompts[i].encode("utf-8")) + 1 for i in idxs]
+        vals = adapter.slice_nll_batch(combined, start_offsets=offsets, batch_size=8)
+        flips += sum(1 for s in observed_slots if s != slot)
+        for i, v in zip(idxs, vals):
+            bat_nlls[i] = v
+
+    assert flips == 0, f"expected 0 unpinned routing flips, got {flips}"
+    max_diff = max(abs(a - b) for a, b in zip(bat_nlls, ref_nlls))
+    assert max_diff <= 1e-5, f"unpinned grouped batch max NLL diff={max_diff}"
+
+
+def test_lazy_backend_compiler_failed_falls_back_cleanly_to_eager(monkeypatch):
+    """Regression for P2: lazy BackendCompilerFailed on first call disarms compile and falls back."""
+    model = _TinyWindowModel(d_model=16, n_heads=4, n_layers=1, window=8, seed=91)
+    data = bytes(range(24))
+
+    class BackendCompilerFailed(Exception):
+        pass
+
+    compile_calls = 0
+
+    def fake_compile(fn, **kwargs):
+        assert kwargs.get("dynamic") is True
+
+        def wrapped(*args, **wkwargs):
+            nonlocal compile_calls
+            compile_calls += 1
+            raise BackendCompilerFailed("inductor boom on first call")
+
+        return wrapped
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    fake_device = SimpleNamespace(type="cuda")
+    eager = cl_eval.ArmLogprobs(model, block=8, device=torch.device("cpu"), compile=False)
+    # Build compiled adapter with fake cuda device, then swap tensor creation to cpu via eager ref.
+    comp = cl_eval.ArmLogprobs(model, block=8, device=fake_device, compile=True)
+    # Drive _forward directly with CPU tensor to verify lazy failure fallback.
+    comp._caches = [None] * len(model.blocks)
+    ids = torch.arange(8, dtype=torch.long)[None]
+    with pytest.warns(RuntimeWarning, match="falling back to eager"):
+        logits_comp_1 = comp._forward(ids)
+    assert compile_calls == 1
+    assert comp._compile_active is False
+    assert comp._compiled_forward is None
+    assert "BackendCompilerFailed" in (comp._compile_fallback_reason or "")
+
+    # Subsequent calls go straight to eager without re-invoking compiled wrapper or warning.
+    comp._caches = [None] * len(model.blocks)
+    logits_comp_2 = comp._forward(ids)
+    assert compile_calls == 1
+
+    eager._caches = [None] * len(model.blocks)
+    logits_eager = eager._forward(ids)
+    assert float(torch.max(torch.abs(logits_comp_1 - logits_eager)).item()) == 0.0
+    assert float(torch.max(torch.abs(logits_comp_2 - logits_eager)).item()) == 0.0
+
+    # Non-compile RuntimeError must NOT be swallowed.
+    def failing_runtime(fn, **kwargs):
+        def wrapped(*args, **wkwargs):
+            raise ValueError("genuine runtime bug")
+
+        return wrapped
+
+    monkeypatch.setattr(torch, "compile", failing_runtime)
+    comp2 = cl_eval.ArmLogprobs(model, block=8, device=fake_device, compile=True)
+    comp2._caches = [None] * len(model.blocks)
+    with pytest.raises(ValueError, match="genuine runtime bug"):
+        comp2._forward(ids)
+
+
+def test_phase4b_evaluate_stage_moe_wires_batch_size_and_compile():
+    """Smoke-check that tools/run_phase4b_moe.py passes batch_size and compile to ArmLogprobs."""
+    from pathlib import Path
+    src_p4b = Path("tools/run_phase4b_moe.py").read_text(encoding="utf-8")
+    assert 'eval_batch_size = max(1, int(cfg.batch_size)) if device.type == "cuda" else 1' in src_p4b
+    assert "compile=bool(cfg.compile)" in src_p4b
+    assert "batch_size=eval_batch_size" in src_p4b
+
+    src_p35 = Path("tools/run_phase35_upcycle.py").read_text(encoding="utf-8")
+    assert 'eval_batch_size = max(1, int(args.batch_size)) if device.type == "cuda" else 1' in src_p35
+    assert "compile=eval_compile" in src_p35
+    assert "batch_size=eval_batch_size" in src_p35

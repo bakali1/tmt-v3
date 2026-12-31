@@ -833,8 +833,13 @@ class MoERouter(pretrain.torch.nn.Module if pretrain.torch is not None else obje
 
     def _route_proto(self, pooled) -> RouterOutput:
         torch = _torch()
+        bsz = int(pooled.shape[0])
         idx = self._proto_idx
-        if idx is None or int(idx.shape[0]) != int(pooled.shape[0]):
+        if idx is not None and int(idx.shape[0]) == 1 and bsz > 1:
+            # Broadcast an intentionally pinned single-slot route [1, 1] -> [B, 1]
+            # for batched chunk/query evaluation without copying or mutating state.
+            idx = idx.expand(bsz, -1)
+        elif idx is None or int(idx.shape[0]) != bsz:
             # Fallback for a bare forward (no host assignment yet): nearest
             # filled slot, never claims or updates.
             keys = self._normalize(pooled.detach())

@@ -40,6 +40,7 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
+import warnings
 
 import numpy as np
 
@@ -170,6 +171,24 @@ class ArmLogprobs:
             x = x + mlp(mlp_norm(x))
         return model.frontend.logits(model.final_norm(x)), new_caches
 
+    @staticmethod
+    def _is_compile_error(exc: BaseException) -> bool:
+        """True for lazy torch.compile / Dynamo / Inductor backend failures."""
+        name = type(exc).__name__
+        mod = type(exc).__module__ or ""
+        if name == "BackendCompilerFailed":
+            return True
+        if mod.startswith(("torch._dynamo", "torch._inductor", "torch._functorch")):
+            return True
+        torch = pretrain.torch
+        if torch is not None:
+            dynamo = getattr(torch, "_dynamo", None)
+            exc_mod = getattr(dynamo, "exc", None) if dynamo is not None else None
+            bcf = getattr(exc_mod, "BackendCompilerFailed", None) if exc_mod is not None else None
+            if bcf is not None and isinstance(exc, bcf):
+                return True
+        return False
+
     def _get_forward_fn(self):
         """Return optional compiled forward with clean eager fallback."""
         if not self._compile_attempted:
@@ -182,8 +201,11 @@ class ArmLogprobs:
                 and getattr(self.device, "type", "cpu") != "cpu"
             ):
                 try:
+                    # Default to dynamic=True so tail blocks and variable eval
+                    # batch sizes avoid repeated Dynamo recompilations.
+                    kwargs = {"dynamic": True, **self.compile_kwargs}
                     self._compiled_forward = torch.compile(
-                        self._forward_with_caches, **self.compile_kwargs
+                        self._forward_with_caches, **kwargs
                     )
                     self._compile_active = True
                 except Exception as exc:  # noqa: BLE001 - clean eager fallback
@@ -198,7 +220,22 @@ class ArmLogprobs:
 
     def _forward(self, ids):
         fn = self._get_forward_fn()
-        logits, self._caches = fn(ids, self._caches)
+        if self._compiled_forward is not None and fn is self._compiled_forward:
+            try:
+                logits, self._caches = fn(ids, self._caches)
+                return logits
+            except Exception as exc:  # noqa: BLE001 - clean eager fallback
+                if not self._is_compile_error(exc):
+                    raise
+                self._compiled_forward = None
+                self._compile_active = False
+                self._compile_fallback_reason = repr(exc)
+                warnings.warn(
+                    f"ArmLogprobs compiled forward failed; falling back to eager: {exc!r}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        logits, self._caches = self._forward_with_caches(ids, self._caches)
         return logits
 
     def _resolve_combined(
@@ -747,13 +784,32 @@ def score_synth_fact_eval(
                     f"held-out synth card {fid!r} appears in the training bytes"
                 )
 
+    raw_adapter: ArmLogprobs | None = None
+    cache_adapter: Any = None
+    if isinstance(adapter, ArmLogprobs):
+        raw_adapter = adapter
+    elif (
+        hasattr(adapter, "base")
+        and isinstance(adapter.base, ArmLogprobs)
+        and hasattr(adapter, "cache")
+        and hasattr(adapter, "stack")
+        and hasattr(adapter, "model")
+    ):
+        raw_adapter = adapter.base
+        cache_adapter = adapter
+
     records: list[dict[str, Any]] = []
-    if queries and isinstance(adapter, ArmLogprobs):
+    if queries and raw_adapter is not None:
+        nlls_out: list[float | None] = [None] * len(queries)
+        miss_indices: list[int] = []
         combined_list: list[bytes] = []
         start_offsets: list[int] = []
         query_strs: list[str] = []
-        meta: list[tuple[Any, str, int]] = []
-        for query in queries:
+        meta: list[tuple[Any, str, int, bytes, bytes]] = []
+        use_span_cache = (
+            cache_adapter is not None and getattr(raw_adapter, "retrieval", None) is None
+        )
+        for idx, query in enumerate(queries):
             domain = getattr(query, "domain", "")
             if not domain and query.fid in cards:
                 domain = cards[query.fid].domain
@@ -761,17 +817,43 @@ def score_synth_fact_eval(
             gold = query.gold.encode("utf-8")
             if not gold:
                 raise ValueError("cannot score an empty span")
+            meta.append((query, domain, len(gold), context, gold))
+            if use_span_cache:
+                hit = cache_adapter.cache.get_span_ce(
+                    cache_adapter.stack,
+                    cache_adapter.model,
+                    raw_adapter,
+                    context,
+                    gold,
+                )
+                if hit is not None:
+                    nlls_out[idx] = float(hit)
+                    continue
+            miss_indices.append(idx)
             combined_list.append(context + gold)
             start_offsets.append(len(context))
             query_strs.append(query.prompt)
-            meta.append((query, domain, len(gold)))
-        nlls = adapter.slice_nll_batch(
-            combined_list,
-            queries=query_strs,
-            start_offsets=start_offsets,
-            batch_size=batch_size,
-        )
-        for (query, domain, n_bytes), nll in zip(meta, nlls):
+        if miss_indices:
+            miss_nlls = raw_adapter.slice_nll_batch(
+                combined_list,
+                queries=query_strs,
+                start_offsets=start_offsets,
+                batch_size=batch_size,
+            )
+            for idx, nll in zip(miss_indices, miss_nlls):
+                nlls_out[idx] = float(nll)
+                if use_span_cache and math.isfinite(float(nll)):
+                    _, _, _, context, gold = meta[idx]
+                    cache_adapter.cache.store_span_ce(
+                        cache_adapter.stack,
+                        cache_adapter.model,
+                        raw_adapter,
+                        context,
+                        gold,
+                        float(nll),
+                    )
+        for (query, domain, n_bytes, _, _), nll in zip(meta, nlls_out):
+            assert nll is not None
             records.append(
                 {
                     "qid": query.qid,
