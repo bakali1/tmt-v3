@@ -29,6 +29,8 @@ class Key(NamedTuple):
     slice_mode: str
     prefix_len: int
     code_hash: str
+    # Explicit 1024 and legacy seq_len=1024 differ for long synth prompts.
+    route_prefix_len: int | None = None
 
 
 def _encode(value):
@@ -74,7 +76,7 @@ def _sdpa_settings(torch):
 
 def fingerprint(*, torch, model, stack, device, cfg, corpus, train, ngram,
                 load_probes, ruler_version, n_slices, substrate, arm, anchor_sha):
-    """Validate inputs outside the five-field lookup key, including ordering."""
+    """Validate inputs outside the lookup key, including ordering."""
     probes = []
     for path in (cfg.eval_dir_path, cfg.eval_shift_dir_path):
         blobs = load_probes(path, cfg.max_eval_bytes) if path.exists() else {}
@@ -509,7 +511,7 @@ def evaluate(compute, *, root, anchor_hash, slice_mode, prefix_len, **inputs):
     stack = inputs["stack"]
     try:
         key = Key(anchor_hash, inputs["cfg"].max_eval_bytes, slice_mode, prefix_len,
-                  code_hash(root))
+                  code_hash(root), getattr(inputs["cfg"], "route_prefix_len", None))
         path = Path(directory) / (_sha(_encode(key)) + ".json")
         guard = fingerprint(**inputs)
         snapshot = read(path, key, guard)

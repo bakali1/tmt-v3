@@ -249,6 +249,7 @@ class Phase4bConfig:
     run_dir: str | None = None
     out: str | None = None
     write: bool = True
+    route_prefix_len: int | None = None
 
     # -- derived -----------------------------------------------------------
     @property
@@ -1539,6 +1540,8 @@ def _proto_eval_policy(
         chunk = raw[None, :]
     ids = torch.from_numpy(chunk.astype(np.int64, copy=False)).to(device)
     t0 = time.perf_counter()
+    if getattr(cfg, "route_prefix_len", None) is not None:
+        ids = ids[:, :cfg.route_prefix_len]
     keys = stack.extract_keys(model, ids)
     t1 = time.perf_counter()
     idx = stack.proto_assign(keys, update=False).reshape(-1)
