@@ -1375,18 +1375,61 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             out.append(digest.digest())
         return out
 
+    def frozen_split(self, model, ids, layer: int):
+        """Return (keys, residual) only for a reusable frozen ArmModel prefix."""
+        from tmt3.core.pretrained import forward_lower_trunk
+
+        torch = _torch()
+        if (
+            type(model) is not pretrain.ArmModel
+            or self._attached_model_id != id(model)
+            or not self.router.is_proto
+            or not self._adapters_enabled
+            or self._slots is not None
+            or layer <= 0 or layer != self.split_layer
+            or any(kind != "window" for kind in model.kinds[:layer])
+            or torch.nn.modules.module._global_forward_hooks
+            or torch.nn.modules.module._global_forward_pre_hooks
+            or model._forward_hooks or model._forward_pre_hooks
+            or "forward" in vars(model)
+        ):
+            return None
+
+        # Recheck each microbatch so a late unfreeze or hook takes effect.
+        def prefix():
+            yield model.frontend
+            for i in range(layer):
+                yield model.norms[i]
+                yield model.blocks[i]
+                # _BlockHolder registers parameters, not the projection modules.
+                yield model.blocks[i].block.qkv
+                yield model.blocks[i].block.o
+                yield model.mlp_norms[i]
+                yield model.mlps[i]
+
+        for root in prefix():
+            if any(m._forward_hooks or m._forward_pre_hooks for m in root.modules()):
+                return None
+            if any(p.requires_grad or p.dtype != torch.float32 for p in root.parameters()):
+                return None
+
+        # ArmModel's window blocks have no dropout or train/eval state.
+        # Match extract_keys even inside an enclosing AMP context (#77).
+        with torch.no_grad(), torch.autocast(device_type=ids.device.type, enabled=False):
+            hidden = forward_lower_trunk(model, ids, layer)
+            return hidden.mean(dim=1), hidden.detach()
+
     def _early_exit_keys(self, model, ids, layer: int, *, autocast_fp16: bool = False):
         torch = _torch()
+        from tmt3.core.pretrained import forward_lower_trunk
+
         n_blocks = min(int(layer), len(model.blocks))
         with torch.autocast(
             device_type=ids.device.type,
             dtype=torch.float16,
             enabled=bool(autocast_fp16),
         ):
-            x = model.frontend.embed(ids)
-            for index in range(n_blocks):
-                x = x + model.blocks[index](model.norms[index](x))
-                x = x + model.mlps[index](model.mlp_norms[index](x))
+            x = forward_lower_trunk(model, ids, n_blocks)
             return x.mean(dim=1).detach().to(dtype=torch.float32)
 
     def _full_hook_keys(self, model, ids, layer: int, *, autocast_fp16: bool = False):

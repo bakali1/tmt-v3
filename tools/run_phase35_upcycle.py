@@ -1251,9 +1251,36 @@ def upload_adapter_bundle_to_hf(
 # ---------------------------------------------------------------------------
 # Forward helper & scaler check
 # ---------------------------------------------------------------------------
+def _token_loss(logits, targets):
+    return pretrain.torch.nn.functional.cross_entropy(
+        logits.reshape(-1, logits.size(-1)), targets.reshape(-1), reduction="none"
+    ).mean()
+
+
+class _UpperLoss(pretrain.torch.nn.Module if pretrain.torch is not None else object):
+    """Compile the upper layers, tied head and CE together, outside host routing."""
+
+    def __init__(self, model, split_layer, *, seq_len=None):
+        super().__init__()
+        self.model = model
+        self.split_layer = split_layer
+        if seq_len is not None:
+            # Populate lazy RoPE tables before tracing, without a warmup pass.
+            # Otherwise Dynamo guards on the empty cache and retraces at step 2.
+            device = model.frontend.embedding.weight.device
+            for holder in model.blocks[split_layer:]:
+                if holder.kind == "window":
+                    holder.block._rope_tables(seq_len, device=device)
+
+    def forward(self, hidden, targets):
+        from tmt3.core.pretrained import forward_upper_trunk
+
+        return _token_loss(forward_upper_trunk(self.model, hidden, self.split_layer), targets)
+
+
 def _forward_loss(
     forward_model, inputs: np.ndarray, targets: np.ndarray, device, use_amp: bool,
-    *, x_tensor=None,
+    *, x_tensor=None, split_hidden=None,
 ):
     torch = pretrain.torch
     x = (
@@ -1263,12 +1290,11 @@ def _forward_loss(
     )
     y = torch.from_numpy(np.asarray(targets).astype(np.int64, copy=False)).to(device)
     with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=bool(use_amp)):
-        logits = forward_model(x)
-        flat = torch.nn.functional.cross_entropy(
-            logits.reshape(-1, logits.size(-1)), y.reshape(-1), reduction="none"
-        )
-        loss = flat.mean()
-    return loss
+        if split_hidden is not None:
+            # Keep the FP32 residual. AMP casts eligible upper ops only, so
+            # lower activations can differ from a full FP16-AMP training pass.
+            return forward_model(split_hidden, y)
+        return _token_loss(forward_model(x), y)
 
 
 def _assert_fp32_params(optimizer) -> None:
@@ -3401,7 +3427,21 @@ def run_cl_eval(args) -> dict[str, Any]:
     if scaler is not None:
         _assert_fp32_params(optimizer)
     scale_start = float(scaler.get_scale()) if scaler is not None else None
-    forward_model = torch.compile(model, mode="default") if args.compile else model
+    forward_model = model
+    upper_loss = None
+    if (
+        getattr(stack.router, "is_proto", False)
+        and type(model) is pretrain.ArmModel
+        and callable(getattr(stack, "frozen_split", None))
+        and split_layer > 0
+    ):
+        upper_loss = _UpperLoss(
+            model, split_layer, seq_len=int(substrate["seq_len"]) if args.compile else None
+        )
+        if args.compile:
+            upper_loss = torch.compile(upper_loss, mode="default")
+    elif args.compile:
+        forward_model = torch.compile(model, mode="default")
 
     # Build Phase 4b-compatible config facade for evaluate_stage_moe
     p4b_cfg = phase4b.Phase4bConfig(
@@ -3678,17 +3718,27 @@ def run_cl_eval(args) -> dict[str, Any]:
                     micro_sources = [
                         cl_data.SOURCE_ORDER[int(c)] for c in micro_choices
                     ]
-                    keys = stack.extract_keys(
-                        model, ids, layer=split_layer, raw_inputs=inputs[lo:hi]
+                    split = (
+                        stack.frozen_split(model, ids, split_layer)
+                        if upper_loss is not None else None
                     )
+                    if split is None:
+                        if args.compile and forward_model is model:
+                            forward_model = torch.compile(model, mode="default")
+                        keys = stack.extract_keys(
+                            model, ids, layer=split_layer, raw_inputs=inputs[lo:hi]
+                        )
+                    else:
+                        keys, hidden = split
                     stack.proto_assign(
                         keys, stage=stage_name, step=global_step, source=micro_sources
                     )
                 stack.set_labels(torch.from_numpy(labels[lo:hi]))
                 if is_proto:
                     loss = _forward_loss(
-                        forward_model, inputs[lo:hi], targets[lo:hi], device,
-                        use_amp, x_tensor=ids,
+                        upper_loss if split is not None else forward_model,
+                        inputs[lo:hi], targets[lo:hi], device, use_amp,
+                        x_tensor=ids, split_hidden=hidden if split is not None else None,
                     )
                 else:
                     # Keep the historical five-argument call for wrappers and
