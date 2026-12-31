@@ -351,6 +351,50 @@ def _verified_core() -> Path | None:
     return VERIFIED_CORE_DIR if (VERIFIED_CORE_DIR / "config.json").is_file() else None
 
 
+def _loadable_weights_skip_reason(directory: Path) -> str | None:
+    """Return a skip reason if ``directory`` lacks complete, loadable weights."""
+    try:
+        _, files = pretrained._weight_files(directory)
+    except FileNotFoundError as exc:
+        has_safetensors = (directory / "model.safetensors").is_file() or (
+            directory / "model.safetensors.index.json"
+        ).is_file()
+        if has_safetensors and pretrained.safetensors_torch is None:
+            return (
+                f"offline checkpoint at {directory} has safetensors weights "
+                "but safetensors is not importable in this environment"
+            )
+        return f"offline checkpoint at {directory} is incomplete: {exc}"
+    missing = [str(path.name) for path in files if not path.is_file()]
+    if missing:
+        return (
+            f"offline checkpoint at {directory} is missing weight shard(s): "
+            f"{', '.join(missing[:4])}"
+        )
+    return None
+
+
+def _select_offline_model_dir() -> tuple[Path | None, str | None]:
+    """Return ``(directory, None)`` if loadable, else ``(None, skip_reason)``."""
+    directory = _verified_core()
+    if directory is not None:
+        reason = _loadable_weights_skip_reason(directory)
+        return (None, reason) if reason is not None else (directory, None)
+    found = _offline_models()
+    if not found:
+        return None, (
+            "no 100-150M pretrained LM offline and the SmolLM2-135M "
+            "checkpoint is not present; nothing is downloaded"
+        )
+    last_reason = None
+    for candidate in found:
+        reason = _loadable_weights_skip_reason(candidate.path)
+        if reason is None:
+            return candidate.path, None
+        last_reason = reason
+    return None, last_reason
+
+
 def test_real_smollm2_config_matches_the_documented_constants():
     directory = _verified_core()
     if directory is None:
@@ -364,15 +408,10 @@ def test_real_smollm2_config_matches_the_documented_constants():
 
 @requires_torch
 def test_offline_100_150m_model_loads_if_present():
-    directory = _verified_core()
-    if directory is None:
-        found = _offline_models()
-        if not found:
-            pytest.skip(
-                "no 100-150M pretrained LM offline and the SmolLM2-135M "
-                "checkpoint is not present; nothing is downloaded"
-            )
-        directory = found[0].path
+    directory, skip_reason = _select_offline_model_dir()
+    if skip_reason is not None:
+        pytest.skip(skip_reason)
+    assert directory is not None
     core = pretrained.PretrainedCore.from_pretrained(directory)
     logits = core.logits(torch.zeros((1, 4), dtype=torch.long))
     assert logits.shape[-1] == core.config.vocab_size
@@ -386,6 +425,59 @@ def test_offline_100_150m_model_loads_if_present():
         assert pretrained.count_trainable_parameters(core) == VERIFIED_CORE_LORA_PARAMS
         assert pretrained.expected_lora_params(core.config) == VERIFIED_CORE_LORA_PARAMS
         core.assert_base_frozen()
+
+
+@requires_torch
+def test_offline_100_150m_guard_skips_absent_or_incomplete_and_loads_fixture(
+    monkeypatch, tmp_path
+):
+    import sys
+
+    this_mod = sys.modules[__name__]
+    # 1. Absent verified core and no offline models -> skip cleanly
+    monkeypatch.setattr(this_mod, "VERIFIED_CORE_DIR", tmp_path / "missing-smollm2")
+    monkeypatch.setattr(this_mod, "_offline_models", lambda: [])
+    with pytest.raises(pytest.skip.Exception, match="not present"):
+        test_offline_100_150m_model_loads_if_present()
+
+    # 2. Config present but no weight files -> skip cleanly
+    incomplete = tmp_path / "incomplete"
+    _write_config(incomplete, TINY_CONFIG)
+    monkeypatch.setattr(this_mod, "VERIFIED_CORE_DIR", incomplete)
+    with pytest.raises(pytest.skip.Exception, match="incomplete"):
+        test_offline_100_150m_model_loads_if_present()
+
+    # 3. Safetensors file present but safetensors not importable -> skip cleanly
+    st_only = tmp_path / "safetensors-only"
+    _write_config(st_only, TINY_CONFIG)
+    (st_only / "model.safetensors").write_bytes(b"")
+    monkeypatch.setattr(pretrained, "safetensors_torch", None)
+    monkeypatch.setattr(this_mod, "VERIFIED_CORE_DIR", st_only)
+    with pytest.raises(pytest.skip.Exception, match="safetensors is not importable"):
+        test_offline_100_150m_model_loads_if_present()
+
+    # 4. Sharded index referencing a missing shard -> skip cleanly
+    sharded = tmp_path / "sharded-incomplete"
+    _write_config(sharded, TINY_CONFIG)
+    (sharded / "pytorch_model.bin.index.json").write_text(
+        json.dumps({"weight_map": {"w": "pytorch_model-00001-of-00002.bin"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(this_mod, "VERIFIED_CORE_DIR", sharded)
+    with pytest.raises(pytest.skip.Exception, match="missing weight shard"):
+        test_offline_100_150m_model_loads_if_present()
+
+    # 5. Complete local fixture (pytorch_model.bin) -> loads and passes strictly
+    fixture = tmp_path / "complete-fixture"
+    fixture.mkdir()
+    _write_checkpoint(fixture, fmt="torch")
+    monkeypatch.setattr(this_mod, "VERIFIED_CORE_DIR", tmp_path / "missing-smollm2")
+    monkeypatch.setattr(
+        this_mod,
+        "_offline_models",
+        lambda: [type("Candidate", (), {"path": fixture})()],
+    )
+    test_offline_100_150m_model_loads_if_present()
 
 
 # ---------------------------------------------------------------------------
