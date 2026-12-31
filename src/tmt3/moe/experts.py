@@ -1375,7 +1375,9 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
             out.append(digest.digest())
         return out
 
-    def frozen_split(self, model, ids, layer: int):
+    def frozen_split(
+        self, model, ids, layer: int, *, lower_trunk=None, lower_trunk_fp16: bool = False,
+    ):
         """Return (keys, residual) only for a reusable frozen ArmModel prefix."""
         from tmt3.core.pretrained import forward_lower_trunk
 
@@ -1415,9 +1417,16 @@ class ExpertStack(pretrain.torch.nn.Module if pretrain.torch is not None else ob
 
         # ArmModel's window blocks have no dropout or train/eval state.
         # Match extract_keys even inside an enclosing AMP context (#77).
-        with torch.no_grad(), torch.autocast(device_type=ids.device.type, enabled=False):
-            hidden = forward_lower_trunk(model, ids, layer)
-            return hidden.mean(dim=1), hidden.detach()
+        if lower_trunk_fp16 and lower_trunk is None:
+            raise ValueError("lower_trunk_fp16 requires a compiled lower trunk")
+        with torch.no_grad(), torch.autocast(
+            device_type=ids.device.type, dtype=torch.float16, enabled=lower_trunk_fp16,
+        ):
+            hidden = (
+                forward_lower_trunk(model, ids, layer) if lower_trunk is None
+                else lower_trunk(ids)
+            )
+            return hidden.mean(dim=1).float(), hidden.detach()
 
     def _early_exit_keys(self, model, ids, layer: int, *, autocast_fp16: bool = False):
         torch = _torch()
