@@ -592,74 +592,48 @@ def _can_use_efficient_window(x, seq_len: int, window: int) -> bool:
         return False
 
 
-_KNOWN_ADDITIVE_QKV_HOOKS = frozenset(
-    {
-        (
-            "tmt3.moe.experts",
-            "ExpertStack.attach_hooks.<locals>.qkv_delta_hook.<locals>.hook",
-        ),
-        (
-            "tmt3.moe.experts",
-            "ExpertStack.attach_hooks.<locals>.mixed_qkv_hook.<locals>.hook",
-        ),
-    }
-)
+class AdditiveQKVHook:
+    """Callable wrapper marking a proven additive, bias-independent QKV hook.
 
+    Using an exact class check (``isinstance(hook, AdditiveQKVHook)``) prevents
+    ``functools.wraps`` wrappers from spoofing an additive hook via copied
+    ``__name__`` / ``__qualname__`` / ``__dict__`` metadata.
 
-def _is_additive_qkv_hook(hook: Any) -> bool:
-    """Return True if ``hook`` is proven additive and bias-independent."""
-    if bool(getattr(hook, "_tmt3_additive_qkv", False)):
-        return True
-    mod = getattr(hook, "__module__", "")
-    qual = getattr(hook, "__qualname__", "")
-    if (mod, qual) in _KNOWN_ADDITIVE_QKV_HOOKS:
-        return True
-    if mod == "tmt3.cl.lora" and qual.endswith(".qkv_hook"):
-        return True
-    return False
+    ``is_trainable()`` inspects ``owner._adapters_enabled`` (if provided) and
+    ``params`` directly without touching ``__closure__``, so ``torch.compile``
+    traces hook classification with zero ``CellVariable`` errors and zero graph
+    breaks.
+    """
 
+    def __init__(
+        self,
+        fn: Any,
+        *,
+        params: tuple[Any, ...] = (),
+        owner: Any = None,
+    ) -> None:
+        self._fn = fn
+        self._params = tuple(p for p in params if p is not None)
+        self._owner = owner
 
-def _qkv_hook_trainable(hook: Any) -> bool:
-    """Return True if an active additive QKV hook can require gradients."""
-    t = torch
-    if t is None:
-        return False
-    override = getattr(hook, "_tmt3_hook_trainable", None)
-    if override is not None:
-        return bool(override()) if callable(override) else bool(override)
-    trainable = False
-    for cell in getattr(hook, "__closure__", None) or ():
-        try:
-            val = cell.cell_contents
-        except ValueError:
-            continue
-        if hasattr(val, "_adapters_enabled") and not val._adapters_enabled:
+    def is_trainable(self) -> bool:
+        if self._owner is not None and not self._owner._adapters_enabled:
             return False
-        if isinstance(val, t.Tensor):
-            if val.requires_grad:
-                trainable = True
-        elif isinstance(val, t.nn.Module):
-            if any(p.requires_grad for p in val.parameters()):
-                trainable = True
-    if not trainable:
-        for container in (
-            getattr(hook, "__defaults__", None) or (),
-            (getattr(hook, "__kwdefaults__", None) or {}).values(),
-        ):
-            for val in container:
-                if isinstance(val, t.Tensor) and val.requires_grad:
-                    trainable = True
-                    break
-            if trainable:
-                break
-    return trainable
+        for p in self._params:
+            if p.requires_grad:
+                return True
+        return False
+
+    def __call__(self, module: Any, inputs: Any, output: Any) -> Any:
+        return self._fn(module, inputs, output)
 
 
 def _classify_qkv_hooks(lin: Any) -> tuple[bool, bool, bool]:
     """Inspect hooks on ``self.qkv``.
 
     Returns ``(can_fuse, has_hooks, has_trainable_hook)``.
-    Any pre-hook, kwargs-hook, or unrecognized forward hook disables fusion.
+    Any pre-hook, kwargs-hook, or non-``AdditiveQKVHook`` forward hook disables
+    fusion.
     """
     if getattr(lin, "_forward_pre_hooks", None) or getattr(
         lin, "_forward_hooks_with_kwargs", None
@@ -670,9 +644,9 @@ def _classify_qkv_hooks(lin: Any) -> tuple[bool, bool, bool]:
         return True, False, False
     has_trainable = False
     for hook in hooks.values():
-        if not _is_additive_qkv_hook(hook):
+        if not isinstance(hook, AdditiveQKVHook):
             return False, True, False
-        if _qkv_hook_trainable(hook):
+        if hook.is_trainable():
             has_trainable = True
     return True, True, has_trainable
 
@@ -735,7 +709,11 @@ class WindowAttention:
         silently bypass an adapter.
         """
         t = torch
-        if getattr(lin, "_forward_hooks", None):
+        if (
+            getattr(lin, "_forward_hooks", None)
+            or getattr(lin, "_forward_pre_hooks", None)
+            or getattr(lin, "_forward_hooks_with_kwargs", None)
+        ):
             return lin(x)
         if (
             t is not None
@@ -877,11 +855,23 @@ class WindowAttention:
             # FP16 AMP (T4/sm_75): one fused Triton pass applies the QKV bias,
             # exact fp32 interleaved RoPE and writes contiguous [B, T, H, D]
             # (the memory-efficient attention kernel's canonical BMHK layout).
-            qkv = t.nn.functional.linear(x, self.qkv.weight, None)
             if qkv_has_hooks:
+                # Apply bias in the linear projection before additive hooks run
+                # so (qkv_no_bias + delta) cannot overflow FP16 before a
+                # cancelling negative bias is added.
+                qkv = t.nn.functional.linear(x, self.qkv.weight, self.qkv.bias)
                 qkv = _apply_forward_hooks(self.qkv, x, qkv)
-            cos, sin = self._rope_tables(seq, device=x.device)
-            q, k, v = _QKVBiasRoPELayout.apply(qkv, self.qkv.bias, cos, sin)
+                zero_bias = t.zeros(
+                    self.qkv.bias.shape,
+                    device=self.qkv.bias.device,
+                    dtype=qkv.dtype,
+                )
+                cos, sin = self._rope_tables(seq, device=x.device)
+                q, k, v = _QKVBiasRoPELayout.apply(qkv, zero_bias, cos, sin)
+            else:
+                qkv = t.nn.functional.linear(x, self.qkv.weight, None)
+                cos, sin = self._rope_tables(seq, device=x.device)
+                q, k, v = _QKVBiasRoPELayout.apply(qkv, self.qkv.bias, cos, sin)
         else:
             q, k, v = self._linear(x, self.qkv).chunk(3, dim=-1)
             q = q.view(b, seq, h, dh).transpose(1, 2)  # [B, H, T, D]

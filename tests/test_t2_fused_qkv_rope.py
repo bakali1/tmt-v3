@@ -10,6 +10,7 @@ classification, forward parity, and backward gradient parity.
 from __future__ import annotations
 
 import copy
+import functools
 from contextlib import contextmanager
 
 import pytest
@@ -121,8 +122,7 @@ def _make_additive_qkv_hook(a, b, scale: float = 0.5):
         delta = F.linear(F.linear(x, a), b) * scale
         return output + delta.repeat(1, 1, 3)
 
-    hook._tmt3_additive_qkv = True
-    return hook
+    return window_attn.AdditiveQKVHook(hook, params=(a, b))
 
 
 def _make_o_hook(a, b, scale: float = 0.5):
@@ -450,3 +450,220 @@ def test_expert_stack_real_hook_attachment_fuses_and_matches_unfused(
     finally:
         stack_ref.detach_hooks()
         stack_fused.detach_hooks()
+
+
+def test_functools_wraps_non_additive_rejected_and_matches_unfused(monkeypatch):
+    """P1 Hook safety: functools.wraps wrapper cannot spoof AdditiveQKVHook."""
+    torch.manual_seed(7)
+    d_model = 32
+    model_ref = _TinyModel(n_layers=2, d_model=d_model, n_heads=4)
+    with torch.no_grad():
+        model_ref.blocks[1].block.qkv.bias.fill_(0.5)
+    model_test = copy.deepcopy(model_ref)
+
+    def _fake_qkv_hook(module, inputs, output):
+        return output
+
+    _fake_qkv_hook.__module__ = "tmt3.moe.experts"
+    _fake_qkv_hook.__qualname__ = (
+        "ExpertStack.attach_hooks.<locals>.qkv_delta_hook.<locals>.hook"
+    )
+    _fake_qkv_hook._tmt3_additive_qkv = True
+
+    @functools.wraps(_fake_qkv_hook)
+    def non_additive_wrapper(module, inputs, output):
+        # Deliberately output-dependent (non-additive) transformation.
+        return output * 1.5 + 0.25
+
+    wa_ref = model_ref.blocks[1].block._wa
+    wa_test = model_test.blocks[1].block._wa
+    wa_ref.qkv = model_ref.blocks[1].block.qkv
+    wa_test.qkv = model_test.blocks[1].block.qkv
+    wa_ref.qkv.register_forward_hook(non_additive_wrapper)
+    wa_test.qkv.register_forward_hook(non_additive_wrapper)
+
+    x = torch.randn(2, 6, d_model, requires_grad=True)
+    out_ref, _ = _run_unfused(wa_ref, x)
+
+    with _mock_fused_env(monkeypatch):
+        can_fuse, has_hooks, _ = window_attn._classify_qkv_hooks(wa_test.qkv)
+        assert can_fuse is False and has_hooks is True
+        out_test, _ = wa_test.forward(x)
+        assert _StubQKVBiasRoPELayout.calls == 0
+
+    assert (out_test - out_ref).abs().max().item() == 0.0
+
+
+def test_pre_hook_only_is_not_bypassed(monkeypatch):
+    """P1 Hook safety: _forward_pre_hooks runs on self.qkv and self.o even without _forward_hooks."""
+    torch.manual_seed(8)
+    attn = WindowAttention(d_model=32, n_heads=4, window=8)
+    qkv_pre_calls = []
+    o_pre_calls = []
+
+    def qkv_pre(module, inputs):
+        qkv_pre_calls.append(1)
+        return (inputs[0] * 2.0,)
+
+    def o_pre(module, inputs):
+        o_pre_calls.append(1)
+        return (inputs[0] * 0.5,)
+
+    attn.qkv.register_forward_pre_hook(qkv_pre)
+    attn.o.register_forward_pre_hook(o_pre)
+
+    x = torch.randn(1, 4, 32, requires_grad=True)
+    out_ref, _ = _run_unfused(attn, x)
+    assert len(qkv_pre_calls) == 1
+    assert len(o_pre_calls) == 1
+
+    qkv_pre_calls.clear()
+    o_pre_calls.clear()
+    with _mock_fused_env(monkeypatch):
+        from tmt3.core import _triton_tmt0
+
+        monkeypatch.setattr(_triton_tmt0, "triton_available", lambda: True)
+        out_fused, _ = attn.forward(x)
+        assert _StubQKVBiasRoPELayout.calls == 0
+        assert _StubFusedLinearBias.calls == 0
+        assert len(qkv_pre_calls) == 1
+        assert len(o_pre_calls) == 1
+
+    assert (out_fused - out_ref).abs().max().item() == 0.0
+
+
+@pytest.mark.parametrize("mixed_ranks", [False, True])
+@pytest.mark.parametrize("amp", [False, True])
+def test_torch_compile_fullgraph_real_expert_stack(monkeypatch, mixed_ranks: bool, amp: bool):
+    """P1 Dynamo: torch.compile(fullgraph=True) succeeds with zero CellVariable/graph breaks."""
+    torch.manual_seed(9 if not mixed_ranks else 10)
+    d_model = 32
+    model = _TinyModel(n_layers=2, d_model=d_model, n_heads=4)
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    cfg = ExpertConfig(
+        n_experts=2,
+        top_k=1,
+        rank=4,
+        alpha=8.0,
+        targets=("qkv_q", "qkv_k", "qkv_v", "o"),
+        split_layer=1,
+        expert_ranks=(4, 2) if mixed_ranks else None,
+    )
+    stack = ExpertStack(model, cfg)
+    stack.attach_hooks(model)
+    try:
+        ids = torch.randint(0, 64, (2, 6))
+        h = model.norms[1](model.frontend.embedding(ids))
+        wa = model.blocks[1].block._wa
+        wa.qkv = model.blocks[1].block.qkv
+        wa.o = model.blocks[1].block.o
+
+        def _fn(inp):
+            out, _ = wa.forward(inp)
+            return out
+
+        torch._dynamo.reset()
+        with _mock_fused_env(monkeypatch, amp=amp):
+            out_eager = _fn(h)
+            assert _StubQKVBiasRoPELayout.calls == 1
+            torch._dynamo.reset()
+            exp = torch._dynamo.explain(_fn)(h)
+            assert exp.graph_count == 1, f"expected 1 graph, got {exp.graph_count}"
+            assert exp.break_reasons == [], f"unexpected graph breaks: {exp.break_reasons}"
+            torch._dynamo.reset()
+            compiled_fn = torch.compile(_fn, fullgraph=True)
+            out = compiled_fn(h)
+            assert out.shape == h.shape
+            assert out.requires_grad
+            assert torch.isfinite(out).all()
+            assert (out - out_eager).abs().max().item() < 1e-5
+    finally:
+        stack.detach_hooks()
+        torch._dynamo.reset()
+
+
+def test_amp_fp16_cancelling_bias_no_overflow(monkeypatch):
+    """P1 AMP FP16 overflow: qkv_no_bias + delta > 65504 with cancelling negative bias stays finite."""
+    torch.manual_seed(11)
+    d_model, n_heads, window = 16, 2, 4
+    attn_ref = WindowAttention(d_model=d_model, n_heads=n_heads, window=window)
+    attn_fused = WindowAttention(d_model=d_model, n_heads=n_heads, window=window)
+    with torch.no_grad():
+        attn_ref.qkv.weight.zero_()
+        # Set projection so x @ W^T = +60000 in FP16 on row 0, col 0.
+        attn_ref.qkv.weight[0, 0] = 60000.0
+        attn_ref.qkv.bias.zero_()
+        attn_ref.qkv.bias[0] = -10000.0
+        attn_ref.o.weight.copy_(torch.eye(d_model))
+        attn_ref.o.bias.zero_()
+        attn_fused.qkv.load_state_dict(copy.deepcopy(attn_ref.qkv.state_dict()))
+        attn_fused.o.load_state_dict(copy.deepcopy(attn_ref.o.state_dict()))
+
+    a = torch.nn.Parameter(torch.zeros(1, d_model))
+    b = torch.nn.Parameter(torch.zeros(3 * d_model, 1))
+    with torch.no_grad():
+        a[0, 0] = 1.0
+        b[0, 0] = 9968.0
+
+    def _make_overflow_hook(a_p, b_p):
+        def hook(module, inputs, output):
+            delta = F.linear(F.linear(inputs[0], a_p), b_p).to(output.dtype)
+            return output + delta
+
+        return window_attn.AdditiveQKVHook(hook, params=(a_p, b_p))
+
+    attn_ref.qkv.register_forward_hook(_make_overflow_hook(a, b))
+    attn_fused.qkv.register_forward_hook(_make_overflow_hook(a, b))
+
+    # Simulate AMP FP16 linear output (qkv_no_bias = 60000, bias = -10000).
+    # Unfused: (60000 - 10000) + 9968 = 59968 (finite FP16).
+    # Buggy fused: (60000 + 9968) -> inf before -10000 bias!
+    orig_linear = F.linear
+
+    def _amp_fp16_linear(inp, weight, bias=None):
+        if weight is attn_ref.qkv.weight or weight is attn_fused.qkv.weight:
+            return orig_linear(
+                inp.half(),
+                weight.half(),
+                bias.half() if bias is not None else None,
+            )
+        if inp.dtype != weight.dtype:
+            inp = inp.to(weight.dtype)
+        return orig_linear(inp, weight, bias)
+
+    x = torch.zeros(1, 2, d_model, requires_grad=True)
+    with torch.no_grad():
+        x[0, 0, 0] = 1.0
+
+    recorded_qkv_unfused = []
+    recorded_qkv_fused = []
+
+    def _spy_unfused(m, i, o):
+        recorded_qkv_unfused.append(o.detach().clone())
+
+    attn_ref.qkv.register_forward_hook(_spy_unfused)
+
+    monkeypatch.setattr(F, "linear", _amp_fp16_linear)
+    out_ref, _ = _run_unfused(attn_ref, x)
+    assert torch.isfinite(recorded_qkv_unfused[0]).all()
+    assert recorded_qkv_unfused[0][0, 0, 0].item() == pytest.approx(59968.0)
+
+    # Patch _StubQKVBiasRoPELayout to return fp32-compatible tensors after verifying qkv is finite.
+    class _SpyFP16QKVLayout(_StubQKVBiasRoPELayout):
+        @staticmethod
+        def forward(ctx, qkv, bias, cos, sin):
+            assert torch.isfinite(qkv).all(), f"qkv overflowed to inf/nan: {qkv[0,0,0]}"
+            recorded_qkv_fused.append((qkv + bias).detach().clone())
+            return _StubQKVBiasRoPELayout.forward(ctx, qkv.float(), bias.float(), cos, sin)
+
+    with _mock_fused_env(monkeypatch, amp=True):
+        monkeypatch.setattr(window_attn, "_QKVBiasRoPELayout", _SpyFP16QKVLayout)
+        out_fused, _ = attn_fused.forward(x)
+        assert _SpyFP16QKVLayout.calls == 1
+
+    assert torch.isfinite(recorded_qkv_fused[0]).all()
+    assert recorded_qkv_fused[0][0, 0, 0].item() == pytest.approx(59968.0)
+    assert torch.isfinite(out_fused).all()
+    assert (out_fused - out_ref).abs().max().item() < 1e-3
