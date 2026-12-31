@@ -60,8 +60,8 @@ if _HAVE_TRITON:
         xk = tl.load(qkv_ptr + in_base + DM + pair2, mask=m2, other=0.0)
         bq = tl.load(bias_ptr + pair2, mask=m2, other=0.0)
         bk = tl.load(bias_ptr + DM + pair2, mask=m2, other=0.0)
-        qe, qo = tl.split((xq + bq).to(tl.float32))
-        ke, ko = tl.split((xk + bk).to(tl.float32))
+        qe, qo = tl.split(xq.to(tl.float32) + bq.to(tl.float32))
+        ke, ko = tl.split(xk.to(tl.float32) + bk.to(tl.float32))
         qre = qe * c - qo * sn
         qro = qe * sn + qo * c
         kre = ke * c - ko * sn
@@ -81,7 +81,7 @@ if _HAVE_TRITON:
         bv = tl.load(bias_ptr + 2 * DM + pair2, mask=m2, other=0.0)
         tl.store(
             v_ptr + out_base + pair2,
-            (xv + bv).to(v_ptr.dtype.element_ty),
+            (xv.to(tl.float32) + bv.to(tl.float32)).to(v_ptr.dtype.element_ty),
             mask=m2,
         )
 

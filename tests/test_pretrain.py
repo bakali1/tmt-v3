@@ -1330,6 +1330,10 @@ def test_grad_accum_one_is_identical_to_pre_change_and_default(
             explicit_final.params[name], default_final.params[name]
         ), name
     # Representative pre-change parameter sums (captured before grad_accum).
+    # Tolerance allows cross-PyTorch/MKL FP32 reduction drift (e.g. Torch
+    # 2.16.0+cpu / oneAPI MKL 2026.2 matches pre-grad_accum commit ae09f31^
+    # bit-for-bit, differing from the captured sums by up to ~5.3e-7 rel on
+    # mlps.3.up.weight and ~2.2e-7 rel on blocks.0.p0 across 1/2/4 threads).
     expected_sums = {
         "blocks.0.p0": 0.8591964214574546,
         "blocks.3.p0": 3.89862378872931,
@@ -1339,7 +1343,7 @@ def test_grad_accum_one_is_identical_to_pre_change_and_default(
     }
     for name, expected in expected_sums.items():
         value = float(np.asarray(explicit_final.params[name], dtype=np.float64).sum())
-        assert value == pytest.approx(expected, rel=1e-7, abs=1e-9)
+        assert value == pytest.approx(expected, rel=1e-6, abs=1e-9)
 
 
 @requires_torch

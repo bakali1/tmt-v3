@@ -217,6 +217,8 @@ class LoRAAdapters(pretrain.torch.nn.Module if pretrain.torch is not None else o
     # -- hook lifecycle ----------------------------------------------------
     def attach_hooks(self, model) -> None:
         torch = pretrain.torch
+        from tmt3.core.window_attn import AdditiveQKVHook
+
         if self._attached_model_id is not None:
             raise RuntimeError("LoRA hooks are already attached")
         scale = self.config.scale
@@ -266,7 +268,14 @@ class LoRAAdapters(pretrain.torch.nn.Module if pretrain.torch is not None else o
                         parts.append(torch.zeros_like(output[..., 2 * d :]))
                     return output + torch.cat(parts, dim=-1)
 
-                hooks.append(block.qkv.register_forward_hook(qkv_hook))
+                hooks.append(
+                    block.qkv.register_forward_hook(
+                        AdditiveQKVHook(
+                            qkv_hook,
+                            params=(a_q, b_q, a_k, b_k, a_v, b_v),
+                        )
+                    )
+                )
 
             if "o" in targets:
                 a_o = block_lora.o_A
