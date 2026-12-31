@@ -1257,6 +1257,62 @@ def _token_loss(logits, targets):
     ).mean()
 
 
+class _LowerTrunk(pretrain.torch.nn.Module if pretrain.torch is not None else object):
+    """Compile only the frozen prefix, keeping eligibility checks outside Dynamo."""
+
+    def __init__(self, model, split_layer, *, seq_len=None):
+        super().__init__()
+        self.model = model
+        self.split_layer = split_layer
+        if seq_len is not None:
+            device = model.frontend.embedding.weight.device
+            for holder in model.blocks[:split_layer]:
+                if holder.kind == "window":
+                    holder.block._rope_tables(seq_len, device=device)
+
+    def forward(self, ids):
+        from tmt3.core.pretrained import forward_lower_trunk
+
+        return forward_lower_trunk(self.model, ids, self.split_layer)
+
+
+def probe_lower_trunk_fp16_routing_parity(router, fp32_keys, fp16_keys, *, source=None):
+    """Compare one fixture against the same initial bank without changing it.
+
+    Margins use the initial task centroids. Decisions include sequential claims,
+    replay, and EMA updates on independent copies of the training router.
+    """
+    import copy
+
+    torch = pretrain.torch
+    if fp32_keys.shape != fp16_keys.shape or fp32_keys.ndim != 2 or not len(fp32_keys):
+        raise ValueError("expected matching nonempty [batch, width] keys")
+    available = (router.proto_filled & router.active_mask).clone()
+    replay = router.config.reserve_replay_slot
+    if replay is not None:
+        available[replay] = False
+    bank = router.proto_centroids[available].detach().cpu()
+    if not len(bank):
+        raise ValueError("seed a task centroid before measuring routing margins")
+
+    def measure(keys):
+        unit = router._normalize(keys.detach()).cpu()
+        scores = torch.stack([(bank @ row).max() for row in unit])
+        if not torch.isfinite(scores).all():
+            raise ValueError("nonfinite routing similarity")
+        margins = scores.double() - router.config.sim_threshold
+        slots = copy.deepcopy(router).proto_assign(keys.detach(), source=source)
+        return margins, slots.flatten().cpu()
+
+    ref, exact = measure(fp32_keys)
+    amp, candidate = measure(fp16_keys)
+    return {
+        "fp32_margins": ref.tolist(), "fp16_margins": amp.tolist(),
+        "threshold_flips": int(((ref < 0) != (amp < 0)).sum()),
+        "routing_flips": int((exact != candidate).sum()),
+    }
+
+
 class _UpperLoss(pretrain.torch.nn.Module if pretrain.torch is not None else object):
     """Compile the upper layers, tied head and CE together, outside host routing."""
 
@@ -1386,6 +1442,8 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
         "base_checkpoint_sha256": base_sha,
         "data_identity": data_identity or {},
     }
+    if getattr(args, "lower_trunk_fp16", False):
+        payload["lower_trunk_fp16"] = True
     if centered_l6:
         proto_mean_source = str(getattr(args, "proto_mean_source", "phase35"))
         payload["centered_l6_proto"] = True
@@ -3429,6 +3487,8 @@ def run_cl_eval(args) -> dict[str, Any]:
     scale_start = float(scaler.get_scale()) if scaler is not None else None
     forward_model = model
     upper_loss = None
+    lower_trunk = None
+    lower_trunk_fp16 = getattr(args, "lower_trunk_fp16", False)
     if (
         getattr(stack.router, "is_proto", False)
         and type(model) is pretrain.ArmModel
@@ -3440,8 +3500,18 @@ def run_cl_eval(args) -> dict[str, Any]:
         )
         if args.compile:
             upper_loss = torch.compile(upper_loss, mode="default")
+            lower_trunk = _LowerTrunk(model, split_layer, seq_len=int(substrate["seq_len"]))
+            # CPU Inductor fuses reductions with different rounding from eager.
+            # Keep exact CPU reference runs while using Inductor on the T4.
+            if device.type == "cpu":
+                lower_trunk = torch.compile(lower_trunk, backend="eager", mode="default")
+            else:
+                lower_trunk = torch.compile(lower_trunk, mode="default")
     elif args.compile:
         forward_model = torch.compile(model, mode="default")
+
+    if lower_trunk_fp16 and (lower_trunk is None or not use_amp):
+        raise ValueError("--lower-trunk-fp16 requires compiled CUDA fp16-amp proto training")
 
     # Build Phase 4b-compatible config facade for evaluate_stage_moe
     p4b_cfg = phase4b.Phase4bConfig(
@@ -3719,7 +3789,10 @@ def run_cl_eval(args) -> dict[str, Any]:
                         cl_data.SOURCE_ORDER[int(c)] for c in micro_choices
                     ]
                     split = (
-                        stack.frozen_split(model, ids, split_layer)
+                        stack.frozen_split(
+                            model, ids, split_layer, lower_trunk=lower_trunk,
+                            lower_trunk_fp16=lower_trunk_fp16,
+                        )
                         if upper_loss is not None else None
                     )
                     if split is None:
@@ -4474,6 +4547,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default="cpu", choices=("cpu", "cuda", "auto"))
     p.add_argument("--precision", default="fp32", choices=pretrain.PRECISIONS)
     p.add_argument("--compile", action="store_true")
+    p.add_argument(
+        "--lower-trunk-fp16", action="store_true", default=False,
+        help="T4 probe only after compiled FP32 exceeds 80 ms/step and all routing fixtures pass",
+    )
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--log-every", type=int, default=250)
     p.add_argument("--tiny-model", action="store_true")
@@ -4501,6 +4578,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if args.lower_trunk_fp16 and (
+        args.mode != "cl_eval" or not args.compile or args.precision != "fp16-amp"
+    ):
+        raise ValueError("--lower-trunk-fp16 requires --mode cl_eval --compile --precision fp16-amp")
     if args.ce_ruler_version == 2 and args.ce_slices != cl_eval.DEFAULT_N_SLICES:
         raise ValueError("nondefault --ce-slices requires --ce-ruler-version 3")
     if args.mode != "cl_eval" and (args.ce_ruler_version != 2 or args.ce_slices != 3):
