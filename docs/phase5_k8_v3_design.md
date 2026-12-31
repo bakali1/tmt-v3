@@ -19,7 +19,7 @@ so every design uses 6,266,880 / 49,362,560 = 12.70% (cap 15%).
 CPU checks use orthogonal synthetic keys and AdamW updates. Require zero
 routing flips on prior probes, frozen max absolute difference 0.0 and zero
 unused adapter deltas (initialized A, zero B). These checks cover the prep
-contract only. The existing three-task runner is unchanged.
+contract only. The runner retains the historical three-task default.
 
 ## Measurement
 
@@ -39,3 +39,45 @@ at 50M and await morning approval.
 
 - I-21+I-16 — rare-byte anchoring and upweighting.
 - I-18 — short 64 B / 1024 B prefix routing.
+
+## Five-task data receipt and launch blocker
+
+#89 and `Phase5Prereg` did not pin T4/T5 sources, file selection, or a
+training policy to guarantee slot order under non-orthogonal keys. This draft
+chooses the following sources. See [the manifest](notes/phase5-data-manifest.json)
+for archive and split digests. All files remain local under ignored `data/phase5/`.
+
+| Domain | Source | License | Documents | File bytes | Eval bytes |
+| --- | --- | --- | ---: | ---: | ---: |
+| T4 Python code | python/cpython v3.12.7, Lib/**/*.py excluding test paths | PSF-2.0 | 200 | 4,246,241 | 457,886 |
+| T5 locale names | unicode-org/cldr release-46, common/main/*.xml, localeDisplayNames | Unicode-3.0 | 170 | 5,275,063 | 491,419 |
+
+Run `python tools/build_phase5_data.py --cache /tmp/phase5-archives` with the
+historical Phase 4a files present. The builder verifies archive digests, removes
+blank lines from Python files, and emits locale, category, code and display name
+as tab-separated fields for CLDR. It orders files of 10,000–50,000 normalized
+bytes by SHA-256 of their relative paths, fixes the first 90% of the requested
+document count as training, then skips entire candidate files that overlap
+training under #82. Each retained file forms one document. The sources exclude
+T1's Doc/**/*.rst, Wikipedia, Gutenberg, FineWeb and probe inputs by construction.
+The original seven files and manifest are linked unchanged.
+
+**Full-blob #82 fails on historical T1.** A 567-byte interior match spans
+aligned offsets 61,952 in eval and 1,807,210 in training. The builder checks all
+42 eval/train pairs, writes the receipt and exits nonzero on failure. Do not
+treat this dataset as cleared for a full-blob run. For historical comparison
+use v2 with a 128,000-byte cap and three disjoint windows after confirming
+the window checks in the receipt. T1/T2/T3 have 240,937 / 234,051 / 174,985
+held-out bytes, each below the 340,016 required by v3 with 16 slices. T4 and
+T5 individually meet that minimum. Formal v3 needs new disjoint historical
+splits and a new preregistration.
+
+For `B2_PROTO --n-tasks 5 --n-experts 8 --rank 12 --alpha 24 --reserve-replay-slot
+--replay-slot 1 --freeze-locked-slots`, stage order determines slot order.
+During training only the current stage slot and replay slot are eligible.
+Evaluation restores the full bank for similarity routing. The same sequence
+extends to six or seven tasks with additional local files. This supervised
+stage allocation differs from the historical similarity-based admission policy.
+The default three-task path retains that historical policy. The CPU smoke uses
+short synthetic scoring windows and a deeper test core so all eight adapters
+fit the resident budget. It makes no quality claim.

@@ -1016,7 +1016,7 @@ def _prior_task_for_offsets(
 ) -> np.ndarray:
     """Which prior task a ``prior`` replay window came from (offset mapping)."""
     parts = [
-        corpus.tasks[cl_data.TASK_NAMES[i]].train_bytes for i in range(stage_index)
+        corpus.tasks[tuple(corpus.tasks)[i]].train_bytes for i in range(stage_index)
     ]
     data = b"\n\n".join(part for part in parts if part)
     if not data:
@@ -1704,7 +1704,7 @@ def _evaluate_stage_moe_impl(
         result["routed_expert"] = routed
         point[set_name] = result
 
-    for index, task in enumerate(TASK_ORDER):
+    for index, task in enumerate(corpus.tasks):
         policy(1 + index)
         routed = _proto_eval_policy(
             cfg, stack, model, corpus.task_eval_bytes(task), device,
