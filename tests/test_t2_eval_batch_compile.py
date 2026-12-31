@@ -907,3 +907,124 @@ def test_phase4b_evaluate_stage_moe_wires_batch_size_and_compile():
     assert "eval_batch_size = phase4b._safe_eval_batch_size(p4b_cfg, stack, device)" in src_p35
     assert "compile=eval_compile" in src_p35
     assert "batch_size=eval_batch_size" in src_p35
+
+
+def test_unpinned_stale_singleton_stage_eval_cache_no_span_or_slice_contamination():
+    """Regression for Rev T2-A-3: stale unpinned singleton _proto_idx must NOT
+    read from or write to StageEvalCache during multi-doc CE or synth-fact eval.
+    """
+    ce_ruler._clear_ngram_cache()
+    ce_ruler._clear_overlap_cache()
+    model, stack = _make_proto_arm_model_and_stack(seed=131, n_experts=4)
+    a_nonzero = sum(int(p.count_nonzero().item()) for n, p in stack.named_parameters() if n.endswith("_A"))
+    b_nonzero = sum(int(p.count_nonzero().item()) for n, p in stack.named_parameters() if n.endswith("_B"))
+    assert a_nonzero > 0 and b_nonzero > 0
+
+    rng = np.random.default_rng(1313)
+    stale_slot = 2
+    ref_adapter = cl_eval.ArmLogprobs(model, block=256, device=torch.device("cpu"), batch_size=1)
+    batched_adapter = cl_eval.ArmLogprobs(model, block=256, device=torch.device("cpu"), batch_size=4)
+
+    # --- 1. Slice CE contamination check (evaluate_ce_sets) ---
+    blob_len = ce_ruler.min_disjoint_bytes(3, 20_000)
+    slices = {"dom": rng.integers(0, 128, size=blob_len, dtype=np.uint8).tobytes()}
+    ngram_train = rng.integers(128, 256, size=1024, dtype=np.uint8).tobytes()
+
+    # True unpinned reference (no stale _proto_idx, no cache).
+    stack.router._proto_idx = None
+    stack.router.clear_proto_pin()
+    ref_ce = cl_eval.evaluate_ce_sets(
+        ref_adapter, slices, ngram_train=ngram_train, n_slices=3, slice_bytes=20_000, max_eval_bytes=blob_len
+    )
+
+    # Populate StageEvalCache with pinned stale_slot entries.
+    slice_cache = StageEvalCache()
+    slice_wrapped = StageCECacheAdapter(batched_adapter, slice_cache, stack, model)
+    stack.router.pin_proto_slot(stale_slot)
+    pinned_ce = cl_eval.evaluate_ce_sets(
+        slice_wrapped, slices, ngram_train=ngram_train, n_slices=3, slice_bytes=20_000, max_eval_bytes=blob_len
+    )
+    assert len(slice_cache._slice_ce) == 3
+    pinned_slice_snapshot = dict(slice_cache._slice_ce)
+    slice_hits_before = slice_cache.slice_hits
+
+    # Now attach a stale UNPINNED singleton [1, 1] and score multi-doc CE.
+    stack.router._proto_idx = torch.tensor([[stale_slot]], dtype=torch.long)
+    stack.router.clear_proto_pin()
+    assert cl_eval._stage_cache_allowed_for_multi_doc(slice_wrapped, batched_adapter, 3) is False
+    assert cl_eval._stage_cache_allowed_for_multi_doc(slice_wrapped, batched_adapter, 1) is True
+
+    stale_ce = cl_eval.evaluate_ce_sets(
+        slice_wrapped, slices, ngram_train=ngram_train, n_slices=3, slice_bytes=20_000, max_eval_bytes=blob_len
+    )
+    slice_delta = abs(stale_ce["nats_per_byte"] - ref_ce["nats_per_byte"])
+    assert slice_delta <= 1e-5, f"stale unpinned slice CE delta={slice_delta}"
+    assert slice_cache.slice_hits == slice_hits_before
+    assert slice_cache._slice_ce == pinned_slice_snapshot
+
+    # Fresh empty cache must NOT be polluted by unpinned multi-doc evaluate_ce_sets.
+    fresh_slice_cache = StageEvalCache()
+    fresh_slice_wrapped = StageCECacheAdapter(batched_adapter, fresh_slice_cache, stack, model)
+    stale_ce_fresh = cl_eval.evaluate_ce_sets(
+        fresh_slice_wrapped, slices, ngram_train=ngram_train, n_slices=3, slice_bytes=20_000, max_eval_bytes=blob_len
+    )
+    assert len(fresh_slice_cache._slice_ce) == 0, "unpinned multi-doc evaluate_ce_sets polluted StageEvalCache"
+    assert abs(stale_ce_fresh["nats_per_byte"] - ref_ce["nats_per_byte"]) <= 1e-5
+    # Sanity check that pinned stale_slot actually differs from unpinned CE.
+    assert abs(pinned_ce["nats_per_byte"] - ref_ce["nats_per_byte"]) > 1e-6
+
+    # --- 2. Span CE contamination check (score_synth_fact_eval) ---
+    cards = {}
+    queries = []
+    for i in range(12):
+        fid = f"u_{i}"
+        dom = ("T1", "T2", "T3")[i % 3]
+        secret = f"val{i}_{int(rng.integers(10, 99))}"
+        cards[fid] = SimpleNamespace(fid=fid, domain=dom, text=f"Card {i} secret {secret}.")
+        queries.append(
+            SimpleNamespace(qid=f"uq_{i}", fid=fid, kind="exact_span", domain=dom, prompt=f"Secret {i} " + ("p" * (i % 5)), gold=secret)
+        )
+
+    # True unpinned reference (no stale _proto_idx, no cache).
+    stack.router._proto_idx = None
+    stack.router.clear_proto_pin()
+    ref_synth = cl_eval.score_synth_fact_eval(ref_adapter, cards, queries, check_overlap=False, batch_size=1)
+
+    # Populate StageEvalCache with pinned stale_slot span entries.
+    span_cache = StageEvalCache()
+    span_wrapped = StageCECacheAdapter(batched_adapter, span_cache, stack, model)
+    stack.router.pin_proto_slot(stale_slot)
+    pinned_synth = cl_eval.score_synth_fact_eval(span_wrapped, cards, queries, check_overlap=False, batch_size=4)
+    assert len(span_cache._span_ce) == len(queries)
+    pinned_span_snapshot = dict(span_cache._span_ce)
+    span_hits_before = span_cache.span_hits
+
+    # Now attach a stale UNPINNED singleton [1, 1] and score multi-query synth facts.
+    stack.router._proto_idx = torch.tensor([[stale_slot]], dtype=torch.long)
+    stack.router.clear_proto_pin()
+    assert cl_eval._stage_cache_allowed_for_multi_doc(span_wrapped, batched_adapter, len(queries)) is False
+
+    stale_synth = cl_eval.score_synth_fact_eval(span_wrapped, cards, queries, check_overlap=False, batch_size=4)
+    max_span_delta = max(
+        abs(a["nats_per_byte"] - b["nats_per_byte"])
+        for a, b in zip(stale_synth["per_query"], ref_synth["per_query"])
+    )
+    assert max_span_delta <= 1e-5, f"stale unpinned span CE max delta={max_span_delta}"
+    assert span_cache.span_hits == span_hits_before, "stale unpinned score_synth_fact_eval read StageEvalCache"
+    assert span_cache._span_ce == pinned_span_snapshot, "stale unpinned score_synth_fact_eval overwrote StageEvalCache"
+
+    # Fresh empty cache must NOT be polluted by unpinned multi-query score_synth_fact_eval.
+    fresh_span_cache = StageEvalCache()
+    fresh_span_wrapped = StageCECacheAdapter(batched_adapter, fresh_span_cache, stack, model)
+    stale_synth_fresh = cl_eval.score_synth_fact_eval(fresh_span_wrapped, cards, queries, check_overlap=False, batch_size=4)
+    assert len(fresh_span_cache._span_ce) == 0, "unpinned multi-query score_synth_fact_eval polluted StageEvalCache"
+    max_fresh_span_delta = max(
+        abs(a["nats_per_byte"] - b["nats_per_byte"])
+        for a, b in zip(stale_synth_fresh["per_query"], ref_synth["per_query"])
+    )
+    assert max_fresh_span_delta <= 1e-5
+    # Sanity check that pinned stale_slot actually differs from unpinned span CE.
+    assert max(
+        abs(a["nats_per_byte"] - b["nats_per_byte"])
+        for a, b in zip(pinned_synth["per_query"], ref_synth["per_query"])
+    ) > 1e-5

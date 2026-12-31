@@ -660,6 +660,48 @@ class ArmLogprobs:
 # ---------------------------------------------------------------------------
 # CE ruler wrapper
 # ---------------------------------------------------------------------------
+def _stage_cache_allowed_for_multi_doc(
+    cache_adapter: Any,
+    raw_adapter: ArmLogprobs | None,
+    n_items: int,
+) -> bool:
+    """True when ``StageEvalCache`` reads/writes are safe for ``n_items`` docs.
+
+    Multi-doc/multi-query scoring through ``ArmLogprobs`` clears any stale
+    unpinned singleton ``_proto_idx`` during the forward pass and restores it
+    afterward.  Bypass ``StageEvalCache`` reads and writes whenever
+    ``n_items > 1`` and the attached ``ExpertStack`` router is not explicitly
+    pinned (or ``_eval_batch_safety()`` reports unpinned/non-uniform routing)
+    so unpinned per-doc scores can neither read stale slot-keyed cache entries
+    nor pollute ``StageEvalCache`` under a stale singleton slot key.
+    """
+    if cache_adapter is None or raw_adapter is None:
+        return False
+    if getattr(raw_adapter, "retrieval", None) is not None:
+        return False
+    if n_items <= 1:
+        return True
+    safe_batch, _reason = raw_adapter._eval_batch_safety()
+    if not safe_batch:
+        return False
+    stack = getattr(cache_adapter, "stack", None)
+    router = getattr(stack, "router", None) if stack is not None else None
+    if router is not None and bool(getattr(router, "is_proto", False)):
+        idx = getattr(router, "_proto_idx", None)
+        pinned = bool(getattr(router, "_proto_idx_pinned", False))
+        if getattr(raw_adapter.model, "moe", None) is not None or hasattr(
+            router, "_proto_idx_pinned"
+        ):
+            if not (
+                pinned
+                and idx is not None
+                and hasattr(idx, "shape")
+                and int(idx.shape[0]) == 1
+            ):
+                return False
+    return True
+
+
 def evaluate_ce_sets(
     adapter: ArmLogprobs,
     slices: Mapping[str, bytes],
@@ -744,7 +786,10 @@ def evaluate_ce_sets(
             # (#78); pass batch_size=... or ArmLogprobs(batch_size=...) to batch.
             batch_size=eff_bsz,
         )
-        if cache_adapter is not None and getattr(raw_adapter, "retrieval", None) is None:
+        use_slice_cache = _stage_cache_allowed_for_multi_doc(
+            cache_adapter, raw_adapter, len(slice_bytes_list)
+        )
+        if use_slice_cache:
             for data, nll in zip(slice_bytes_list, slice_nlls):
                 if len(data) >= 2 and math.isfinite(float(nll)):
                     cache_adapter.cache.store_slice_ce(
@@ -915,8 +960,8 @@ def score_synth_fact_eval(
         start_offsets: list[int] = []
         query_strs: list[str] = []
         meta: list[tuple[Any, str, int, bytes, bytes]] = []
-        use_span_cache = (
-            cache_adapter is not None and getattr(raw_adapter, "retrieval", None) is None
+        use_span_cache = _stage_cache_allowed_for_multi_doc(
+            cache_adapter, raw_adapter, len(queries)
         )
         for idx, query in enumerate(queries):
             domain = getattr(query, "domain", "")
