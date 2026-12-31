@@ -67,6 +67,7 @@ from tmt3.cl import data as cl_data  # noqa: E402
 from tmt3.cl import eval as cl_eval  # noqa: E402
 from tmt3.cl.phase5_prep import Phase5Prereg  # noqa: E402
 from tmt3.cl.eval_dedup import StageCECacheAdapter, StageEvalCache  # noqa: E402
+from tmt3.cl import rare_byte_loss  # noqa: E402
 from tmt3.cl import train as cl_train  # noqa: E402
 from tmt3.cl import upload as cl_upload  # noqa: E402
 from tmt3.config import hash_payload  # noqa: E402
@@ -1252,10 +1253,8 @@ def upload_adapter_bundle_to_hf(
 # ---------------------------------------------------------------------------
 # Forward helper & scaler check
 # ---------------------------------------------------------------------------
-def _token_loss(logits, targets):
-    return pretrain.torch.nn.functional.cross_entropy(
-        logits.reshape(-1, logits.size(-1)), targets.reshape(-1), reduction="none"
-    ).mean()
+def _token_loss(logits, targets, token_weights=None):
+    return rare_byte_loss.weighted_token_loss(logits, targets, token_weights=token_weights)
 
 
 class _LowerTrunk(pretrain.torch.nn.Module if pretrain.torch is not None else object):
@@ -1317,10 +1316,14 @@ def probe_lower_trunk_fp16_routing_parity(router, fp32_keys, fp16_keys, *, sourc
 class _UpperLoss(pretrain.torch.nn.Module if pretrain.torch is not None else object):
     """Compile the upper layers, tied head and CE together, outside host routing."""
 
-    def __init__(self, model, split_layer, *, seq_len=None):
+    def __init__(self, model, split_layer, *, seq_len=None, token_weights=None):
         super().__init__()
         self.model = model
         self.split_layer = split_layer
+        if token_weights is not None:
+            self.register_buffer("token_weights", token_weights, persistent=False)
+        else:
+            self.token_weights = None
         if seq_len is not None:
             # Populate lazy RoPE tables before tracing, without a warmup pass.
             # Otherwise Dynamo guards on the empty cache and retraces at step 2.
@@ -1332,12 +1335,16 @@ class _UpperLoss(pretrain.torch.nn.Module if pretrain.torch is not None else obj
     def forward(self, hidden, targets):
         from tmt3.core.pretrained import forward_upper_trunk
 
-        return _token_loss(forward_upper_trunk(self.model, hidden, self.split_layer), targets)
+        return _token_loss(
+            forward_upper_trunk(self.model, hidden, self.split_layer),
+            targets,
+            token_weights=self.token_weights,
+        )
 
 
 def _forward_loss(
     forward_model, inputs: np.ndarray, targets: np.ndarray, device, use_amp: bool,
-    *, x_tensor=None, split_hidden=None,
+    *, x_tensor=None, split_hidden=None, token_weights=None,
 ):
     torch = pretrain.torch
     x = (
@@ -1351,7 +1358,7 @@ def _forward_loss(
             # Keep the FP32 residual. AMP casts eligible upper ops only, so
             # lower activations can differ from a full FP16-AMP training pass.
             return forward_model(split_hidden, y)
-        return _token_loss(forward_model(x), y)
+        return _token_loss(forward_model(x), y, token_weights=token_weights)
 
 
 def _assert_fp32_params(optimizer) -> None:
@@ -1445,6 +1452,14 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
     }
     if getattr(args, "lower_trunk_fp16", False):
         payload["lower_trunk_fp16"] = True
+    rare_cfg = rare_byte_loss.RareByteConfig(
+        upweight=bool(getattr(args, "rare_byte_upweight", False)),
+        max_weight=float(getattr(args, "rare_byte_max_weight", rare_byte_loss.DEFAULT_MAX_WEIGHT)),
+        rare_weight=getattr(args, "rare_byte_weight", None),
+        anchor_lambda=float(getattr(args, "rare_byte_anchor_lambda", 0.0)),
+    )
+    if rare_cfg.enabled:
+        payload["rare_byte"] = rare_cfg.to_prereg_dict()
     if centered_l6:
         proto_mean_source = str(getattr(args, "proto_mean_source", "phase35"))
         payload["centered_l6_proto"] = True
@@ -3507,6 +3522,26 @@ def run_cl_eval(args) -> dict[str, Any]:
     if scaler is not None:
         _assert_fp32_params(optimizer)
     scale_start = float(scaler.get_scale()) if scaler is not None else None
+    rare_cfg = rare_byte_loss.RareByteConfig(
+        upweight=bool(getattr(args, "rare_byte_upweight", False)),
+        max_weight=float(getattr(args, "rare_byte_max_weight", rare_byte_loss.DEFAULT_MAX_WEIGHT)),
+        rare_weight=getattr(args, "rare_byte_weight", None),
+        anchor_lambda=float(getattr(args, "rare_byte_anchor_lambda", 0.0)),
+    )
+    rare_token_weights = rare_byte_loss.build_rare_byte_weight_table(
+        rare_cfg,
+        device=device,
+        train_bytes=corpus.all_training_bytes() if rare_cfg.upweight else None,
+    )
+    rare_anchor = (
+        rare_byte_loss.RareByteEmbeddingAnchor(
+            model,
+            anchor_lambda=rare_cfg.anchor_lambda,
+            rare_bytes=rare_cfg.rare_bytes,
+        )
+        if rare_cfg.anchor_lambda > 0.0
+        else None
+    )
     forward_model = model
     upper_loss = None
     lower_trunk = None
@@ -3518,7 +3553,10 @@ def run_cl_eval(args) -> dict[str, Any]:
         and split_layer > 0
     ):
         upper_loss = _UpperLoss(
-            model, split_layer, seq_len=int(substrate["seq_len"]) if args.compile else None
+            model,
+            split_layer,
+            seq_len=int(substrate["seq_len"]) if args.compile else None,
+            token_weights=rare_token_weights,
         )
         if args.compile:
             upper_loss = torch.compile(upper_loss, mode="default")
@@ -3845,10 +3883,23 @@ def run_cl_eval(args) -> dict[str, Any]:
                     )
                 stack.set_labels(torch.from_numpy(labels[lo:hi]))
                 if is_proto:
+                    if rare_token_weights is not None:
+                        loss = _forward_loss(
+                            upper_loss if split is not None else forward_model,
+                            inputs[lo:hi], targets[lo:hi], device, use_amp,
+                            x_tensor=ids, split_hidden=hidden if split is not None else None,
+                            token_weights=rare_token_weights,
+                        )
+                    else:
+                        loss = _forward_loss(
+                            upper_loss if split is not None else forward_model,
+                            inputs[lo:hi], targets[lo:hi], device, use_amp,
+                            x_tensor=ids, split_hidden=hidden if split is not None else None,
+                        )
+                elif rare_token_weights is not None:
                     loss = _forward_loss(
-                        upper_loss if split is not None else forward_model,
-                        inputs[lo:hi], targets[lo:hi], device, use_amp,
-                        x_tensor=ids, split_hidden=hidden if split is not None else None,
+                        forward_model, inputs[lo:hi], targets[lo:hi], device,
+                        use_amp, token_weights=rare_token_weights,
                     )
                 else:
                     # Keep the historical five-argument call for wrappers and
@@ -3857,6 +3908,10 @@ def run_cl_eval(args) -> dict[str, Any]:
                         forward_model, inputs[lo:hi], targets[lo:hi], device,
                         use_amp,
                     )
+                if rare_anchor is not None:
+                    anchor_loss = rare_anchor.loss(model)
+                    if anchor_loss is not None:
+                        loss = loss + anchor_loss.to(dtype=loss.dtype)
                 loss_val = float(loss.detach().item())
                 if not math.isfinite(loss_val):
                     finite = False
@@ -4597,6 +4652,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--lower-trunk-fp16", action="store_true", default=False,
         help="T4 probe only after compiled FP32 exceeds 80 ms/step and all routing fixtures pass",
     )
+    p.add_argument(
+        "--rare-byte-upweight", action="store_true", default=False,
+        help="cl_eval opt-in I-16: capped inverse-frequency CE weighting on E49 rare bytes",
+    )
+    p.add_argument(
+        "--rare-byte-max-weight", type=float, default=rare_byte_loss.DEFAULT_MAX_WEIGHT,
+        help="cl_eval opt-in I-16: maximum weight cap for E49 rare bytes (default: 4.0)",
+    )
+    p.add_argument(
+        "--rare-byte-weight", type=float, default=None,
+        help="cl_eval opt-in I-16: explicit E49 rare-byte weight override in [1.0, max_weight]",
+    )
+    p.add_argument(
+        "--rare-byte-anchor-lambda", type=float, default=0.0,
+        help="cl_eval opt-in I-21: L2 MSE anchor weight on E49 embedding rows (no-op on frozen core)",
+    )
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--log-every", type=int, default=250)
     p.add_argument("--tiny-model", action="store_true")
@@ -4628,6 +4699,18 @@ def main(argv=None) -> int:
         args.mode != "cl_eval" or not args.compile or args.precision != "fp16-amp"
     ):
         raise ValueError("--lower-trunk-fp16 requires --mode cl_eval --compile --precision fp16-amp")
+    rare_cfg = rare_byte_loss.RareByteConfig(
+        upweight=bool(args.rare_byte_upweight),
+        max_weight=float(args.rare_byte_max_weight),
+        rare_weight=args.rare_byte_weight,
+        anchor_lambda=float(args.rare_byte_anchor_lambda),
+    )
+    if args.mode != "cl_eval" and (
+        rare_cfg.enabled
+        or args.rare_byte_weight is not None
+        or args.rare_byte_max_weight != rare_byte_loss.DEFAULT_MAX_WEIGHT
+    ):
+        raise ValueError("rare-byte flags require --mode cl_eval")
     if args.ce_ruler_version == 2 and args.ce_slices != cl_eval.DEFAULT_N_SLICES:
         raise ValueError("nondefault --ce-slices requires --ce-ruler-version 3")
     if args.mode != "cl_eval" and (args.ce_ruler_version != 2 or args.ce_slices != 3):
