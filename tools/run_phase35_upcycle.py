@@ -3457,12 +3457,14 @@ def run_cl_eval(args) -> dict[str, Any]:
         forward_model = torch.compile(model, mode="default")
 
     # Build Phase 4b-compatible config facade for evaluate_stage_moe
+    eval_compile = bool(getattr(args, "eval_compile", False))
     p4b_cfg = phase4b.Phase4bConfig(
         arm="B0" if cl_arm == "B0" else "B2_PROTO_V2",
         seed=int(args.seed),
         device=args.device,
         precision=args.precision,
         compile=bool(args.compile),
+        eval_compile=eval_compile,
         batch_size=int(args.batch_size),
         grad_accum=int(args.grad_accum),
         steps_per_task=int(args.steps_per_task),
@@ -3536,7 +3538,7 @@ def run_cl_eval(args) -> dict[str, Any]:
     # Restrict batched eval strictly to safe B>1-invariant routing modes on CUDA.
     # Unpinned per-query eval runs B=1 per query/slice; keep B=1 on CPU (#78).
     eval_batch_size = phase4b._safe_eval_batch_size(p4b_cfg, stack, device) if hasattr(phase4b, "_safe_eval_batch_size") else 1
-    eval_compile = bool(args.compile)
+    eval_compile = bool(getattr(args, "eval_compile", False))
     unpinned_adapter = (
         cl_eval.ArmLogprobs(
             model,
@@ -4496,6 +4498,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default="cpu", choices=("cpu", "cuda", "auto"))
     p.add_argument("--precision", default="fp32", choices=pretrain.PRECISIONS)
     p.add_argument("--compile", action="store_true")
+    p.add_argument(
+        "--eval-compile",
+        action="store_true",
+        default=False,
+        help="opt in to torch.compile for ArmLogprobs evaluation (default: eager)",
+    )
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--log-every", type=int, default=250)
     p.add_argument("--tiny-model", action="store_true")

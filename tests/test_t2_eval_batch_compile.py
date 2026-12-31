@@ -797,9 +797,11 @@ def test_b2_warmup_and_b3_capacity_stay_at_batch_size_1():
     import importlib.util
     from pathlib import Path
 
+    import sys
     spec = importlib.util.spec_from_file_location("run_phase4b_moe", Path("tools/run_phase4b_moe.py"))
     assert spec is not None and spec.loader is not None
     p4b = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = p4b
     spec.loader.exec_module(p4b)
 
     cuda_dev = SimpleNamespace(type="cuda")
@@ -895,18 +897,161 @@ def test_b2_warmup_and_b3_capacity_stay_at_batch_size_1():
         assert max_diff == 0.0, f"{arm_name} expected exact 0.0 diff, got {max_diff}"
 
 
-def test_phase4b_evaluate_stage_moe_wires_batch_size_and_compile():
-    """Smoke-check that tools/run_phase4b_moe.py passes batch_size and compile to ArmLogprobs."""
+def test_phase4b_evaluate_stage_moe_wires_batch_size_and_compile(monkeypatch):
+    """Default eval_compile=False in both run_phase4b_moe.py and run_phase35_upcycle.py
+    even when --compile is enabled; torch.compile is called 0 times for ArmLogprobs
+    unless --eval-compile is explicitly passed, while safe CUDA batch_size > 1 stays active.
+    """
+    import importlib.util
     from pathlib import Path
+
+    # 1. Source-level wiring checks.
     src_p4b = Path("tools/run_phase4b_moe.py").read_text(encoding="utf-8")
     assert "eval_batch_size = _safe_eval_batch_size(cfg, stack, device)" in src_p4b
-    assert "compile=bool(cfg.compile)" in src_p4b
+    assert 'compile=bool(getattr(cfg, "eval_compile", False))' in src_p4b
     assert "batch_size=eval_batch_size" in src_p4b
+    assert "--eval-compile" in src_p4b
 
     src_p35 = Path("tools/run_phase35_upcycle.py").read_text(encoding="utf-8")
     assert "eval_batch_size = phase4b._safe_eval_batch_size(p4b_cfg, stack, device)" in src_p35
+    assert 'eval_compile = bool(getattr(args, "eval_compile", False))' in src_p35
+    assert "eval_compile=eval_compile" in src_p35
     assert "compile=eval_compile" in src_p35
     assert "batch_size=eval_batch_size" in src_p35
+    assert "--eval-compile" in src_p35
+
+    # 2. ArmLogprobs default compile=False.
+    model = _TinyWindowModel(d_model=16, n_heads=4, n_layers=1, window=8, seed=107)
+    default_adapter = cl_eval.ArmLogprobs(model, block=8, device=torch.device("cpu"))
+    assert default_adapter.compile is False
+
+    # 3. Phase4bConfig + CLI parser default eval_compile=False even when --compile is passed.
+    import sys
+
+    spec = importlib.util.spec_from_file_location("run_phase4b_moe_cfg", Path("tools/run_phase4b_moe.py"))
+    assert spec is not None and spec.loader is not None
+    p4b = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = p4b
+    spec.loader.exec_module(p4b)
+
+    assert p4b.Phase4bConfig().eval_compile is False
+    parser = p4b.build_parser()
+    args_compile_only = parser.parse_args(["--arm", "B0", "--compile", "--batch-size", "8"])
+    cfg_compile_only = p4b.config_from_args(args_compile_only, parser)
+    assert cfg_compile_only.compile is True
+    assert cfg_compile_only.eval_compile is False
+
+    args_eval_compile = parser.parse_args(["--arm", "B0", "--compile", "--eval-compile", "--batch-size", "8"])
+    cfg_eval_compile = p4b.config_from_args(args_eval_compile, parser)
+    assert cfg_eval_compile.compile is True
+    assert cfg_eval_compile.eval_compile is True
+
+    # 4. Safe CUDA batch_size > 1 remains active when eval_compile=False.
+    _, proto_stack = _make_proto_arm_model_and_stack(seed=109, n_experts=4)
+    cuda_dev = SimpleNamespace(type="cuda")
+    assert p4b._safe_eval_batch_size(cfg_compile_only, proto_stack, cuda_dev) == 8
+
+    # 5. Zero torch.compile calls on ArmLogprobs when compile=False on CUDA-like device.
+    compile_calls = 0
+
+    def counting_compile(fn, **kwargs):
+        nonlocal compile_calls
+        compile_calls += 1
+        return fn
+
+    monkeypatch.setattr(torch, "compile", counting_compile)
+    eager_cuda = cl_eval.ArmLogprobs(
+        model, block=8, device=cuda_dev, compile=cfg_compile_only.eval_compile, batch_size=8
+    )
+    eager_cuda._get_forward_fn()
+    assert compile_calls == 0
+    assert eager_cuda._compile_active is False
+
+    optin_cuda = cl_eval.ArmLogprobs(
+        model, block=8, device=cuda_dev, compile=cfg_eval_compile.eval_compile, batch_size=8
+    )
+    optin_cuda._get_forward_fn()
+    assert compile_calls == 1
+    assert optin_cuda._compile_active is True
+
+    # 6. run_phase35_upcycle CLI parser default eval_compile=False even when --compile is passed.
+    spec35 = importlib.util.spec_from_file_location("run_phase35_upcycle_cli", Path("tools/run_phase35_upcycle.py"))
+    assert spec35 is not None and spec35.loader is not None
+    p35 = importlib.util.module_from_spec(spec35)
+    sys.modules[spec35.name] = p35
+    spec35.loader.exec_module(p35)
+    parser35 = p35.build_parser()
+    args35_compile = parser35.parse_args(["--mode", "cl_eval", "--compile"])
+    assert args35_compile.compile is True
+    assert args35_compile.eval_compile is False
+    args35_eval_compile = parser35.parse_args(["--mode", "cl_eval", "--compile", "--eval-compile"])
+    assert args35_eval_compile.compile is True
+    assert args35_eval_compile.eval_compile is True
+
+
+def test_padding_and_window_boundary_parity_nonzero_lora():
+    """Varied-length slices & synth queries crossing block and sliding-window boundaries
+    must match B=1 within <= 1e-5 FP32 with zero padding or window leakage.
+    """
+    ce_ruler._clear_ngram_cache()
+    ce_ruler._clear_overlap_cache()
+    model, stack = _make_proto_arm_model_and_stack(seed=141, n_experts=4)
+    rng = np.random.default_rng(1414)
+    stack.router.pin_proto_slot(1)
+
+    # Window=16, block=10 => forces both cross-block carry and sliding-window eviction.
+    ref_adapter = cl_eval.ArmLogprobs(model, block=10, device=torch.device("cpu"), batch_size=1)
+    bat_adapter = cl_eval.ArmLogprobs(model, block=10, device=torch.device("cpu"), batch_size=4)
+
+    # Varied lengths from shorter than 1 block (5) to > 3x window (55).
+    lengths = (5, 10, 11, 16, 17, 29, 32, 55)
+    items = [rng.integers(0, 256, size=L, dtype=np.uint8).tobytes() for L in lengths]
+    offsets = [0, 1, 2, 5, 10, 11, 16, 20]
+    ref_nlls = [
+        ref_adapter.slice_nll_batch([it], start_offsets=[off], batch_size=1)[0]
+        for it, off in zip(items, offsets)
+    ]
+    bat_nlls = bat_adapter.slice_nll_batch(items, start_offsets=offsets, batch_size=4)
+    max_slice_diff = max(abs(a - b) for a, b in zip(bat_nlls, ref_nlls))
+    assert max_slice_diff <= 1e-5, f"padding/window slice_nll_batch max diff={max_slice_diff}"
+
+    # Verify evaluate_ce_sets with valid 20_000-byte disjoint slices crossing window=16 boundary.
+    ce_ref_adapter = cl_eval.ArmLogprobs(model, block=256, device=torch.device("cpu"), batch_size=1)
+    ce_bat_adapter = cl_eval.ArmLogprobs(model, block=256, device=torch.device("cpu"), batch_size=3)
+    blob_len = ce_ruler.min_disjoint_bytes(3, 20_000)
+    slices = {
+        "a": rng.integers(0, 128, size=blob_len, dtype=np.uint8).tobytes(),
+        "b": rng.integers(0, 128, size=blob_len, dtype=np.uint8).tobytes(),
+    }
+    ngram_train = rng.integers(128, 256, size=512, dtype=np.uint8).tobytes()
+    ref_ce = cl_eval.evaluate_ce_sets(
+        ce_ref_adapter, slices, ngram_train=ngram_train, n_slices=3, slice_bytes=20_000, max_eval_bytes=blob_len, batch_size=1
+    )
+    bat_ce = cl_eval.evaluate_ce_sets(
+        ce_bat_adapter, slices, ngram_train=ngram_train, n_slices=3, slice_bytes=20_000, max_eval_bytes=blob_len, batch_size=3
+    )
+    assert abs(bat_ce["nats_per_byte"] - ref_ce["nats_per_byte"]) <= 1e-5
+
+    # Verify varied-length synth queries crossing block=10 and window=16 boundaries.
+    cards = {}
+    queries = []
+    for i, pad_len in enumerate((0, 3, 9, 10, 15, 22, 35, 48)):
+        fid = f"pf_{i}"
+        gold = f"g{i}" + ("z" * (i % 6))
+        cards[fid] = SimpleNamespace(fid=fid, domain="T1", text=f"Card {i} {gold}.")
+        queries.append(
+            SimpleNamespace(
+                qid=f"pq_{i}", fid=fid, kind="exact_span", domain="T1",
+                prompt=("p" * pad_len) + "?", gold=gold,
+            )
+        )
+    ref_synth = cl_eval.score_synth_fact_eval(ref_adapter, cards, queries, check_overlap=False, batch_size=1)
+    bat_synth = cl_eval.score_synth_fact_eval(bat_adapter, cards, queries, check_overlap=False, batch_size=4)
+    max_synth_diff = max(
+        abs(a["nats_per_byte"] - b["nats_per_byte"])
+        for a, b in zip(bat_synth["per_query"], ref_synth["per_query"])
+    )
+    assert max_synth_diff <= 1e-5, f"padding/window synth max diff={max_synth_diff}"
 
 
 def test_unpinned_stale_singleton_stage_eval_cache_no_span_or_slice_contamination():

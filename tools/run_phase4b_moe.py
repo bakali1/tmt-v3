@@ -223,6 +223,7 @@ class Phase4bConfig:
     device: str = "cpu"
     precision: str = "fp32"
     compile: bool = False
+    eval_compile: bool = False
     batch_size: int = 4
     grad_accum: int = 2
     steps_per_task: int = DEFAULT_STEPS_PER_TASK
@@ -466,6 +467,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default="cpu", choices=("cpu", "cuda", "auto"))
     p.add_argument("--precision", choices=pretrain.PRECISIONS, default="fp32")
     p.add_argument("--compile", action="store_true", dest="compile")
+    p.add_argument(
+        "--eval-compile",
+        action="store_true",
+        default=False,
+        dest="eval_compile",
+        help="opt in to torch.compile for ArmLogprobs evaluation (default: eager)",
+    )
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--grad-accum", type=int, default=2)
     p.add_argument("--steps", type=int, default=None, help="alias for --steps-per-task")
@@ -524,6 +532,7 @@ def config_from_args(args, parser: argparse.ArgumentParser) -> Phase4bConfig:
         device=args.device,
         precision=args.precision,
         compile=bool(args.compile),
+        eval_compile=bool(getattr(args, "eval_compile", False)),
         batch_size=args.batch_size,
         grad_accum=args.grad_accum,
         steps_per_task=steps_per_task,
@@ -1647,7 +1656,7 @@ def _evaluate_stage_moe_impl(
         block=eval_block,
         device=device,
         amp=amp,
-        compile=bool(cfg.compile),
+        compile=bool(getattr(cfg, "eval_compile", False)),
         batch_size=eval_batch_size,
     )
     if stage_eval_cache is not None:
