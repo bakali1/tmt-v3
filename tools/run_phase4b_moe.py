@@ -1539,10 +1539,49 @@ def _proto_eval_policy(
         timing["proto_assign_ms"] = float(timing.get("proto_assign_ms", 0.0)) + (t2 - t1) * 1000.0
     counts = torch.bincount(idx, minlength=int(stack.n_experts))
     slot = int(counts.argmax().item())
-    stack.router._proto_idx = torch.tensor(
-        [[slot]], dtype=torch.long, device=device
-    )
+    if hasattr(stack.router, "pin_proto_slot"):
+        stack.router.pin_proto_slot(slot, device=device)
+    else:
+        stack.router._proto_idx = torch.tensor(
+            [[slot]], dtype=torch.long, device=device
+        )
     return slot
+
+
+def _safe_eval_batch_size(cfg: Phase4bConfig, stack, device) -> int:
+    """Restrict batched eval strictly to routing modes invariant to B > 1.
+
+    Batched eval is enabled on CUDA only for dense/base models, single-expert
+    arms (B1), pinned oracle arms (B0/B0_R64/B0_ASYM), and explicitly pinned
+    dropless proto evaluation.  Warmup round-robin (B2) and capacity-limited
+    or stateful spawn/sleep arms (B3, B3_FIXED, B3_V2) are forced to B=1.
+    """
+    if getattr(device, "type", "cpu") != "cuda":
+        return 1
+    req = max(1, int(cfg.batch_size))
+    if req <= 1:
+        return 1
+    if stack is None:
+        return req
+    router = getattr(stack, "router", None)
+    if router is None:
+        return req
+    rcfg = getattr(router, "config", None)
+    if rcfg is not None:
+        if getattr(rcfg, "capacity_factor", None) is not None:
+            return 1
+        if int(getattr(rcfg, "warmup_steps", 0) or 0) > 0:
+            return 1
+    arm = str(getattr(cfg, "arm_norm", "")).upper()
+    if arm in ("B2", "B3", "B3_FIXED", "B3_V2"):
+        return 1
+    if bool(getattr(router, "is_proto", False)):
+        return req
+    if int(getattr(stack, "n_experts", 1) or 1) <= 1:
+        return req
+    if arm in ("B0", "B0_R64", "B0_ASYM"):
+        return req
+    return 1
 
 
 def evaluate_stage_moe(
@@ -1600,7 +1639,17 @@ def _evaluate_stage_moe_impl(
         )
     amp = bool(cfg.precision == "fp16-amp" and device.type == "cuda")
     eval_block = max(int(cfg.seq_len), 256)
-    adapter = cl_eval.ArmLogprobs(model, block=eval_block, device=device, amp=amp)
+    # Restrict batched eval strictly to safe B>1-invariant routing modes on CUDA.
+    # Force B=1 for B2 warmup, B3 capacity-limited/stateful arms, and CPU (#78).
+    eval_batch_size = _safe_eval_batch_size(cfg, stack, device)
+    adapter = cl_eval.ArmLogprobs(
+        model,
+        block=eval_block,
+        device=device,
+        amp=amp,
+        compile=bool(cfg.compile),
+        batch_size=eval_batch_size,
+    )
     if stage_eval_cache is not None:
         from tmt3.cl.eval_dedup import StageCECacheAdapter
         adapter = StageCECacheAdapter(adapter, stage_eval_cache, stack, model)
@@ -1694,6 +1743,7 @@ def _evaluate_stage_moe_impl(
     )
     is_proto = bool(getattr(stack.router, "is_proto", False))
     fw_retain_idx = stack.router._proto_idx if is_proto else None
+    fw_retain_pinned = bool(getattr(stack.router, "_proto_idx_pinned", False)) if is_proto else False
     retention_result = phase4a._eval_ce_for_set(
         adapter,
         {"fw_retain_eval": corpus.fw_retain_bytes},
@@ -1732,8 +1782,11 @@ def _evaluate_stage_moe_impl(
                     stage_eval_cache.fw_probe_reuses += 1
             else:
                 prev_idx = stack.router._proto_idx
+                prev_pinned = bool(getattr(stack.router, "_proto_idx_pinned", False))
                 try:
                     stack.router._proto_idx = fw_retain_idx
+                    if hasattr(stack.router, "_proto_idx_pinned"):
+                        stack.router._proto_idx_pinned = fw_retain_pinned
                     try:
                         diagnostic = phase4a._eval_ce_for_set(
                             adapter,
@@ -1751,6 +1804,8 @@ def _evaluate_stage_moe_impl(
                         }
                 finally:
                     stack.router._proto_idx = prev_idx
+                    if hasattr(stack.router, "_proto_idx_pinned"):
+                        stack.router._proto_idx_pinned = prev_pinned
                 diagnostic["path_name"] = Path(path).name
                 diagnostic["files"] = sorted(probe_blobs[set_name])
                 diagnostic["routed_expert"] = fw_retain_routed
@@ -1761,6 +1816,7 @@ def _evaluate_stage_moe_impl(
     # previous code scored with fw_retain's stale _proto_idx and only logged
     # the synth slot afterwards).  Restore _proto_idx even if scoring fails.
     synth_prev_idx = stack.router._proto_idx if is_proto else None
+    synth_prev_pinned = bool(getattr(stack.router, "_proto_idx_pinned", False)) if is_proto else False
     synth_routed = None
     try:
         if is_proto:
@@ -1784,6 +1840,8 @@ def _evaluate_stage_moe_impl(
     finally:
         if is_proto:
             stack.router._proto_idx = synth_prev_idx
+            if hasattr(stack.router, "_proto_idx_pinned"):
+                stack.router._proto_idx_pinned = synth_prev_pinned
     if is_proto and isinstance(point.get("synth_fact_eval"), dict):
         point["synth_fact_eval"]["routed_expert"] = synth_routed
 
