@@ -383,6 +383,22 @@ if torch is not None:  # pragma: no branch - the classes exist iff torch does
     nn = torch.nn
     F = torch.nn.functional
 
+    # Phase 3.5 uses the byte ArmModel layout, distinct from the HF core below.
+    def _arm_layers(model, x, start, stop):
+        for index in range(start, stop):
+            x = x + model.blocks[index](model.norms[index](x))
+            x = x + model.mlps[index](model.mlp_norms[index](x))
+        return x
+
+    def forward_lower_trunk(model, ids, split_layer):
+        """Residual stream entering norms[split_layer], before its routing hook."""
+        return _arm_layers(model, model.frontend.embed(ids), 0, split_layer)
+
+    def forward_upper_trunk(model, hidden, split_layer):
+        """Resume at the split pre-hook, including the tied vocabulary head."""
+        x = _arm_layers(model, hidden, split_layer, len(model.blocks))
+        return model.frontend.logits(model.final_norm(x))
+
     @dataclass(frozen=True)
     class PretrainedConfig:
         """The llama-style fields this loader understands (HF config.json)."""
