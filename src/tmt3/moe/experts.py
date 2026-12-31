@@ -335,7 +335,8 @@ class _MixedRankBlockExperts(
     Experts are grouped by rank so each rank still gets contiguous tensors
     shaped ``(group_size, ...)``; parameter accounting is exact: an r16 expert
     contributes r16 tensors and an r64 expert contributes r64 tensors (no
-    padding in the parameters).  For top-k=1 dispatch the rank groups are
+    padding in the parameters).  Unless set_active_experts selects a single
+    rank, for top-k=1 dispatch the rank groups are
     zero-padded to ``max(ranks)`` on the fly into one static tensor per target
     and gathered with a precomputed row lookup, so one gather + einsum pair
     covers every expert (and unused rank groups still receive zero gradients
@@ -405,6 +406,12 @@ class _MixedRankBlockExperts(
                 scales[pos] = float(self.scales[int(expert)])
             lookup_name = f"_lookup_r{rank}"
             scales_name = f"_scales_r{rank}"
+            # A stale stage hint must fail indexing instead of selecting row -1.
+            self.register_buffer(
+                f"_stage_lookup_r{rank}",
+                lookup.masked_fill(lookup < 0, len(experts)),
+                persistent=False,
+            )
             self.register_buffer(lookup_name, lookup, persistent=False)
             self.register_buffer(scales_name, scales, persistent=False)
             self._groups.append(
@@ -416,6 +423,8 @@ class _MixedRankBlockExperts(
                     "scales_name": scales_name,
                 }
             )
+        self._groups_by_rank = {g["rank"]: g for g in self._groups}
+        self._active_rank_hint: int | None = None
         # Static padded-dispatch metadata: per-target zero padding buffers and
         # one unified expert -> concatenated-row lookup / scale table.  The
         # padded path is enabled only when every rank is >= 16 (CPU BLAS
@@ -572,37 +581,65 @@ class _MixedRankBlockExperts(
             raise ValueError(f"mixed-rank block has no target {target!r}")
         return out
 
+    def set_active_experts(self, experts: Sequence[int] | None) -> None:
+        """Declare all possible routes (including replay) before a stage.
+
+        Call on each mixed block in stack.blocks with host IDs. Pass None
+        to clear. ExpertStack supplies only tensor routes, and frozen experts
+        can still be routed, so the default cannot infer this from gradients.
+        Dynamo specializes on rank, never the specific subset of expert IDs.
+        """
+        ranks = set()
+        for expert in () if experts is None else experts:
+            if not isinstance(expert, int) or not 0 <= expert < self.n_experts:
+                raise ValueError(f"invalid stage expert {expert!r}")
+            ranks.add(self.ranks[expert])
+        self._active_rank_hint = ranks.pop() if len(ranks) == 1 else None
+
     def delta_for_target(self, x, target: str, top_idx, top_weights):
         torch = _torch()
-        if not self._packed_dispatch:
-            return self._delta_for_target_grouped(
-                x, target, top_idx, top_weights
-            )
-        packed = self._packed.get(target)
-        if packed is None:
-            raise ValueError(f"mixed-rank block has no target {target!r}")
-        if int(top_idx.shape[-1]) != 1:
-            return self._delta_for_target_grouped(
-                x, target, top_idx, top_weights
-            )
-        a_parts = [
-            a if zero_name is None
-            else torch.cat((a, getattr(self, zero_name)), dim=1)
-            for a, zero_name in packed["a"]
-        ]
-        b_parts = [
-            b if zero_name is None
-            else torch.cat((b, getattr(self, zero_name)), dim=2)
-            for b, zero_name in packed["b"]
-        ]
-        a_all = a_parts[0] if len(a_parts) == 1 else torch.cat(a_parts, dim=0)
-        b_all = b_parts[0] if len(b_parts) == 1 else torch.cat(b_parts, dim=0)
-        mapped = self._packed_lookup[top_idx]
-        a_sel = a_all[mapped]
-        b_sel = b_all[mapped]
+        rank = self._active_rank_hint
+        if rank is not None and target in self.targets:
+            group = self._groups_by_rank[rank]
+            a = group["params"][f"{target}_A"]
+            b = group["params"][f"{target}_B"]
+            scales = getattr(self, group["scales_name"])
+            mapped = getattr(self, f"_stage_lookup_r{rank}")[top_idx]
+            # Preserve zero (rather than absent) gradients for unused groups
+            # without reading parameter values or padding the contraction.
+            for group in self._groups:
+                if group["rank"] != rank:
+                    params = group["params"]
+                    zero = params[f"{target}_A"][:0].sum() + params[f"{target}_B"][:0].sum()
+                    scales = scales + zero
+            a_sel, b_sel = a[mapped], b[mapped]
+        else:
+            if not self._packed_dispatch or int(top_idx.shape[-1]) != 1:
+                return self._delta_for_target_grouped(
+                    x, target, top_idx, top_weights
+                )
+            packed = self._packed.get(target)
+            if packed is None:
+                raise ValueError(f"mixed-rank block has no target {target!r}")
+            a_parts = [
+                a if zero_name is None
+                else torch.cat((a, getattr(self, zero_name)), dim=1)
+                for a, zero_name in packed["a"]
+            ]
+            b_parts = [
+                b if zero_name is None
+                else torch.cat((b, getattr(self, zero_name)), dim=2)
+                for b, zero_name in packed["b"]
+            ]
+            a_all = a_parts[0] if len(a_parts) == 1 else torch.cat(a_parts, dim=0)
+            b_all = b_parts[0] if len(b_parts) == 1 else torch.cat(b_parts, dim=0)
+            mapped = self._packed_lookup[top_idx]
+            a_sel = a_all[mapped]
+            b_sel = b_all[mapped]
+            scales = self._packed_scales
         xa = torch.einsum("bti,bkri->bktr", x, a_sel)
         y = torch.einsum("bktr,bkor->bkto", xa, b_sel)
-        scale_table = self._packed_scales.to(
+        scale_table = scales.to(
             dtype=top_weights.dtype, device=top_weights.device
         )
         weights = top_weights * scale_table[mapped]
