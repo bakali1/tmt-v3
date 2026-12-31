@@ -1528,6 +1528,7 @@ def _record_proto_eval_routing(
         return {}
     was_training = bool(model.training)
     prev_idx = stack.router._proto_idx
+    prev_pinned = bool(getattr(stack.router, "_proto_idx_pinned", False))
     model.eval()
     hist: dict[str, Any] = {}
 
@@ -1572,6 +1573,8 @@ def _record_proto_eval_routing(
                 }
     finally:
         stack.router._proto_idx = prev_idx
+        if hasattr(stack.router, "_proto_idx_pinned"):
+            stack.router._proto_idx_pinned = prev_pinned
         if was_training:
             model.train()
     return hist
@@ -1862,6 +1865,7 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
             device = buf.device if buf is not None else torch.device("cpu")
 
     prev_idx = getattr(stack.router, "_proto_idx", None)
+    prev_pinned = bool(getattr(stack.router, "_proto_idx_pinned", False))
     was_training = bool(getattr(model, "training", False))
     model.eval()
     records: list[dict[str, Any]] = []
@@ -1902,6 +1906,8 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
                 stack.router._proto_idx = torch.tensor(
                     [[int(slot)]], dtype=torch.long, device=device
                 )
+                if hasattr(stack.router, "clear_proto_pin"):
+                    stack.router.clear_proto_pin()
                 if hasattr(adapter, "score_span_ce"):
                     try:
                         nll = float(
@@ -2054,6 +2060,8 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
                     stack.router._proto_idx = torch.tensor(
                         [[int(slot)]], dtype=torch.long, device=device
                     )
+                    if hasattr(stack.router, "clear_proto_pin"):
+                        stack.router.clear_proto_pin()
                     nll = (
                         stage_eval_cache.get_slice_ce(
                             stack, model, adapter, slice_data
@@ -2141,6 +2149,8 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
                     pass
     finally:
         stack.router._proto_idx = prev_idx
+        if hasattr(stack.router, "_proto_idx_pinned"):
+            stack.router._proto_idx_pinned = prev_pinned
         if was_training:
             model.train()
         else:
@@ -2195,6 +2205,7 @@ def _majority_slot_for_blob(
         chunk = raw[None, :]
     ids = torch.from_numpy(chunk.astype(np.int64, copy=False)).to(device)
     prev_idx = getattr(stack.router, "_proto_idx", None)
+    prev_pinned = bool(getattr(stack.router, "_proto_idx_pinned", False))
     was_training = bool(getattr(model, "training", False))
     try:
         with torch.no_grad():
@@ -2209,6 +2220,8 @@ def _majority_slot_for_blob(
         return int(np.argmax(counts))
     finally:
         stack.router._proto_idx = prev_idx
+        if hasattr(stack.router, "_proto_idx_pinned"):
+            stack.router._proto_idx_pinned = prev_pinned
         if was_training:
             model.train()
         else:
@@ -3444,12 +3457,14 @@ def run_cl_eval(args) -> dict[str, Any]:
         forward_model = torch.compile(model, mode="default")
 
     # Build Phase 4b-compatible config facade for evaluate_stage_moe
+    eval_compile = bool(getattr(args, "eval_compile", False))
     p4b_cfg = phase4b.Phase4bConfig(
         arm="B0" if cl_arm == "B0" else "B2_PROTO_V2",
         seed=int(args.seed),
         device=args.device,
         precision=args.precision,
         compile=bool(args.compile),
+        eval_compile=eval_compile,
         batch_size=int(args.batch_size),
         grad_accum=int(args.grad_accum),
         steps_per_task=int(args.steps_per_task),
@@ -3520,9 +3535,18 @@ def run_cl_eval(args) -> dict[str, Any]:
         task: None for task in TASK_ORDER
     }
     eval_amp = bool(args.precision == "fp16-amp" and device.type == "cuda")
+    # Restrict batched eval strictly to safe B>1-invariant routing modes on CUDA.
+    # Unpinned per-query eval runs B=1 per query/slice; keep B=1 on CPU (#78).
+    eval_batch_size = phase4b._safe_eval_batch_size(p4b_cfg, stack, device) if hasattr(phase4b, "_safe_eval_batch_size") else 1
+    eval_compile = bool(getattr(args, "eval_compile", False))
     unpinned_adapter = (
         cl_eval.ArmLogprobs(
-            model, block=max(seq_len, 256), device=device, amp=eval_amp
+            model,
+            block=max(seq_len, 256),
+            device=device,
+            amp=eval_amp,
+            compile=eval_compile,
+            batch_size=eval_batch_size,
         )
         if is_proto
         else None
@@ -4474,6 +4498,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default="cpu", choices=("cpu", "cuda", "auto"))
     p.add_argument("--precision", default="fp32", choices=pretrain.PRECISIONS)
     p.add_argument("--compile", action="store_true")
+    p.add_argument(
+        "--eval-compile",
+        action="store_true",
+        default=False,
+        help="opt in to torch.compile for ArmLogprobs evaluation (default: eager)",
+    )
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--log-every", type=int, default=250)
     p.add_argument("--tiny-model", action="store_true")
