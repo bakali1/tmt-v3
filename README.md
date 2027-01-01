@@ -2,15 +2,18 @@
 
 Clean-room successor repo for the TMT continual-learning system.
 
-Current scope: **Phase 0-3 locked base plus the active Phase 4a/4b
-continual-learning branches**. Phase 0 built the spine and the ported
-instruments (CE ruler, CL ruler, order-8 n-gram, retrieval-recall ruler,
-checkpoint hub), contamination guard, embedder lock and SM75 kernel
-microbenchmark. Phase 2 locked the window substrate and Phase 3 trained and
-froze the 500M-token window base (`phase3-window-final-step061035`). Phase 4a
-(single-adapter CL) and Phase 4b (Adapter-MoE) are the active lines. Per-phase
-verdicts and measured numbers live in `RESULTS.md`; decisions are recorded in
-`docs/adr/`.
+Current scope: **Phase 0-3 locked base, the active Phase 4a/4b
+continual-learning lines, and opt-in Phase 5 preparation**. Phase 0 built the
+spine and the ported instruments (CE ruler, CL ruler, order-8 n-gram,
+retrieval-recall ruler, checkpoint hub), contamination guard, embedder lock
+and SM75 kernel microbenchmark. Phase 2 locked the window substrate and Phase 3
+trained and froze the 500M-token window base
+(`phase3-window-final-step061035`). Phase 4a (single-adapter CL) and Phase 4b
+(Adapter-MoE) are the active lines; Phase 5 preparation (disjoint CE ruler v3
+and K=8 sequential-task contracts) is merged behind opt-in flags
+(`docs/phase5_k8_v3_design.md`, `docs/phase5_overhead_and_scaling_plan.md`).
+Per-phase verdicts and measured numbers live in `RESULTS.md`; decisions are
+recorded in `docs/adr/`.
 
 ## Layout
 
