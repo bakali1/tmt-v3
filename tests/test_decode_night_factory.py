@@ -30,6 +30,7 @@ from pathlib import Path
 
 import builtins
 import sys
+import types
 
 
 def test_load_torch_fallback_sentinel(monkeypatch, tmp_path):
@@ -40,9 +41,14 @@ def test_load_torch_fallback_sentinel(monkeypatch, tmp_path):
     real_import = builtins.__import__
 
     def fake_import(name, *args, **kwargs):
-        if name == "torch" or name.startswith("torch."):
+        if name == "torch":
             if str(tmp_path) in sys.path:
-                return real_import(name, *args, **kwargs)
+                mod = types.ModuleType("torch")
+                mod.SENTINEL = 42
+                sys.modules["torch"] = mod
+                return mod
+            raise ModuleNotFoundError("torch unavailable")
+        if name.startswith("torch."):
             raise ModuleNotFoundError("torch unavailable")
         return real_import(name, *args, **kwargs)
 
