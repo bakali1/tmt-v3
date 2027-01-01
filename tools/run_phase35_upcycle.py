@@ -64,7 +64,9 @@ import run_phase4_cl as phase4a  # noqa: E402
 import run_phase4b_moe as phase4b  # noqa: E402
 from tmt3 import checkpoint_hub as hub  # noqa: E402
 from tmt3.cl import data as cl_data  # noqa: E402
+from tmt3.cl import multitask_data  # noqa: E402
 from tmt3.cl import eval as cl_eval  # noqa: E402
+from tmt3.cl.phase5_prep import Phase5Prereg  # noqa: E402
 from tmt3.cl.eval_dedup import StageCECacheAdapter, StageEvalCache  # noqa: E402
 from tmt3.cl import train as cl_train  # noqa: E402
 from tmt3.cl import upload as cl_upload  # noqa: E402
@@ -95,14 +97,14 @@ def _parse_positive_int_opt(value: Any, flag: str) -> int:
     return parsed
 
 
-def _parse_task_order(spec: str | None) -> tuple[str, ...]:
-    """Parse ``--task-order`` into an exact permutation of ``TASK_ORDER``."""
+def _parse_task_order(spec: str | None, n_tasks: int | None = None) -> tuple[str, ...]:
+    names = cl_data.task_names(3 if n_tasks is None else n_tasks)
     if spec is None or not str(spec).strip():
-        return TASK_ORDER
+        return names
     parts = tuple(p.strip().upper() for p in str(spec).split(",") if p.strip())
-    if len(parts) != len(TASK_ORDER) or set(parts) != set(TASK_ORDER):
+    if len(parts) != len(names) or set(parts) != set(names):
         raise ValueError(
-            f"--task-order must be a permutation of {','.join(TASK_ORDER)}, got {spec!r}"
+            f"--task-order must be a permutation of {','.join(names)}, got {spec!r}"
         )
     return parts
 
@@ -120,7 +122,7 @@ def _validate_v3_task_eval_bytes(corpus, n_slices: int, probe_paths=()) -> int:
                 f"needs at least {required:,} bytes for "
                 f"{n_slices} disjoint {cl_eval.DEFAULT_SLICE_BYTES:,}-byte slices"
             )
-    for task in TASK_ORDER:
+    for task in getattr(corpus, "tasks", TASK_ORDER):
         check(f"{task}_eval", corpus.task_eval_bytes(task))
     check("fw_retain_eval", corpus.fw_retain_bytes)
     for name, path in probe_paths:
@@ -1492,7 +1494,13 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
             payload["reserve_replay_slot"] = True
             if getattr(args, "replay_slot", None) is not None:
                 payload["replay_slot"] = int(args.replay_slot)
-        task_order = _parse_task_order(getattr(args, "task_order", None))
+        task_order = _parse_task_order(getattr(args, "task_order", None), getattr(args, "n_tasks", None))
+        if len(task_order) > 3:
+            payload["n_tasks"] = len(task_order)
+            if args.cl_arm == "B2_PROTO" and payload.get("reserve_replay_slot"):
+                payload.setdefault("replay_slot", 1)
+                if payload["replay_slot"] == 1 and len(task_order) >= 5:
+                    payload["task_slots"] = list(Phase5Prereg.task_slots[:len(task_order)])
         if task_order != TASK_ORDER:
             payload["task_order"] = list(task_order)
     return payload
@@ -1591,7 +1599,7 @@ def _record_proto_eval_routing(
     hist: dict[str, Any] = {}
 
     sets: list[tuple[str, bytes]] = []
-    for task in TASK_ORDER:
+    for task in getattr(corpus, "tasks", TASK_ORDER):
         sets.append((f"{task}_eval", corpus.task_eval_bytes(task)))
     sets.append(("fw_retain_eval", corpus.fw_retain_bytes))
     for set_name, path in (
@@ -2305,7 +2313,7 @@ def _record_unpinned_eval_point(
     all_train_bytes: bytes | None = None,
     stage_eval_cache=None,
 ) -> dict[str, Any]:
-    """Evaluate all 7 eval sets with per-slice/query unpinned routing."""
+    """Evaluate all eval sets with per-slice/query unpinned routing."""
     expected_task_slots = dict(expected_task_slots or {})
     max_eval_bytes = int(p4b_cfg.max_eval_bytes)
     out: dict[str, Any] = {}
@@ -2335,7 +2343,7 @@ def _record_unpinned_eval_point(
                 reason=f"{type(exc).__name__}: {exc}",
             )
 
-    for task in TASK_ORDER:
+    for task in getattr(corpus, "tasks", TASK_ORDER):
         out[f"{task}_eval"] = _call(
             f"{task}_eval",
             data={task: corpus.task_eval_bytes(task)},
@@ -2447,7 +2455,7 @@ def _unpinned_bpb(eval_points: Mapping[str, Any], stage: str, set_name: str):
 
 
 def _routing_summary_for_point(
-    eval_points: Mapping[str, Any], label: str
+    eval_points: Mapping[str, Any], label: str, tasks=TASK_ORDER
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
     point = eval_points.get(label)
@@ -2457,9 +2465,7 @@ def _routing_summary_for_point(
         else None
     )
     for set_name in (
-        "T1_eval",
-        "T2_eval",
-        "T3_eval",
+        *(f"{task}_eval" for task in tasks),
         "fw_retain_eval",
         "probes_eval",
         "probes_eval_shift",
@@ -2521,7 +2527,7 @@ def _add_unpinned_derived(
         per_task_delta_pinning[task] = (
             None if u is None or m is None else float(u - float(m))
         )
-    routing_after_t3 = _routing_summary_for_point(eval_points, "after_T3")
+    routing_after_t3 = _routing_summary_for_point(eval_points, "after_T3", order)
     unpinned_block: dict[str, Any] = {
         "BWT_majority": bwt_majority,
         "BWT_unpinned": bwt_unpinned,
@@ -2533,7 +2539,7 @@ def _add_unpinned_derived(
     if order != TASK_ORDER:
         unpinned_block["final_stage_label"] = final_label
         unpinned_block["routing_summary_final"] = _routing_summary_for_point(
-            eval_points, final_label
+            eval_points, final_label, order
         )
     derived["unpinned_per_query"] = unpinned_block
     return derived
@@ -3176,10 +3182,14 @@ def run_cl_eval(args) -> dict[str, Any]:
                 f"--expert-ranks has {len(early_ranks)} entries, "
                 f"expected {b2_n_experts} for --cl-arm {cl_arm}"
             )
-    task_order = _parse_task_order(getattr(args, "task_order", None))
-    if task_order != TASK_ORDER and cl_arm == "B0":
+    task_order = _parse_task_order(getattr(args, "task_order", None), getattr(args, "n_tasks", None))
+    n_tasks = len(task_order)
+    canonical = cl_data.task_names(n_tasks)
+    if cl_arm == "B2_PROTO" and n_tasks > len(cl_data.TASK_NAMES) and b2_n_experts < n_tasks + int(reserve_replay_slot_flag):
+        raise ValueError("insufficient n_experts for tasks and reserved replay capacity")
+    if task_order != canonical and cl_arm == "B0":
         raise ValueError("B0 oracle replay labels require canonical --task-order")
-    if task_order != TASK_ORDER and order_free_joint:
+    if task_order != canonical and order_free_joint:
         raise ValueError("--task-order cannot be combined with --order-free-joint")
 
     # Adapter bundle save / guarded HF upload CLI validation (before dry-run/model load).
@@ -3197,7 +3207,7 @@ def run_cl_eval(args) -> dict[str, Any]:
             )
         _validate_hf_upload_target(hf_repo, hf_prefix)
 
-    corpus = cl_data.load_corpus(Path(args.cl_data_dir), verify_disjoint=True)
+    corpus = cl_data.load_corpus(Path(args.cl_data_dir), n_tasks=n_tasks, verify_disjoint=True)
     ruler_version, ce_slices = ce_ruler.validate_ruler_config(
         getattr(args, "ce_slices", cl_eval.DEFAULT_N_SLICES),
         getattr(args, "ce_ruler_version", 2),
@@ -3205,10 +3215,42 @@ def run_cl_eval(args) -> dict[str, Any]:
     if ruler_version == 2 and ce_slices != cl_eval.DEFAULT_N_SLICES:
         raise ValueError("nondefault --ce-slices requires --ce-ruler-version 3")
     if ruler_version == ce_ruler.PHASE5_RULER_VERSION:
-        required = _validate_v3_task_eval_bytes(corpus, ce_slices, (
+        probe_paths = (
             ("probes_eval", Path(args.eval_dir or phase4b.DEFAULT_EVAL_DIR)),
             ("probes_eval_shift", Path(args.eval_shift_dir or phase4b.DEFAULT_EVAL_SHIFT_DIR)),
-        ))
+        )
+        required = _validate_v3_task_eval_bytes(corpus, ce_slices, probe_paths)
+        # Full-blob disjointness guard (#82) on every loaded split before prereg.
+        evals = {task: corpus.task_eval_bytes(task) for task in getattr(corpus, "tasks", cl_data.task_names(getattr(args, "n_tasks", 3) or 3))}
+        evals["FW_RET"] = corpus.fw_retain_bytes
+        for name, path in probe_paths:
+            if not path.exists():
+                continue
+            probe_limit = None if args.max_eval_bytes is None else max(required, int(args.max_eval_bytes))
+            if probe_limit is None:
+                if path.is_file():
+                    blobs = {path.name: path.read_bytes()}
+                else:
+                    files = sorted(
+                        (
+                            child
+                            for child in path.rglob("*")
+                            if child.is_file() and child.name != phase4a.PROBE_MANIFEST_NAME
+                        ),
+                        key=lambda child: child.relative_to(path).as_posix(),
+                    )
+                    blobs = {
+                        child.relative_to(path).as_posix(): child.read_bytes()
+                        for child in files
+                    }
+            else:
+                blobs = phase4a._load_probe_blobs(path, probe_limit)
+            for domain, blob in blobs.items():
+                evals[f"{name}/{domain}"] = blob
+        training = {task: corpus.task_train_bytes(task) for task in getattr(corpus, "tasks", cl_data.task_names(getattr(args, "n_tasks", 3) or 3))}
+        training["FW_replay"] = corpus.fw_replay_bytes
+        training["synth_train"] = corpus.synth_train_stream
+        multitask_data.assert_disjoint(evals, training)
         if args.max_eval_bytes is not None and args.max_eval_bytes < required:
             raise ValueError(f"CE ruler v3 needs --max-eval-bytes >= {required}")
     prereg = _prereg_dict(args, mode=f"cl_eval:{cl_arm}", data_identity=corpus.file_identity())
@@ -3240,8 +3282,8 @@ def run_cl_eval(args) -> dict[str, Any]:
     locked_slots: set[int] = set()
 
     if cl_arm == "B0":
-        n_experts = 4
-        max_experts = 4
+        n_experts = 1 + n_tasks
+        max_experts = n_experts
         routing = "oracle"
         proto_kwargs: dict[str, Any] = {}
     elif cl_arm == "B2_COSINE_PROTO":
@@ -3255,7 +3297,7 @@ def run_cl_eval(args) -> dict[str, Any]:
             )
         split_layer = int(pkg_meta["split_layer"])
         k_pre = int(pkg_meta["k_pre"])
-        n_experts = k_pre + 4  # 4 locked pretrain + 4 free CL slots (K_total=8)
+        n_experts = k_pre + max(4, n_tasks + int(reserve_replay_slot_flag))
         max_experts = n_experts
         routing = "proto"
         proto_kwargs = {
@@ -3563,9 +3605,7 @@ def run_cl_eval(args) -> dict[str, Any]:
         seq = int(substrate["seq_len"])
         for label, raw in (
             ("fw_replay_train", corpus.fw_replay_bytes),
-            ("T1_train", corpus.tasks["T1"].train_bytes),
-            ("T2_train", corpus.tasks["T2"].train_bytes),
-            ("T3_train", corpus.tasks["T3"].train_bytes),
+            *((f"{t}_train", split.train_bytes) for t, split in corpus.tasks.items()),
         ):
             arr = np.frombuffer(raw, dtype=np.uint8)
             n = min(16, max(1, arr.size // seq))
@@ -3602,7 +3642,7 @@ def run_cl_eval(args) -> dict[str, Any]:
     is_proto = bool(getattr(stack.router, "is_proto", False))
     seq_len = int(substrate["seq_len"])
     expected_task_slots: dict[str, int | None] = {
-        task: None for task in TASK_ORDER
+        task: None for task in corpus.tasks
     }
     eval_amp = bool(args.precision == "fp16-amp" and device.type == "cuda")
     # Restrict batched eval strictly to safe B>1-invariant routing modes on CUDA.
@@ -3702,9 +3742,9 @@ def run_cl_eval(args) -> dict[str, Any]:
     joint_source_counts = {name: 0 for name in cl_data.SOURCE_ORDER}
     joint_stage_source_counts: dict[str, dict[str, int]] = {
         task_name: {name: 0 for name in cl_data.SOURCE_ORDER}
-        for task_name in cl_data.TASK_NAMES
+        for task_name in corpus.tasks
     }
-    joint_stage_counts = {task_name: 0 for task_name in cl_data.TASK_NAMES}
+    joint_stage_counts = {task_name: 0 for task_name in corpus.tasks}
 
     for stage_index, stage_name in enumerate(task_order):
         stage_label = f"after_{stage_name}"
@@ -3774,6 +3814,12 @@ def run_cl_eval(args) -> dict[str, Any]:
         tokens_stage = 0
         model.train()
 
+        # Only the current stage and replay are eligible for training.
+        # Restore the full bank for read-only majority and per-query routing.
+        if "task_slots" in prereg:
+            stage_slot = prereg["task_slots"][stage_index]
+            stack.router.active_mask.zero_()
+            stack.router.active_mask[[stage_slot, reserved_replay_slot]] = True
         slots_per_step = int(args.batch_size) * int(args.grad_accum)
         for local_step in range(stage_steps):
             stream_step = global_step if order_free_joint else local_step
@@ -3993,6 +4039,8 @@ def run_cl_eval(args) -> dict[str, Any]:
                     f"max_abs_diff={frozen_check['max_abs_diff']}"
                 )
         stack.end_proto_stage(stage_name)
+        if "task_slots" in prereg:
+            stack.router.active_mask.fill_(True)
         excluded_for_stage: list[int] = (
             [int(reserved_replay_slot)] if reserved_replay_slot is not None else []
         )
@@ -4172,11 +4220,11 @@ def run_cl_eval(args) -> dict[str, Any]:
                         int(stages_done.get(task_name, {}).get("steps_completed", 0))
                         * slots_per_step
                     )
-                    for task_name in TASK_ORDER
+                    for task_name in corpus.tasks
                 }
                 step_cursor = 0
                 stage_source_counts: dict[str, dict[str, int]] = {}
-                for task_name in TASK_ORDER:
+                for task_name in corpus.tasks:
                     s_steps = int(
                         stages_done.get(task_name, {}).get("steps_completed", 0)
                     )
@@ -4215,14 +4263,14 @@ def run_cl_eval(args) -> dict[str, Any]:
                 },
                 "stage_counts": {
                     name: int(joint_stage_counts.get(name, 0))
-                    for name in TASK_ORDER
+                    for name in corpus.tasks
                 },
                 "stage_source_counts": {
                     task_name: {
                         name: int(joint_stage_source_counts[task_name].get(name, 0))
                         for name in cl_data.SOURCE_ORDER
                     }
-                    for task_name in TASK_ORDER
+                    for task_name in corpus.tasks
                 },
             }
         flattened_identity_keys = (
@@ -4452,7 +4500,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--order-free-joint", action="store_true", default=False,
         help=(
-            "JOINT only: deterministically permute all T1/T2/T3 slots into an "
+            "JOINT only: deterministically permute all task slots into an "
             "order-free joint stream (requires --mode cl_eval --cl-arm JOINT)"
         ),
     )
@@ -4556,8 +4604,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--task-order",
         default=None,
-        help="cl_eval: permutation of T1,T2,T3 (e.g. T3,T2,T1) for task-order stress tests",
+        help="cl_eval: permutation of T1..TN for task-order stress tests",
     )
+    p.add_argument("--n-tasks", type=int, default=None, help="cl_eval: 3..7 tasks (default 3)")
     p.add_argument("--max-steps", type=int, default=None)
     p.add_argument("--max-eval-bytes", type=int, default=120000)
     p.add_argument(
