@@ -85,3 +85,19 @@ def test_rope_bounds_kill_survivors():
     cos, sin = R.rope_tables(2, 2)
     out = R.apply_rope(x, cos, sin)
     assert out.shape == x.shape
+
+
+import os, sys
+
+def test_load_torch_fallback_sentinel(monkeypatch, tmp_path):
+    stub = tmp_path / "torch.py"
+    stub.write_text("SENTINEL = 7\n")
+    monkeypatch.setenv("TMT_TORCH_SITE", str(tmp_path))
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    try:
+        mod = R._load_torch()
+        assert mod is not None
+        assert getattr(mod, "SENTINEL", None) == 7
+    finally:
+        monkeypatch.delenv("TMT_TORCH_SITE", raising=False)
+        monkeypatch.delitem(sys.modules, "torch", raising=False)
