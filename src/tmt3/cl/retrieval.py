@@ -372,6 +372,7 @@ def build_retrieval_index(
     corpus,
     *,
     stage_index: int,
+    task_order=None,
     embedder: Any | None = None,
     retriever_dir: str | None = None,
     force_hashing: bool = False,
@@ -382,7 +383,7 @@ def build_retrieval_index(
 ) -> RetrievalIndex:
     """Index ``T1..T_stage`` train docs + synth_train cards (never eval bytes).
 
-    ``stage_index`` is ``0, 1, 2`` for after T1/T2/T3; ``-1`` indexes only the
+    ``stage_index`` is zero-based in the requested order; ``-1`` indexes only the
     synthetic fact cards (the pre-task T0 store).  Higher values include all
     prior task train splits (cumulative store) but never a held-out slice.
     """
@@ -392,12 +393,15 @@ def build_retrieval_index(
         )
     else:
         kind = "minilm" if type(embedder).__name__ == "MinilmEmbedder" else "hashing"
-    if stage_index < -1 or stage_index > 2:
-        raise ValueError(f"stage_index must be -1..2, got {stage_index!r}")
+    order = tuple(corpus.tasks if task_order is None else task_order)
+    if len(order) != len(corpus.tasks) or set(order) != set(corpus.tasks):
+        raise ValueError("task_order must be a permutation of corpus tasks")
+    if stage_index < -1 or stage_index >= len(order):
+        raise ValueError(f"stage_index must be -1..{len(order)-1}, got {stage_index!r}")
     cache = {} if embed_cache is None else embed_cache
     docs: list[tuple[str, str, str]] = []  # (doc_id, source, text)
     for task_pos in range(stage_index + 1):
-        task_name = ("T1", "T2", "T3")[task_pos]
+        task_name = order[task_pos]
         split = corpus.tasks[task_name]
         for doc_index, raw in enumerate(split.train_docs):
             docs.append(

@@ -100,7 +100,7 @@ def fingerprint(*, torch, model, stack, device, cfg, corpus, train, ngram,
         [(k, _tensor(v)) for k, v in model.named_buffers() if not k.startswith("moe.")],
         [(k, _tensor(v)) for k, v in stack.named_buffers()],
         _sha(train), _sha(ngram), probes,
-        [_sha(corpus.task_eval_bytes(t)) for t in ("T1", "T2", "T3")],
+        [_sha(corpus.task_eval_bytes(t)) for t in getattr(corpus, "tasks", ("T1", "T2", "T3"))],
         _sha(corpus.fw_retain_bytes), _sha(corpus.synth_eval_file_bytes),
         [(k, asdict(v)) for k, v in corpus.synth_eval_cards.items()],
         [asdict(q) for q in corpus.synth_eval_queries],
@@ -130,8 +130,8 @@ def publish(path, key, guard, snapshot):
         os.link(f.name, path)
 
 
-def _complete(point):
-    required = {"T1_eval", "T2_eval", "T3_eval", "fw_retain_eval",
+def _complete(point, tasks=("T1", "T2", "T3")):
+    required = {*(f"{t}_eval" for t in tasks), "fw_retain_eval",
                 "probes_eval", "probes_eval_shift", "synth_fact_eval"}
     groups = [point]
     if "proto_eval_timing_ms" in point:
@@ -180,9 +180,7 @@ def _recorded_ngram_bpb_by_set_domain(point):
     if not isinstance(point, Mapping):
         return recorded
     for set_name in (
-        "T1_eval",
-        "T2_eval",
-        "T3_eval",
+        *(key for key in point if key.startswith("T") and key.endswith("_eval")),
         "fw_retain_eval",
         "probes_eval",
         "probes_eval_shift",
@@ -235,7 +233,7 @@ def _expected_set_slices(
             blobs = load_probes(path, cfg.max_eval_bytes)
             if blobs:
                 set_blobs.append((set_name, blobs))
-        for task in ("T1", "T2", "T3"):
+        for task in getattr(corpus, "tasks", ("T1", "T2", "T3")):
             set_blobs.append((f"{task}_eval", {task: corpus.task_eval_bytes(task)}))
         set_blobs.append(("fw_retain_eval", {"fw_retain_eval": corpus.fw_retain_bytes}))
 
@@ -438,13 +436,14 @@ def _restore(
     ngram=None,
     code_hash_value=None,
     expected_set_slices=None,
+    tasks=("T1", "T2", "T3"),
 ):
     point = snapshot["point"]
     keys = {(layer, bytes.fromhex(digest)): torch.from_numpy(
         np.frombuffer(bytes.fromhex(data), dtype=np.float32).copy())
         for layer, digest, data in snapshot["keys"]}
     stats = snapshot["stats"]
-    if not _complete(point) or any(v.shape != (stack.d_model,) for v in keys.values()):
+    if not _complete(point, tasks) or any(v.shape != (stack.d_model,) for v in keys.values()):
         raise ValueError("invalid T0 snapshot")
     ngram_cache = snapshot.get("ngram_cache")
     if (
@@ -533,6 +532,7 @@ def evaluate(compute, *, root, anchor_hash, slice_mode, prefix_len, **inputs):
                 ngram=inputs.get("ngram"),
                 code_hash_value=key.code_hash,
                 expected_set_slices=expected_set_slices,
+                tasks=getattr(inputs["corpus"], "tasks", ("T1", "T2", "T3")),
             )
     except (OSError, ValueError, TypeError, KeyError, OverflowError, AttributeError, RuntimeError):
         ce_ruler._clear_ngram_cache()
@@ -541,7 +541,7 @@ def evaluate(compute, *, root, anchor_hash, slice_mode, prefix_len, **inputs):
     ce_ruler._clear_ngram_cache()
     point = compute()
     try:
-        if _complete(point) and guard == fingerprint(**inputs):
+        if _complete(point, getattr(inputs["corpus"], "tasks", ("T1", "T2", "T3"))) and guard == fingerprint(**inputs):
             publish(
                 path,
                 key,

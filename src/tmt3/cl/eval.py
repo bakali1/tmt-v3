@@ -1353,6 +1353,7 @@ def compute_derived_metrics(
     eval_points: Mapping[str, Any],
     *,
     task_order: tuple[str, ...] | None = None,
+    n_tasks: int | None = None,
 ) -> dict[str, Any]:
     """ACQUIRE / RETAIN / NO_REGRESSION / BWT from per-stage eval points.
 
@@ -1367,7 +1368,14 @@ def compute_derived_metrics(
     Synthetic-fact ACQUIRE/RETAIN/BWT are reported on the same stage grid
     (overall, by card domain T1/T2/T3, and by query kind).
     """
-    order = tuple(task_order) if task_order is not None else ("T1", "T2", "T3")
+    from tmt3.cl.data import task_names
+
+    if n_tasks is None:
+        n_tasks = len(task_order) if task_order is not None else 3
+    names = task_names(n_tasks)
+    order = tuple(task_order) if task_order is not None else names
+    if len(order) != len(names) or set(order) != set(names):
+        raise ValueError("task_order must be a permutation of the configured tasks")
     final_task = order[-1]
     final_stage = f"after_{final_task}"
     stage_labels = ("T0",) + tuple(f"after_{t}" for t in order)
@@ -1408,7 +1416,7 @@ def compute_derived_metrics(
         synth_ret[task] = None if after is None or after_final is None else after_final - after
     ret_vals = [v for v in synth_ret.values() if v is not None]
     synth_by_domain: dict[str, Any] = {}
-    for domain in ("T1", "T2", "T3"):
+    for domain in names:
         def domain_getter(points, stage, task, _d=domain):
             return _get_synth_bpb(points, stage, domain=_d)
         entry = _task_derived(eval_points, domain_getter, task_order=order)
