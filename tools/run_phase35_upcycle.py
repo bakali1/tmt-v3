@@ -67,6 +67,9 @@ from tmt3.cl import data as cl_data  # noqa: E402
 from tmt3.cl import multitask_data  # noqa: E402
 from tmt3.cl import eval as cl_eval  # noqa: E402
 from tmt3.cl.phase5_prep import Phase5Prereg  # noqa: E402
+from tmt3.cl.prefix_routing import (  # noqa: E402
+    SUPPORTED_ROUTE_PREFIX_LENS, resolve_route_prefix_len, slice_prefix_bytes, slice_prefix_ids,
+)
 from tmt3.cl.eval_dedup import StageCECacheAdapter, StageEvalCache  # noqa: E402
 from tmt3.cl import rare_byte_loss  # noqa: E402
 from tmt3.cl import train as cl_train  # noqa: E402
@@ -1451,6 +1454,10 @@ def _prereg_dict(args, *, mode: str, data_identity: dict[str, Any] | None = None
         "base_checkpoint_sha256": base_sha,
         "data_identity": data_identity or {},
     }
+    if getattr(args, "route_prefix_len", None) is not None:
+        payload["route_prefix_len"] = resolve_route_prefix_len(
+            args.route_prefix_len, substrate["seq_len"],
+        )
     if getattr(args, "lower_trunk_fp16", False):
         payload["lower_trunk_fp16"] = True
     rare_cfg = rare_byte_loss.RareByteConfig(
@@ -1602,6 +1609,7 @@ def _record_proto_eval_routing(
     layer: int,
     seq_len: int,
     max_windows: int = 16,
+    route_prefix_len: int | None = None,
 ) -> dict[str, Any]:
     """Read-only per-eval-set slot routing histograms (never updates proto bank)."""
     torch = pretrain.torch
@@ -1640,6 +1648,7 @@ def _record_proto_eval_routing(
                 else:
                     chunk = raw[None, :]
                 ids = torch.from_numpy(chunk.astype(np.int64, copy=False)).to(device)
+                ids = slice_prefix_ids(ids, route_prefix_len)
                 keys = stack.extract_keys(model, ids, layer=int(layer))
                 idx = stack.proto_assign(keys, update=False).reshape(-1).tolist()
                 counts = [0] * int(stack.n_experts)
@@ -1760,7 +1769,10 @@ def _unpinned_routing_fields(
     }
 
 
-def _unpinned_route_prefix(stack, model, prefix: bytes, *, device, layer=None) -> int:
+def _unpinned_route_prefix(
+    stack, model, prefix: bytes, *, device, layer=None, prefix_len: int | None = None,
+) -> int:
+    prefix = slice_prefix_bytes(prefix, prefix_len)
     torch = pretrain.torch
     raw = np.frombuffer(bytes(prefix), dtype=np.uint8)
     if raw.size == 0:
@@ -1881,6 +1893,8 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
     )
     if ruler_version == ce_ruler.PHASE5_RULER_VERSION and slice_mode != ce_ruler.SLICE_MODE_DISJOINT:
         raise ValueError("CE ruler v3 requires disjoint slices")
+    # Legacy synth queries route on the entire prompt even when seq_len is short.
+    synth_prefix_len = kwargs.get("route_prefix_len")
     prefix_len_raw = _take(
         ("prefix_len", "route_prefix_len", "query_prefix_bytes",
          "max_prefix_bytes", "seq_len"),
@@ -1982,7 +1996,7 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
                     domain = str(getattr(card_map[fid], "domain", "") or "")
                 context = prompt_bytes + b" "
                 slot = _unpinned_route_prefix(
-                    stack, model, context, device=device, layer=layer
+                    stack, model, context, device=device, layer=layer, prefix_len=synth_prefix_len
                 )
                 stack.router._proto_idx = torch.tensor(
                     [[int(slot)]], dtype=torch.long, device=device
@@ -2132,9 +2146,7 @@ def _evaluate_unpinned_per_query(*args, **kwargs) -> dict[str, Any]:
                     expected_slot, expected_slots, domain, set_name
                 )
                 for slice_data in slice_list:
-                    route_prefix = slice_data[
-                        : min(prefix_len, len(slice_data))
-                    ]
+                    route_prefix = slice_prefix_bytes(slice_data, prefix_len)
                     slot = _unpinned_route_prefix(
                         stack, model, route_prefix, device=device, layer=layer
                     )
@@ -2266,6 +2278,7 @@ def _majority_slot_for_blob(
     layer: int | None = None,
     seq_len: int | None = None,
     max_windows: int = 8,
+    route_prefix_len: int | None = None,
 ) -> int | None:
     """Read-only whole-blob proto majority slot (restores index/training)."""
     if not data or not getattr(stack.router, "is_proto", False):
@@ -2285,6 +2298,7 @@ def _majority_slot_for_blob(
     else:
         chunk = raw[None, :]
     ids = torch.from_numpy(chunk.astype(np.int64, copy=False)).to(device)
+    ids = slice_prefix_ids(ids, route_prefix_len)
     prev_idx = getattr(stack.router, "_proto_idx", None)
     prev_pinned = bool(getattr(stack.router, "_proto_idx_pinned", False))
     was_training = bool(getattr(model, "training", False))
@@ -2322,6 +2336,7 @@ def _record_unpinned_eval_point(
     expected_fw_slot: int | None,
     layer: int,
     seq_len: int,
+    route_prefix_len: int | None = None,
     n_experts: int,
     n_slices: int = cl_eval.DEFAULT_N_SLICES,
     ruler_version: int = 2,
@@ -2342,7 +2357,8 @@ def _record_unpinned_eval_point(
                 set_name=set_name,
                 device=device,
                 layer=layer,
-                prefix_len=seq_len,
+                prefix_len=resolve_route_prefix_len(route_prefix_len, seq_len),
+                route_prefix_len=route_prefix_len,
                 n_experts=n_experts,
                 max_eval_bytes=max_eval_bytes,
                 n_slices=n_slices,
@@ -2374,6 +2390,7 @@ def _record_unpinned_eval_point(
             device=device,
             layer=layer,
             seq_len=seq_len,
+            route_prefix_len=route_prefix_len,
         )
     out["fw_retain_eval"] = _call(
         "fw_retain_eval",
@@ -2991,7 +3008,10 @@ def run_upcycle_or_cpt(args) -> dict[str, Any]:
                     continue
                 chunk = arr[: n_w * seq_len].reshape(n_w, seq_len)
                 ids = torch.from_numpy(chunk.astype(np.int64)).to(device)
-                keys = stack.extract_keys(model, ids, layer=int(args.split_layer))
+                keys = stack.extract_keys(
+                    model, ids, layer=int(args.split_layer),
+                    prefix_len=getattr(args, "route_prefix_len", None),
+                )
                 keys = torch.nn.functional.normalize(keys, dim=-1)
                 sims = (keys @ w_norm.T).cpu().numpy()
                 max_s = sims.max(axis=1)
@@ -3450,6 +3470,9 @@ def run_cl_eval(args) -> dict[str, Any]:
     model.train()
 
     # Optional leak-free centered L6 mean mu_6 computed strictly from train-only corpus
+    seq_len = int(substrate["seq_len"])
+    route_prefix_len = getattr(args, "route_prefix_len", None)
+    resolved_prefix_len = resolve_route_prefix_len(route_prefix_len, seq_len)
     centered_l6_meta: dict[str, Any] = {"enabled": False}
     if centered_l6:
         if proto_mean_source == "cl_train":
@@ -3458,7 +3481,8 @@ def run_cl_eval(args) -> dict[str, Any]:
                 Path(args.cl_data_dir),
                 layer=split_layer,
                 windows_per_source=int(args.centroid_windows_per_file),
-                seq_len=int(substrate["seq_len"]),
+                seq_len=seq_len,
+                prefix_len=route_prefix_len,
                 seed=int(args.centroid_seed),
                 batch_size=max(1, int(args.batch_size)),
                 device=device,
@@ -3492,7 +3516,8 @@ def run_cl_eval(args) -> dict[str, Any]:
                 Path(args.data_dir),
                 layer=split_layer,
                 n_windows_per_file=int(args.centroid_windows_per_file),
-                seq_len=int(substrate["seq_len"]),
+                seq_len=seq_len,
+                prefix_len=route_prefix_len,
                 seed=int(args.centroid_seed),
                 batch_size=max(1, int(args.batch_size)),
             )
@@ -3615,6 +3640,7 @@ def run_cl_eval(args) -> dict[str, Any]:
         precision=args.precision,
         compile=bool(args.compile),
         eval_compile=eval_compile,
+        route_prefix_len=route_prefix_len,
         batch_size=int(args.batch_size),
         grad_accum=int(args.grad_accum),
         steps_per_task=int(args.steps_per_task),
@@ -3651,7 +3677,7 @@ def run_cl_eval(args) -> dict[str, Any]:
                 continue
             chunk = arr[: n * seq].reshape(n, seq)
             ids = torch.from_numpy(chunk.astype(np.int64)).to(device)
-            keys = stack.extract_keys(model, ids, layer=split_layer)
+            keys = stack.extract_keys(model, ids, layer=split_layer, prefix_len=route_prefix_len)
             keys = torch.nn.functional.normalize(keys, dim=-1)
             max_sims = (keys @ c_bank.T).max(dim=-1).values.cpu().numpy()
             sim_diagnostics[label] = {
@@ -3678,7 +3704,6 @@ def run_cl_eval(args) -> dict[str, Any]:
         torch.cuda.reset_peak_memory_stats()
 
     is_proto = bool(getattr(stack.router, "is_proto", False))
-    seq_len = int(substrate["seq_len"])
     expected_task_slots: dict[str, int | None] = {
         task: None for task in corpus.tasks
     }
@@ -3704,8 +3729,13 @@ def run_cl_eval(args) -> dict[str, Any]:
     t_eval = time.perf_counter()
     from tmt3.cl import t0_cache
 
+    def new_stage_cache():
+        if route_prefix_len is None:
+            return StageEvalCache()
+        return StageEvalCache(route_prefix_len=route_prefix_len)
+
     def evaluate_t0():
-        stage_eval_cache = StageEvalCache()
+        stage_eval_cache = new_stage_cache()
         point = phase4b.evaluate_stage_moe(
             p4b_cfg, corpus, model, stack, device,
             all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
@@ -3714,7 +3744,8 @@ def run_cl_eval(args) -> dict[str, Any]:
         )
         if is_proto:
             point["eval_routing"] = _record_proto_eval_routing(
-                stack, model, corpus, p4b_cfg, device, layer=split_layer, seq_len=seq_len
+                stack, model, corpus, p4b_cfg, device, layer=split_layer, seq_len=seq_len,
+                route_prefix_len=route_prefix_len,
             )
             point["unpinned_per_query"] = _record_unpinned_eval_point(
                 unpinned_adapter,
@@ -3728,6 +3759,7 @@ def run_cl_eval(args) -> dict[str, Any]:
                 expected_fw_slot=None,
                 layer=split_layer,
                 seq_len=seq_len,
+                route_prefix_len=route_prefix_len,
                 n_experts=n_experts,
                 n_slices=ce_slices,
                 all_train_bytes=all_train_bytes,
@@ -3738,7 +3770,7 @@ def run_cl_eval(args) -> dict[str, Any]:
 
     eval_points["T0"] = t0_cache.evaluate(
         evaluate_t0, root=REPO_ROOT, anchor_hash=core_hash,
-        slice_mode=ce_ruler.DEFAULT_SLICE_MODE, prefix_len=seq_len,
+        slice_mode=ce_ruler.DEFAULT_SLICE_MODE, prefix_len=resolved_prefix_len,
         torch=torch, model=model, stack=stack, device=device, cfg=p4b_cfg,
         corpus=corpus, train=all_train_bytes, ngram=ngram_sample,
         load_probes=phase4a._load_probe_blobs, ruler_version=ruler_version,
@@ -3899,7 +3931,7 @@ def run_cl_eval(args) -> dict[str, Any]:
                     split = (
                         stack.frozen_split(
                             model, ids, split_layer, lower_trunk=lower_trunk,
-                            lower_trunk_fp16=lower_trunk_fp16,
+                            lower_trunk_fp16=lower_trunk_fp16, prefix_len=route_prefix_len,
                         )
                         if upper_loss is not None else None
                     )
@@ -3907,7 +3939,8 @@ def run_cl_eval(args) -> dict[str, Any]:
                         if args.compile and forward_model is model:
                             forward_model = torch.compile(model, mode="default")
                         keys = stack.extract_keys(
-                            model, ids, layer=split_layer, raw_inputs=inputs[lo:hi]
+                            model, ids, layer=split_layer, raw_inputs=inputs[lo:hi],
+                            prefix_len=route_prefix_len,
                         )
                     else:
                         keys, hidden = split
@@ -4178,7 +4211,7 @@ def run_cl_eval(args) -> dict[str, Any]:
             stage_report["locked_slot_skipped_totals"] = stage_locked_skipped["totals"]
         stages_done[stage_name] = stage_report
         t_eval = time.perf_counter()
-        stage_eval_cache = StageEvalCache()
+        stage_eval_cache = new_stage_cache()
         eval_points[stage_label] = phase4b.evaluate_stage_moe(
             p4b_cfg, corpus, model, stack, device,
             all_train_bytes=all_train_bytes, ngram_sample=ngram_sample,
@@ -4187,7 +4220,8 @@ def run_cl_eval(args) -> dict[str, Any]:
         )
         if is_proto:
             eval_points[stage_label]["eval_routing"] = _record_proto_eval_routing(
-                stack, model, corpus, p4b_cfg, device, layer=split_layer, seq_len=seq_len
+                stack, model, corpus, p4b_cfg, device, layer=split_layer, seq_len=seq_len,
+                route_prefix_len=route_prefix_len,
             )
             eval_points[stage_label]["unpinned_per_query"] = _record_unpinned_eval_point(
                 unpinned_adapter,
@@ -4203,6 +4237,7 @@ def run_cl_eval(args) -> dict[str, Any]:
                 ),
                 layer=split_layer,
                 seq_len=seq_len,
+                route_prefix_len=route_prefix_len,
                 n_experts=n_experts,
                 n_slices=ce_slices,
                 all_train_bytes=all_train_bytes,
@@ -4614,6 +4649,10 @@ def build_parser() -> argparse.ArgumentParser:
         default="phase35",
         choices=("phase35", "cl_train"),
         help="leak-free source for centered L6 proto_mean (default: phase35)",
+    )
+    p.add_argument(
+        "--route-prefix-len", type=int, choices=SUPPORTED_ROUTE_PREFIX_LENS, default=None,
+        help="Mean-pool prototype keys over the first N bytes of each window.",
     )
     p.add_argument(
         "--freeze-locked-slots",
