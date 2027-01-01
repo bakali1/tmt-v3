@@ -35,6 +35,7 @@ for _entry in (REPO_ROOT / "src", TOOLS_DIR):
         sys.path.insert(0, str(_entry))
 
 from tmt3.cl import data as cl_data  # noqa: E402
+from tmt3.cl.prefix_routing import slice_prefix_ids  # noqa: E402
 from tmt3.cl import train as cl_train  # noqa: E402
 from tmt3.moe import router as moe_router  # noqa: E402
 from tmt3.train import pretrain  # noqa: E402
@@ -160,6 +161,7 @@ def extract_phase35_hidden_states(
     seed: int = 0,
     batch_size: int = 8,
     files: Sequence[str] = PHASE35_FILES,
+    prefix_len: int | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, dict[str, Any]]]:
     """Extract frozen-base pooled hidden states from the 5 Phase 3.5 corpus files."""
     data_dir = Path(phase35_data_dir)
@@ -177,7 +179,7 @@ def extract_phase35_hidden_states(
         }
         windows = sample_windows(raw, n_windows_per_file, seq_len, int(seed) + 1009 * idx)
         feats[Path(fname).stem] = extract_pooled_layer(
-            model, windows, layer, batch_size=batch_size,
+            model, slice_prefix_ids(windows, prefix_len), layer, batch_size=batch_size,
             progress_label=f"p35:{Path(fname).stem}",
         )
     return feats, file_identity
@@ -359,6 +361,7 @@ def compute_phase35_l6_mean(
     seed: int = 0,
     batch_size: int = 8,
     files: Sequence[str] = PHASE35_FILES,
+    prefix_len: int | None = None,
 ) -> dict[str, Any]:
     """Compute leak-free global L_split mean ``mu`` from the 5 Phase 3.5 corpus files.
 
@@ -374,6 +377,7 @@ def compute_phase35_l6_mean(
         seq_len=seq_len,
         seed=seed,
         batch_size=batch_size,
+        prefix_len=prefix_len,
         files=files,
     )
     all_rows = np.concatenate(
@@ -411,6 +415,7 @@ def compute_cl_train_l6_mean(
     batch_size: int = 8,
     device: Any = None,
     precision: str = "fp32",
+    prefix_len: int | None = None,
 ) -> dict[str, Any]:
     """Compute leak-free global L_split mean mu from the 4 balanced Phase 4a train streams.
 
@@ -440,7 +445,7 @@ def compute_cl_train_l6_mean(
         )
         feats[source] = extract_pooled_layer(
             model,
-            windows,
+            slice_prefix_ids(windows, prefix_len),
             layer,
             batch_size=batch_size,
             progress_label=f"cl_train:{source}",
