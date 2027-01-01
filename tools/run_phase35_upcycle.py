@@ -3226,7 +3226,25 @@ def run_cl_eval(args) -> dict[str, Any]:
         for name, path in probe_paths:
             if not path.exists():
                 continue
-            blobs = phase4a._load_probe_blobs(path, required)
+            probe_limit = None if args.max_eval_bytes is None else max(required, int(args.max_eval_bytes))
+            if probe_limit is None:
+                if path.is_file():
+                    blobs = {path.name: path.read_bytes()}
+                else:
+                    files = sorted(
+                        (
+                            child
+                            for child in path.rglob("*")
+                            if child.is_file() and child.name != phase4a.PROBE_MANIFEST_NAME
+                        ),
+                        key=lambda child: child.relative_to(path).as_posix(),
+                    )
+                    blobs = {
+                        child.relative_to(path).as_posix(): child.read_bytes()
+                        for child in files
+                    }
+            else:
+                blobs = phase4a._load_probe_blobs(path, probe_limit)
             for domain, blob in blobs.items():
                 evals[f"{name}/{domain}"] = blob
         training = {task: corpus.task_train_bytes(task) for task in getattr(corpus, "tasks", cl_data.task_names(getattr(args, "n_tasks", 3) or 3))}
