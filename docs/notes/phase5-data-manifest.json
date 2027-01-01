@@ -1,0 +1,152 @@
+{
+  "files": {
+    "fw_replay.txt": {
+      "bytes": 3498824,
+      "sha256": "828671bae00b0124831c547e35e26815ab0bbfbb7a77844842a51c75b6904075"
+    },
+    "fw_retain_eval.txt": {
+      "bytes": 1796003,
+      "sha256": "b76bf9e57535acea1e25e56eb22f70447e077910027db2423ef61cbca680c77e"
+    },
+    "phase4a_manifest.json": {
+      "bytes": 23471,
+      "sha256": "a3d3d14b9ccf820ce0f4f8f373666028ecc0ebe7d63e0be036815f051c1a8211"
+    },
+    "synth_fact_eval.txt": {
+      "bytes": 36485,
+      "sha256": "42bf8b2abb59c8e4233d7fa425fa5c776f028796d1d88dc5dd3f80a93ffaab51"
+    },
+    "synth_train.txt": {
+      "bytes": 223820,
+      "sha256": "61549de1e6d92d43982f949c0f09123e790562d15e0df0f0e055b5d39f00cf1c"
+    },
+    "t1.txt": {
+      "bytes": 2599980,
+      "sha256": "d3e81ee4239b0f8fe27f84d7c882cbdfc9c8bfae42a98f714b61893ac71441c4"
+    },
+    "t2.txt": {
+      "bytes": 2147622,
+      "sha256": "3e4fcc44850bc8126bb68ee19cd4345a982b30faf1b4d396a8dc74af9bb35d2c"
+    },
+    "t3.txt": {
+      "bytes": 2499903,
+      "sha256": "f4b96228f94d5c1a56ebe951c6942dc97c60f3f4291cb4278795012a5ec41b3f"
+    },
+    "t4.txt": {
+      "bytes": 4246241,
+      "sha256": "e9422ce62506fefa149650cf70459f7ec17c8602b8dacc18e8f2bf9bd7e74c32"
+    },
+    "t5.txt": {
+      "bytes": 5275063,
+      "sha256": "6b6ecb7b7e00dfb08ae4c4571b7d07962e00352eee677be546db37463eb8b0a4"
+    }
+  },
+  "guard_82": {
+    "boundary": 128,
+    "eval": [
+      "T1",
+      "T2",
+      "T3",
+      "T4",
+      "T5",
+      "FW_RET"
+    ],
+    "failed_pairs": [
+      [
+        "T1",
+        "T1"
+      ]
+    ],
+    "interior": 512,
+    "pairs": 42,
+    "training": [
+      "T1",
+      "T2",
+      "T3",
+      "T4",
+      "T5",
+      "FW_replay",
+      "synth_train"
+    ],
+    "v2_128000_failed_windows": []
+  },
+  "sources": {
+    "T4": {
+      "archive_sha256": "0c4db8f00ab490bfb5a4b0d0e763319d017226b5521f97e851412342ff04d459",
+      "license": "PSF-2.0",
+      "path": "Lib/**/*.py excluding tests",
+      "repo": "python/cpython",
+      "tag": "v3.12.7"
+    },
+    "T5": {
+      "archive_sha256": "38d1c932835087749f278e2b835dd00b8706a4fe526f16ddc4b05a11ab839917",
+      "license": "Unicode-3.0",
+      "path": "common/main/*.xml localeDisplayNames",
+      "repo": "unicode-org/cldr",
+      "tag": "release-46"
+    }
+  },
+  "spec_gap": "#89 did not pin T4 or T5 sources. These are implementation choices.",
+  "tasks": {
+    "T1": {
+      "doc_count": 16527,
+      "eval_bytes": 240937,
+      "eval_doc_count": 1653,
+      "eval_sha256": "9367c4f6bd945cc7db28aef2715052b8c0bce083a74ab129e52d9cd8c873403e",
+      "name": "T1",
+      "raw_bytes": 2599980,
+      "raw_sha256": "d3e81ee4239b0f8fe27f84d7c882cbdfc9c8bfae42a98f714b61893ac71441c4",
+      "train_bytes": 2358953,
+      "train_doc_count": 14874,
+      "train_sha256": "a48846175a55b287e485ccf6a2f07cac301e7f20e39d523a52eccbe16c3e048a"
+    },
+    "T2": {
+      "doc_count": 3329,
+      "eval_bytes": 234051,
+      "eval_doc_count": 333,
+      "eval_sha256": "0266eb60c3d8cc6c8a53a2e7e8384b902bb9a6be947b63f7bcc78b10da833185",
+      "name": "T2",
+      "raw_bytes": 2147622,
+      "raw_sha256": "3e4fcc44850bc8126bb68ee19cd4345a982b30faf1b4d396a8dc74af9bb35d2c",
+      "train_bytes": 1913569,
+      "train_doc_count": 2996,
+      "train_sha256": "3aab8f91f7a417eb4464f4bd9252dfcd6daacf58ef1bd4cf91a48d891971e0b5"
+    },
+    "T3": {
+      "doc_count": 6721,
+      "eval_bytes": 174985,
+      "eval_doc_count": 673,
+      "eval_sha256": "1d5d816b75f517d777f417a5c7e9f3027e27cbc5a90bddc2fe44d0631ae569aa",
+      "name": "T3",
+      "raw_bytes": 2499903,
+      "raw_sha256": "f4b96228f94d5c1a56ebe951c6942dc97c60f3f4291cb4278795012a5ec41b3f",
+      "train_bytes": 2324604,
+      "train_doc_count": 6048,
+      "train_sha256": "3ca9c918421a586b3b84f41b3b188be00782d0405ac26945cdbc67a1c9e667ae"
+    },
+    "T4": {
+      "doc_count": 200,
+      "eval_bytes": 457886,
+      "eval_doc_count": 20,
+      "eval_sha256": "e2f252dbf6108885551f14174e0f002d811d339baae574951ff067a04718cb01",
+      "name": "T4",
+      "raw_bytes": 4246241,
+      "raw_sha256": "e9422ce62506fefa149650cf70459f7ec17c8602b8dacc18e8f2bf9bd7e74c32",
+      "train_bytes": 3788353,
+      "train_doc_count": 180,
+      "train_sha256": "0b0befd8daf7e1ce5f839bf2214cb7c97670751b00d5cf21e803655f4cb7a5f6"
+    },
+    "T5": {
+      "doc_count": 170,
+      "eval_bytes": 491419,
+      "eval_doc_count": 17,
+      "eval_sha256": "d7b73c084a7834d29e3a45aaf55b55987f81314aa2595504bcb0ad2e4f0e78b2",
+      "name": "T5",
+      "raw_bytes": 5275063,
+      "raw_sha256": "6b6ecb7b7e00dfb08ae4c4571b7d07962e00352eee677be546db37463eb8b0a4",
+      "train_bytes": 4783642,
+      "train_doc_count": 153,
+      "train_sha256": "b0de9b0b0e3dcaa6a79404d950341113a28bfb8fea4f281db06d3ad0333e8a34"
+    }
+  }
+}

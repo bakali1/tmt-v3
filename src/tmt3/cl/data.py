@@ -53,6 +53,12 @@ SYNTH_TRAIN_MIX = 0.10
 DEFAULT_REPLAY = {"A2": 0.25, "A3": 0.25}
 
 
+def task_names(n_tasks: int = 3) -> tuple[str, ...]:
+    if type(n_tasks) is not int or not 3 <= n_tasks <= 7:
+        raise ValueError("n_tasks must be an integer in 3..7")
+    return tuple(f"T{i}" for i in range(1, n_tasks + 1))
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -240,18 +246,11 @@ class Phase4aCorpus:
 
     def byte_counts(self) -> dict[str, int]:
         return {
-            "t1_file": len(self.tasks["T1"].train_bytes)
-            + len(self.tasks["T1"].eval_bytes),
-            "t2_file": len(self.tasks["T2"].train_bytes)
-            + len(self.tasks["T2"].eval_bytes),
-            "t3_file": len(self.tasks["T3"].train_bytes)
-            + len(self.tasks["T3"].eval_bytes),
-            "t1_train": len(self.tasks["T1"].train_bytes),
-            "t1_eval": len(self.tasks["T1"].eval_bytes),
-            "t2_train": len(self.tasks["T2"].train_bytes),
-            "t2_eval": len(self.tasks["T2"].eval_bytes),
-            "t3_train": len(self.tasks["T3"].train_bytes),
-            "t3_eval": len(self.tasks["T3"].eval_bytes),
+            **{f"{k.lower()}_file": len(t.train_bytes) + len(t.eval_bytes)
+               for k, t in self.tasks.items()},
+            **{f"{k.lower()}_{part}": len(blob)
+               for k, t in self.tasks.items()
+               for part, blob in (("train", t.train_bytes), ("eval", t.eval_bytes))},
             "fw_replay": len(self.fw_replay_bytes),
             "fw_retain_eval": len(self.fw_retain_bytes),
             "synth_train_file": len(self.synth_train_file_bytes),
@@ -270,7 +269,7 @@ class Phase4aCorpus:
                 }
                 for name, info in sorted(self.file_info.items())
             },
-            "tasks": {name: self.tasks[name].summary() for name in TASK_NAMES},
+            "tasks": {name: self.tasks[name].summary() for name in self.tasks},
             "fw_replay": {
                 "docs": len(self.fw_replay_docs),
                 "bytes": len(self.fw_replay_bytes),
@@ -297,7 +296,7 @@ class Phase4aCorpus:
                 ),
                 "positions_disjoint": True,
                 "held_out_docs_byte_identical_to_train_docs": {
-                    name: self._duplicate_eval_doc_count(name) for name in TASK_NAMES
+                    name: self._duplicate_eval_doc_count(name) for name in self.tasks
                 },
                 "note": (
                     "source corpora repeat boilerplate paragraphs across the "
@@ -327,17 +326,17 @@ class Phase4aCorpus:
         pool and synth_train stream - never any domain eval, fw_retain_eval,
         probe or synth_fact_eval byte.
         """
-        parts = [self.tasks[name].train_bytes for name in TASK_NAMES]
+        parts = [self.tasks[name].train_bytes for name in self.tasks]
         parts.extend([self.fw_replay_bytes, self.synth_train_stream])
         return b"\n\n".join(part for part in parts if part)
 
     def all_docs_brief(self) -> dict[str, Any]:
         return {
             "task_train_docs": {
-                name: len(self.tasks[name].train_docs) for name in TASK_NAMES
+                name: len(self.tasks[name].train_docs) for name in self.tasks
             },
             "task_eval_docs": {
-                name: len(self.tasks[name].eval_docs) for name in TASK_NAMES
+                name: len(self.tasks[name].eval_docs) for name in self.tasks
             },
             "fw_replay_docs": len(self.fw_replay_docs),
             "fw_retain_eval_docs": len(self.fw_retain_docs),
@@ -351,11 +350,13 @@ def _read_required(data_dir: Path, name: str) -> bytes:
     return path.read_bytes()
 
 
-def load_corpus(data_dir: str | Path, *, verify_disjoint: bool = True) -> Phase4aCorpus:
+def load_corpus(data_dir: str | Path, *, n_tasks: int = 3, verify_disjoint: bool = True) -> Phase4aCorpus:
     """Load ``data/phase4a`` (or a compatible directory) and split documents."""
     data_dir = Path(data_dir)
+    names = task_names(n_tasks)
+    files = REQUIRED_FILES + tuple(f"{t.lower()}.txt" for t in names[3:])
     raws: dict[str, bytes] = {
-        name: _read_required(data_dir, name) for name in REQUIRED_FILES
+        name: _read_required(data_dir, name) for name in files
     }
     file_info: dict[str, dict[str, Any]] = {
         name: {"sha256": sha256_bytes(raw), "bytes": len(raw)}
@@ -372,8 +373,8 @@ def load_corpus(data_dir: str | Path, *, verify_disjoint: bool = True) -> Phase4
         }
 
     tasks: dict[str, DomainSplit] = {}
-    for task_name in TASK_NAMES:
-        fname = TASK_FILES[task_name]
+    for task_name in names:
+        fname = f"{task_name.lower()}.txt"
         raw = raws[fname]
         train_docs, eval_docs = split_documents(raw)
         tasks[task_name] = DomainSplit(
@@ -451,11 +452,11 @@ def assert_split_disjoint(corpus: Phase4aCorpus) -> None:
     the training bytes.  Those checks are hard failures here (the CE ruler
     repeats the slice guard at eval time).
     """
-    all_train_docs = [doc for name in TASK_NAMES for doc in corpus.tasks[name].train_docs]
+    all_train_docs = [doc for name in corpus.tasks for doc in corpus.tasks[name].train_docs]
     all_train_docs.extend(corpus.fw_replay_docs)
     train_set = set(all_train_docs)
     train_blob = corpus.all_training_bytes()
-    for name in TASK_NAMES:
+    for name in corpus.tasks:
         eval_blob = corpus.tasks[name].eval_bytes
         if eval_blob and eval_blob in train_blob:
             raise ValueError(
@@ -492,13 +493,14 @@ SOURCE_ORDER = ("task", "synth", "fw_replay", "prior")
 def effective_mix(
     *,
     stage_index: int,
+    n_tasks: int = 3,
     replay_ratio: float,
     prior_replay_ratio: float,
     synth_ratio: float = SYNTH_TRAIN_MIX,
 ) -> dict[str, float]:
     """Resolved source probabilities for one task stage (sum exactly 1)."""
-    if stage_index < 0 or stage_index > 2:
-        raise ValueError(f"stage_index must be 0..2, got {stage_index!r}")
+    if not 0 <= stage_index < len(task_names(n_tasks)):
+        raise ValueError(f"stage_index must be 0..{n_tasks - 1}, got {stage_index!r}")
     synth = float(synth_ratio)
     replay = float(replay_ratio)
     prior = float(prior_replay_ratio) if stage_index > 0 else 0.0
@@ -558,16 +560,18 @@ class StageStream:
         self.seed = int(seed)
         self.window_len = self.seq_len + 1
         self.total_slots = self.steps * self.batch_size * self.grad_accum
+        names = tuple(corpus.tasks)
         if task_order is None:
-            resolved_order = TASK_NAMES
+            resolved_order = names
         else:
             resolved_order = tuple(str(t).strip().upper() for t in task_order)
-            if len(resolved_order) != len(TASK_NAMES) or set(resolved_order) != set(TASK_NAMES):
+            if len(resolved_order) != len(names) or set(resolved_order) != set(names):
                 raise ValueError(
-                    f"task_order must be a permutation of {TASK_NAMES!r}, got {task_order!r}"
+                    f"task_order must be a permutation of {names!r}, got {task_order!r}"
                 )
         self.task_order = resolved_order
         self.mix = effective_mix(
+            n_tasks=len(names),
             stage_index=self.stage_index,
             replay_ratio=replay_ratio,
             prior_replay_ratio=prior_replay_ratio,
@@ -682,19 +686,19 @@ class StageStream:
 
 
 class OrderFreeJointStream:
-    """Order-free joint ``T1``/``T2``/``T3`` training stream.
+    """Order-free joint training stream.
 
-    Builds the three standard sequential :class:`StageStream` plans (one per
+    Builds the standard sequential :class:`StageStream` plans (one per
     task, each ``steps_per_task`` optimizer steps with the same batch / grad
     accumulation / sequence geometry, replay ``0.25``, prior replay ``0.0`` and
     synthetic mix) and then deterministically permutes the union of all
-    ``3 * steps_per_task * batch_size * grad_accum`` slots with
+    ``n_tasks * steps_per_task * batch_size * grad_accum`` slots with
     ``np.random.default_rng(seed + 100003).permutation(total_slots)``.
 
     Every stage's per-slot source and byte offset are still produced by that
     stage's own :class:`StageStream`, so the total source counts, task mix,
     scored/trained byte windows, token budget and step budget are bit-exact
-    identical to the sequential three-stage stream -- only the order of slots
+    identical to the sequential stream -- only the order of slots
     across stages is interleaved.
     """
 
@@ -723,10 +727,11 @@ class OrderFreeJointStream:
         self.synth_ratio = float(synth_ratio)
         self.window_len = self.seq_len + 1
         self.slots_per_step = self.batch_size * self.grad_accum
-        self.steps = self.steps_per_task * len(TASK_NAMES)
+        self.task_names = tuple(corpus.tasks)
+        self.steps = self.steps_per_task * len(self.task_names)
         self.total_steps = self.steps
         self.stage_slots = self.steps_per_task * self.slots_per_step
-        self.total_slots = self.stage_slots * len(TASK_NAMES)
+        self.total_slots = self.stage_slots * len(self.task_names)
         self.total_tokens = self.total_slots * self.seq_len
         self.stages: list[StageStream] = [
             StageStream(
@@ -741,7 +746,7 @@ class OrderFreeJointStream:
                 prior_replay_ratio=self.prior_replay_ratio,
                 synth_ratio=self.synth_ratio,
             )
-            for stage_index in range(len(TASK_NAMES))
+            for stage_index in range(len(self.task_names))
         ]
         self.perm_seed = self.seed + 100003
         rng = np.random.default_rng(self.perm_seed)
@@ -825,7 +830,7 @@ class OrderFreeJointStream:
                     "slot": slot,
                     "original_slot": int(self.perm[slot]),
                     "stage_index": stage_index,
-                    "stage": TASK_NAMES[stage_index],
+                    "stage": self.task_names[stage_index],
                     "local_slot": local_slot,
                     "source": source,
                     "source_index": choice,
@@ -844,15 +849,15 @@ class OrderFreeJointStream:
 
     def stage_counts(self) -> dict[str, int]:
         """Total slots assigned to each task stage."""
-        out = {name: 0 for name in TASK_NAMES}
-        for stage_index in range(len(TASK_NAMES)):
-            out[TASK_NAMES[stage_index]] = int((self._stage_of == stage_index).sum())
+        out = {name: 0 for name in self.task_names}
+        for stage_index in range(len(self.task_names)):
+            out[self.task_names[stage_index]] = int((self._stage_of == stage_index).sum())
         return out
 
     def stage_source_counts(self) -> dict[str, dict[str, int]]:
         """Per-stage source-slot counts (identical to sequential stages)."""
         return {
-            TASK_NAMES[i]: {name: int(stage.source_counts[name]) for name in SOURCE_ORDER}
+            self.task_names[i]: {name: int(stage.source_counts[name]) for name in SOURCE_ORDER}
             for i, stage in enumerate(self.stages)
         }
 
@@ -905,6 +910,7 @@ __all__ = [
     "SynthQuery",
     "TASK_FILES",
     "TASK_NAMES",
+    "task_names",
     "assert_split_disjoint",
     "effective_mix",
     "join_documents",
