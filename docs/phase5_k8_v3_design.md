@@ -65,9 +65,10 @@ The original seven files and manifest are linked unchanged.
 **Full-blob #82 fails on historical T1.** A 567-byte interior match spans
 aligned offsets 61,952 in eval and 1,807,210 in training. The builder checks all
 42 eval/train pairs, writes the receipt and exits nonzero on failure. Do not
-treat this dataset as cleared for a full-blob run. For historical comparison
-use v2 with a 128,000-byte cap and three disjoint windows after confirming
-the window checks in the receipt. T1/T2/T3 have 240,937 / 234,051 / 174,985
+treat this dataset as cleared for a full-blob run. For historical comparison use v2 only, with the exact command
+`--ce-ruler-version 2 --max-eval-bytes 128000` (note the CLI default is 120000),
+and the receipt's v2 128,000-byte window checks cover 128,000 B windows only,
+not other window caps. T1/T2/T3 have 240,937 / 234,051 / 174,985
 held-out bytes, each below the 340,016 required by v3 with 16 slices. T4 and
 T5 individually meet that minimum. Formal v3 needs new disjoint historical
 splits and a new preregistration.

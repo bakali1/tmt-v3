@@ -1704,7 +1704,7 @@ def _evaluate_stage_moe_impl(
         result["routed_expert"] = routed
         point[set_name] = result
 
-    for index, task in enumerate(corpus.tasks):
+    for index, task in enumerate(getattr(corpus, "tasks", None) or cl_data.TASK_NAMES):
         policy(1 + index)
         routed = _proto_eval_policy(
             cfg, stack, model, corpus.task_eval_bytes(task), device,

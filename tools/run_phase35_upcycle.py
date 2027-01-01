@@ -64,6 +64,7 @@ import run_phase4_cl as phase4a  # noqa: E402
 import run_phase4b_moe as phase4b  # noqa: E402
 from tmt3 import checkpoint_hub as hub  # noqa: E402
 from tmt3.cl import data as cl_data  # noqa: E402
+from tmt3.cl import multitask_data  # noqa: E402
 from tmt3.cl import eval as cl_eval  # noqa: E402
 from tmt3.cl.phase5_prep import Phase5Prereg  # noqa: E402
 from tmt3.cl.eval_dedup import StageCECacheAdapter, StageEvalCache  # noqa: E402
@@ -3184,7 +3185,7 @@ def run_cl_eval(args) -> dict[str, Any]:
     task_order = _parse_task_order(getattr(args, "task_order", None), getattr(args, "n_tasks", None))
     n_tasks = len(task_order)
     canonical = cl_data.task_names(n_tasks)
-    if cl_arm == "B2_PROTO" and b2_n_experts < n_tasks + int(reserve_replay_slot_flag):
+    if cl_arm == "B2_PROTO" and n_tasks > len(cl_data.TASK_NAMES) and b2_n_experts < n_tasks + int(reserve_replay_slot_flag):
         raise ValueError("insufficient n_experts for tasks and reserved replay capacity")
     if task_order != canonical and cl_arm == "B0":
         raise ValueError("B0 oracle replay labels require canonical --task-order")
@@ -3214,10 +3215,24 @@ def run_cl_eval(args) -> dict[str, Any]:
     if ruler_version == 2 and ce_slices != cl_eval.DEFAULT_N_SLICES:
         raise ValueError("nondefault --ce-slices requires --ce-ruler-version 3")
     if ruler_version == ce_ruler.PHASE5_RULER_VERSION:
-        required = _validate_v3_task_eval_bytes(corpus, ce_slices, (
+        probe_paths = (
             ("probes_eval", Path(args.eval_dir or phase4b.DEFAULT_EVAL_DIR)),
             ("probes_eval_shift", Path(args.eval_shift_dir or phase4b.DEFAULT_EVAL_SHIFT_DIR)),
-        ))
+        )
+        required = _validate_v3_task_eval_bytes(corpus, ce_slices, probe_paths)
+        # Full-blob disjointness guard (#82) on every loaded split before prereg.
+        evals = {task: corpus.task_eval_bytes(task) for task in getattr(corpus, "tasks", cl_data.task_names(getattr(args, "n_tasks", 3) or 3))}
+        evals["FW_RET"] = corpus.fw_retain_bytes
+        for name, path in probe_paths:
+            if not path.exists():
+                continue
+            blobs = phase4a._load_probe_blobs(path, required)
+            for domain, blob in blobs.items():
+                evals[f"{name}/{domain}"] = blob
+        training = {task: corpus.task_train_bytes(task) for task in getattr(corpus, "tasks", cl_data.task_names(getattr(args, "n_tasks", 3) or 3))}
+        training["FW_replay"] = corpus.fw_replay_bytes
+        training["synth_train"] = corpus.synth_train_stream
+        multitask_data.assert_disjoint(evals, training)
         if args.max_eval_bytes is not None and args.max_eval_bytes < required:
             raise ValueError(f"CE ruler v3 needs --max-eval-bytes >= {required}")
     prereg = _prereg_dict(args, mode=f"cl_eval:{cl_arm}", data_identity=corpus.file_identity())
