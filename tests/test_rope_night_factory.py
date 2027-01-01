@@ -89,9 +89,33 @@ def test_rope_bounds_kill_survivors():
 
 import os, sys
 
+
+import builtins
+import sys
+import types
+
+
 def test_load_torch_fallback_sentinel(monkeypatch, tmp_path):
-    stub = tmp_path / "torch.py"
-    stub.write_text("SENTINEL = 7\n")
+    saved_path = list(sys.path)
+
+    def fake_import(name, *args, **kwargs):
+        if name == "torch":
+            if str(tmp_path) in sys.path:
+                mod = types.ModuleType("torch")
+                mod.SENTINEL = 7
+                sys.modules["torch"] = mod
+                return mod
+            raise ModuleNotFoundError("torch unavailable")
+        if name.startswith("torch."):
+            raise ModuleNotFoundError("torch unavailable")
+        return builtins.__import__(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+
+    monkeypatch.delenv("TMT_TORCH_SITE", raising=False)
+    assert R._load_torch() is None
+
     monkeypatch.setenv("TMT_TORCH_SITE", str(tmp_path))
     monkeypatch.delitem(sys.modules, "torch", raising=False)
     try:
@@ -99,5 +123,5 @@ def test_load_torch_fallback_sentinel(monkeypatch, tmp_path):
         assert mod is not None
         assert getattr(mod, "SENTINEL", None) == 7
     finally:
-        monkeypatch.delenv("TMT_TORCH_SITE", raising=False)
+        sys.path[:] = saved_path
         monkeypatch.delitem(sys.modules, "torch", raising=False)
