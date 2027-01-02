@@ -135,11 +135,11 @@ nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader && PYTHONPATH=<t4-
 
 ### Addendum 2026-12-18 (W-C17): stateful KV-cached greedy decode for bake-off inference
 
-- **Why.** `--measure-inference` measured the MX150 inference floor with a
+- **Why.** `--measure-inference` originally estimated the MX150 inference floor with a
   naive no-cache loop: every generated token re-ran `ArmModel.forward` over the
   whole growing sequence, so prompt processing and decoding were mixed into one
   number and the arms' serving cost was understated. The floor is a decision
-  constraint (>= 15 tok/s, p99 <= 200 ms), so it must be measured on the decode
+  gate (>= 15 tok/s, p99 <= 200 ms), so evaluate it on the decode
   path the blocks already support - without touching the training forward.
 - **What.** A dedicated helper `src/tmt3/core/decode.py` walks the SAME
   `ArmModel` layers (front-end embed -> per-layer pre-norm block + MLP residual
@@ -174,13 +174,11 @@ nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader && PYTHONPATH=<t4-
 
 ### Addendum 2026-12-18 (W-A3 audit): MX150 floor no longer pending; decode/MX150 contracts locked
 
-- **The MX150 inference floor is no longer pending.** A fresh cached floor was
-  measured on rima with the repo synced to `cc73b02` (`stateful_cache`, 96
-  generated tokens/arm, 4 runs): window 34.85 tok/s / p99 74.5 ms, hybrid 37.66 /
-  31.5 ms, tmt0 73.31 / 15.3 ms - all three arms pass the floor (>= 15 tok/s,
-  p99 <= 200 ms). Artefacts: `results/bakeoff_mx150_post_wc15_cached*.json`
+- **MX150 inference gate.** See [RESULTS.md](../../RESULTS.md) for the
+  2026-12-18 cached decode results on `rima-mx150` at `cc73b02` (96 generated
+  tokens per arm, four runs). Artefacts: `results/bakeoff_mx150_post_wc15_cached*.json`
   (canonical + 3 reruns; summarise with the all-4 median). The hybrid floor run
-  used an explicit reference fallback because rima lacks `fla` (Pascal `sm_61`
+  used an explicit reference fallback because `rima-mx150` lacks `fla` (Pascal `sm_61`
   is FP32-only, so the FLA Triton kernel cannot be validated there); the
   fallback is recorded `allow_fallback: true`, not silent.
 - **Canonical MX150 decode mode = `stateful_cache`.** `naive_no_cache` stays
