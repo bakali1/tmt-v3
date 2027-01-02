@@ -1,7 +1,9 @@
 """Night-factory regression tests for src/tmt3/core/decode.py."""
 from __future__ import annotations
 
-from hypothesis import given, settings, strategies as st
+import builtins
+import sys
+import types
 
 import tmt3.core.decode as D
 
@@ -17,20 +19,8 @@ def test_inference_mode_without_torch_returns_fn():
         D.torch = old
 
 
-@given(st.integers())
-@settings(max_examples=2000)
-def test_decode_layer_kinds_constant(x):
-    assert "window" in D.DECODE_LAYER_KINDS
-    assert len(D.DECODE_LAYER_KINDS) == 3
-
-
-import os, sys, types
-from pathlib import Path
-
-
-import builtins
-import sys
-import types
+def test_decode_layer_kinds():
+    assert D.DECODE_LAYER_KINDS == ("window", "delta", "tmt0")
 
 
 def test_load_torch_fallback_sentinel(monkeypatch, tmp_path):
@@ -45,7 +35,7 @@ def test_load_torch_fallback_sentinel(monkeypatch, tmp_path):
             if str(tmp_path) in sys.path:
                 mod = types.ModuleType("torch")
                 mod.SENTINEL = 42
-                sys.modules["torch"] = mod
+                monkeypatch.setitem(sys.modules, "torch", mod)
                 return mod
             raise ModuleNotFoundError("torch unavailable")
         if name.startswith("torch."):
@@ -68,4 +58,3 @@ def test_load_torch_fallback_sentinel(monkeypatch, tmp_path):
         assert getattr(mod, "SENTINEL", None) == 42
     finally:
         sys.path[:] = saved_path
-        monkeypatch.delitem(sys.modules, "torch", raising=False)

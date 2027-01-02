@@ -20,6 +20,7 @@ import ast
 import copy
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -30,6 +31,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+DEFAULT_SEED = 42
 DEFAULT_WORKDIR = "/tmp/tmt3_swarm_wt/mutants-run"
 
 DEFAULT_MODULE_TESTS: Dict[str, List[str]] = {
@@ -289,7 +291,9 @@ def _build_mutated_node(node: ast.AST, op: str) -> ast.AST:
     raise ValueError(f"Unsupported mutation op {op!r} for node {type(clone).__name__}")
 
 
-def discover_mutants(module_rel: str, source: str, max_per_module: int) -> List[MutantSite]:
+def discover_mutants(
+    module_rel: str, source: str, max_per_module: int, seed: int = DEFAULT_SEED
+) -> List[MutantSite]:
     tree = ast.parse(source, filename=module_rel)
     candidates: List[Tuple[int, int, str, str, str, Tuple[Tuple[str, Optional[int]], ...]]] = []
 
@@ -364,8 +368,20 @@ def discover_mutants(module_rel: str, source: str, max_per_module: int) -> List[
 
     walk(tree, (), [])
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-    if max_per_module > 0:
-        candidates = candidates[:max_per_module]
+    if 0 < max_per_module < len(candidates):
+        # Give each occupied line range a turn, even when most sites are
+        # clustered in one function. Redistribute unused slots without replacement.
+        rng = random.Random(seed)
+        first = candidates[0][0]
+        span = candidates[-1][0] - first + 1
+        buckets: Dict[int, List[int]] = {}
+        for index, candidate in enumerate(candidates):
+            bucket = (candidate[0] - first) * max_per_module // span
+            buckets.setdefault(bucket, []).append(index)
+        selected = {rng.choice(indices) for indices in buckets.values()}
+        remaining = [i for i in range(len(candidates)) if i not in selected]
+        selected.update(rng.sample(remaining, max_per_module - len(selected)))
+        candidates = [candidates[i] for i in sorted(selected)]
 
     stem = Path(module_rel).stem
     mutants: List[MutantSite] = []
@@ -546,7 +562,7 @@ def _run_mutant(
         mutant_file.write_bytes(orig_bytes)
 
 
-def _summarize(results: Sequence[MutantResult]) -> Dict[str, object]:
+def _summarize(results: Sequence[MutantResult], seed: int = DEFAULT_SEED) -> Dict[str, object]:
     by_mod: Dict[str, List[MutantResult]] = {}
     for r in results:
         by_mod.setdefault(r.module, []).append(r)
@@ -586,6 +602,7 @@ def _summarize(results: Sequence[MutantResult]) -> Dict[str, object]:
 
     return {
         "summary": {
+            "seed": seed,
             "total": len(results),
             "killed": total_counts["killed"],
             "survived": total_counts["survived"],
@@ -685,6 +702,10 @@ def _run_self_test(python_exe: str, timeout_sec: int) -> int:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Deterministic AST mutant runner for tmt-v3.")
+    parser.add_argument(
+        "--seed", type=int, default=DEFAULT_SEED,
+        help="Seed for stratified site sampling (default: %(default)s).",
+    )
     parser.add_argument(
         "--modules",
         default=",".join(DEFAULT_MODULES),
@@ -800,7 +821,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
         module_paths[mod] = mod_path
         source = mod_path.read_text(encoding="utf-8")
-        sites = discover_mutants(mod, source, args.max_per_module)
+        sites = discover_mutants(mod, source, args.max_per_module, args.seed)
         all_sites.extend(sites)
 
     if args.dry_run:
@@ -813,7 +834,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"{mod}: {len(items)} mutants {dict(sorted(op_counts.items()))}")
             for s in items:
                 print(f"  {s.id}  [{s.before}] -> [{s.after}]")
-        print(f"TOTAL: {len(all_sites)} mutants across {len(modules)} module(s)")
+        print(f"TOTAL: {len(all_sites)} mutants across {len(modules)} module(s) seed={args.seed}")
         return 0
 
     base_workdir = _validate_workdir(Path(args.workdir), repo_root)
@@ -877,14 +898,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             results.append(res)
             print(f"[{res.status}] {res.id}")
 
-    report = _summarize(results)
+    report = _summarize(results, args.seed)
     if out_path is not None:
         _write_json_atomic(out_path, json.dumps(report, indent=2) + "\n")
         print(f"Wrote JSON report to {out_path}")
 
     s = report["summary"]
     print(
-        f"SUMMARY: total={s['total']} killed={s['killed']} survived={s['survived']} "
+        f"SUMMARY: seed={args.seed} total={s['total']} killed={s['killed']} survived={s['survived']} "
         f"timeout={s['timeout']} syntax_error={s['syntax_error']} "
         f"invalid={s['invalid']} kill_rate={s['kill_rate']}"
     )

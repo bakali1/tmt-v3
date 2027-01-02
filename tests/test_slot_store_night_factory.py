@@ -7,8 +7,6 @@ import pytest
 from tmt3.formats.lifelog import SlotRecord
 from tmt3.store import slot_store as S
 
-from hypothesis import given, settings, strategies as st
-
 
 def test_as_unit_vector_shape_guard():
     with pytest.raises(S.StoreError):
@@ -30,9 +28,3 @@ def test_is_retrievable_false():
         created_at_step=1, status="active",
     )
     assert S._is_retrievable(rec2) is False
-
-
-@given(st.integers(min_value=1, max_value=100))
-@settings(max_examples=2000)
-def test_slot_store_hyp(n):
-    assert n > 0

@@ -1,7 +1,10 @@
 """Night-factory regression tests for src/tmt3/core/rope.py."""
 from __future__ import annotations
 
+import builtins
 import math
+import sys
+import types
 
 import pytest
 
@@ -35,7 +38,6 @@ def test_rope_tables_values():
 
 @requires_torch
 def test_apply_rope_even_odd_dim():
-    x = torch.zeros(1, 2, 4) if False else None
     import torch as t
     x = t.zeros(1, 2, 4, dtype=t.float32)
     cos, sin = R.rope_tables(2, 2)
@@ -55,14 +57,6 @@ def test_load_torch_none_guard():
         R.torch = old
 
 
-from hypothesis import given, settings, strategies as st
-
-
-@given(st.integers(min_value=1, max_value=50))
-@settings(max_examples=2000)
-def test_rope_hyp(n):
-    assert n > 0
-
 
 @requires_torch
 def test_rope_bounds_kill_survivors():
@@ -75,7 +69,7 @@ def test_rope_bounds_kill_survivors():
     cos, sin = R.rope_tables(2, 2, base=0.5)
     assert tuple(cos.shape) == (2, 2)
     # exact angle kills * -> // mutant
-    import torch as t, math
+    import torch as t
     cos, sin = R.rope_tables(2, 2, base=math.e)
     # cos[1,0] should be cos(1.0), not cos(floor(...))
     assert abs(float(cos[1, 0]) - math.cos(1.0)) < 1e-5
@@ -87,32 +81,26 @@ def test_rope_bounds_kill_survivors():
     assert out.shape == x.shape
 
 
-import os, sys
-
-
-import builtins
-import sys
-import types
-
-
 def test_load_torch_fallback_sentinel(monkeypatch, tmp_path):
     saved_path = list(sys.path)
+    real_import = builtins.__import__
 
     def fake_import(name, *args, **kwargs):
         if name == "torch":
             if str(tmp_path) in sys.path:
                 mod = types.ModuleType("torch")
                 mod.SENTINEL = 7
-                sys.modules["torch"] = mod
+                monkeypatch.setitem(sys.modules, "torch", mod)
                 return mod
             raise ModuleNotFoundError("torch unavailable")
         if name.startswith("torch."):
             raise ModuleNotFoundError("torch unavailable")
-        return builtins.__import__(name, *args, **kwargs)
+        return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", fake_import)
     monkeypatch.delitem(sys.modules, "torch", raising=False)
 
+    assert __import__("math") is math
     monkeypatch.delenv("TMT_TORCH_SITE", raising=False)
     assert R._load_torch() is None
 
@@ -124,4 +112,3 @@ def test_load_torch_fallback_sentinel(monkeypatch, tmp_path):
         assert getattr(mod, "SENTINEL", None) == 7
     finally:
         sys.path[:] = saved_path
-        monkeypatch.delitem(sys.modules, "torch", raising=False)

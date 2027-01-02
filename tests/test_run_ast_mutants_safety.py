@@ -199,3 +199,34 @@ def test_atomic_output_does_not_overwrite_hardlinked_src(runner, tmp_path):
     assert out_path.stat().st_ino != src_inode
     assert json.loads(out_path.read_text(encoding="utf-8")) == {"summary": {"total": 0}}
     assert list(tmp_path.glob(".report.json.*.tmp")) == []
+
+
+def test_seeded_sampling_covers_sparse_tail(runner):
+    source = "x = a + b\n" * 20 + ("\n" * 19 + "x = a + b\n") * 3
+    discover = runner.discover_mutants
+    sample = discover("m.py", source, 4)
+    assert [((s.lineno - 1) // 20) for s in sample] == [0, 1, 2, 3]
+    assert sample == discover("m.py", source, 4, seed=runner.DEFAULT_SEED)
+    assert discover("m.py", source, 4, seed=1) != discover("m.py", source, 4, seed=2)
+    larger = discover("m.py", source, 12)
+    assert len({s.path for s in larger}) == 12
+    assert discover("m.py", source, 0) == discover("m.py", source, 100)
+
+
+def test_cli_records_seed(runner, tmp_path, monkeypatch, capsys):
+    import json
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src/m.py").write_text("x = a + b\n" * 20)
+    monkeypatch.setattr(runner, "_repo_root", lambda: repo)
+    output = tmp_path / "report.json"
+    args = ["--modules", "src/m.py", "--seed", "73", "--max-per-module", "2"]
+    assert runner.main([*args, "--workdir", str(tmp_path / "work"), "--output", str(output)]) == 0
+    report = json.loads(output.read_text())
+    assert report["summary"]["seed"] == 73
+    assert "seed=73" in capsys.readouterr().out
+    assert runner.main([*args, "--dry-run"]) == 0
+    dry_run = capsys.readouterr().out
+    assert "seed=73" in dry_run
+    assert all(item["id"] in dry_run for item in report["results"])
